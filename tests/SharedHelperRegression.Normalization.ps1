@@ -1,6 +1,6 @@
 # Shared-helper regression fragment (Normalization). Dot-sourced by Run-SharedHelperRegression.ps1; not an entrypoint.
 
-function Test-DashboardPayloadSummarySkipsUnrelatedRootValues {
+function Test-DashboardPayloadSummaryRootScan {
     [CmdletBinding()]
     param()
 
