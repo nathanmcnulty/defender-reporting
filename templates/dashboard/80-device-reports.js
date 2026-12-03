@@ -87,6 +87,24 @@ const severityTooltipData = {};
 // Counter for unique severity badge IDs
 let severityBadgeIdCounter = 0;
 
+function getRemediationCveDetailInput(v) {
+    if (v._mat) return v;
+    if (rawVulns && lookups && v._index != null && v._index >= 0 && v._index < getRawVulnCount()) {
+        const rec = getRawVulnRecord(v._index);
+        const device = getLookupRecord(lookups.devices, rec[0]);
+        const cve = getLookupRecord(lookups.cves, rec[1]);
+        const software = getLookupRecord(lookups.software, rec[2]);
+        if (device && cve && software) {
+            return {
+                CveBatchUrl: cve.u,
+                VulnerabilityDescription: cve.desc || null,
+                AffectedSoftware: cve._affSw
+            };
+        }
+    }
+    return materializeRow(v);
+}
+
 /**
  * Render the devices by remediation report (card-based layout)
  */
@@ -153,13 +171,13 @@ function renderDevicesByRemediationTable() {
             remediationByKey[key].cves.add(v.CveId);
 
             if (!remediationByKey[key].cveDetails.has(v.CveId)) {
-                materializeRow(v);
+                const detail = getRemediationCveDetailInput(v);
                 remediationByKey[key].cveDetails.set(v.CveId, {
                     cveId: v.CveId,
-                    cveBatchUrl: v.CveBatchUrl,
+                    cveBatchUrl: detail.CveBatchUrl,
                     publishedDate: v.PublishedDate,
-                    description: v.VulnerabilityDescription,
-                    affectedSoftware: v.AffectedSoftware,
+                    description: detail.VulnerabilityDescription,
+                    affectedSoftware: detail.AffectedSoftware,
                     severityLevel: v.VulnerabilitySeverityLevel,
                     cvssScore: v.CvssScore,
                     epssScore: v.EpssScore,

@@ -114,10 +114,10 @@ module.exports = { measureAggregate };
         assert.strictEqual(lazy.impactMaterialized, 0, 'Impact analysis must not expand aggregate fields on every row.');
         assert.strictEqual(eager.impactMaterialized, 6000);
         assert.strictEqual(lazy.deviceReports, eager.deviceReports, 'Device report data must match fully materialized rows.');
-        assert.strictEqual(lazy.deviceMaterialized, 1, 'Device reports should expand only a representative CVE row.');
-        assert.strictEqual(lazy.materialized, 1);
-        assert.strictEqual(lazy.evidenceArrays, 2);
-        assert.strictEqual(lazy.described, 1);
+        assert.strictEqual(lazy.deviceMaterialized, 0, 'Device reports should project representative CVE details without expanding rows.');
+        assert.strictEqual(lazy.materialized, 0);
+        assert.strictEqual(lazy.evidenceArrays, 0);
+        assert.strictEqual(lazy.described, 0);
         assert.strictEqual(eager.materialized, 6000);
         assert.strictEqual(eager.evidenceArrays, 12000);
         lazyTimes.push(lazy.elapsed);
@@ -126,7 +126,7 @@ module.exports = { measureAggregate };
     const preAggregated = await dashboard.measureAggregate(false, false, true);
     const eager = await dashboard.measureAggregate(true, false);
     assert.strictEqual(preAggregated.deviceReports, eager.deviceReports, 'Device report data must match when aggregate rows were already materialized.');
-    assert.strictEqual(preAggregated.deviceDetailMaterialized, 1, 'Pre-materialized aggregate fields must not cause full expansion of device reports.');
+    assert.strictEqual(preAggregated.deviceDetailMaterialized, 0, 'Pre-materialized aggregate fields must not cause full expansion of device reports.');
     const missingLookupLazy = await dashboard.measureAggregate(false, false, false, true);
     const missingLookupEager = await dashboard.measureAggregate(true, false, false, true);
     assert.strictEqual(missingLookupLazy.deviceReports, missingLookupEager.deviceReports, 'Device reports must preserve missing-lookup fallback behavior.');
@@ -134,7 +134,7 @@ module.exports = { measureAggregate };
     const cachedEager = await dashboard.measureAggregate(true, false, false, false, true);
     assert.strictEqual(cachedLazy.deviceReports, cachedEager.deviceReports, 'Device reports must preserve cached row behavior without raw data.');
     const median = values => values.sort((left, right) => left - right)[1].toFixed(1);
-    console.log('Aggregate probe (6000 rows, 3 runs): detail rows 6000 -> 1; evidence arrays 12000 -> 2; median eager/lazy ms ' + median(eagerTimes) + '/' + median(lazyTimes));
+    console.log('Aggregate probe (6000 rows, 3 runs): detail rows 6000 -> 0; evidence arrays 12000 -> 0; median eager/lazy ms ' + median(eagerTimes) + '/' + median(lazyTimes));
 }
 
 function assertAggregateMetadataProjection() {
