@@ -54,6 +54,7 @@ function Invoke-SharedHelperRegressionTest {
 Write-Output 'Running shared-helper regression checks...'
 $sharedHelperRegressionTests = @(
     @{ Name = 'Test-DashboardReferencePathReader'; SuccessMessage = 'Source/generated bounded reference metadata parity checks passed.' }
+    @{ Name = 'Test-DashboardPayloadSummarySkipsUnrelatedRootValues'; SuccessMessage = 'Dashboard payload summary root-scan checks passed.' }
     @{ Name = 'Test-ArtifactManifestRejectsOutputInsideSourceRoot'; SuccessMessage = 'Artifact manifest output-root guard checks passed.' }
     @{ Name = 'Test-ArtifactManifestRejectsSourceRootOverlap'; SuccessMessage = 'Artifact manifest overlap guard checks passed.' }
     @{ Name = 'Test-ArtifactManifestRejectsSourceFileOutsideSourceRoot'; SuccessMessage = 'Artifact manifest source-root boundary checks passed.' }

@@ -15340,20 +15340,26 @@ function Get-DashboardPayloadSummaryJson {
         $jsonWriter.WriteStartObject()
 
         $foundLookups = $false
-        while ($jsonReader.Read()) {
+        if (-not $jsonReader.Read() -or $jsonReader.TokenType -ne [Newtonsoft.Json.JsonToken]::StartObject) {
+            throw "Dashboard payload '$PayloadPath' must be a JSON object."
+        }
+        while ($jsonReader.Read() -and $jsonReader.TokenType -ne [Newtonsoft.Json.JsonToken]::EndObject) {
             if ($jsonReader.TokenType -ne [Newtonsoft.Json.JsonToken]::PropertyName) {
-                continue
+                throw "Dashboard payload '$PayloadPath' contains an invalid root property."
             }
 
-            if ([string]$jsonReader.Value -ne 'lookups') {
-                continue
+            $rootPropertyName = [string]$jsonReader.Value
+            if (-not $jsonReader.Read()) {
+                throw "Dashboard payload '$PayloadPath' ended before the '$rootPropertyName' value."
             }
-
-            if (-not $jsonReader.Read() -or $jsonReader.TokenType -ne [Newtonsoft.Json.JsonToken]::StartObject) {
-                throw "Dashboard payload '$PayloadPath' contains an invalid lookups object."
+            if ($rootPropertyName -eq 'lookups') {
+                if ($jsonReader.TokenType -ne [Newtonsoft.Json.JsonToken]::StartObject) {
+                    throw "Dashboard payload '$PayloadPath' contains an invalid lookups object."
+                }
+                $foundLookups = $true
+                break
             }
-            $foundLookups = $true
-            break
+            $jsonReader.Skip()
         }
 
         if (-not $foundLookups) {
@@ -15362,10 +15368,15 @@ function Get-DashboardPayloadSummaryJson {
 
         $catalogFields = @('groups', 'tags', 'devices')
         $writtenFields = @{}
-        while ($jsonReader.Read() -and $jsonReader.TokenType -ne [Newtonsoft.Json.JsonToken]::EndObject) {
+        $lookupsComplete = $false
+        while ($jsonReader.Read()) {
+            if ($jsonReader.TokenType -eq [Newtonsoft.Json.JsonToken]::EndObject) {
+                $lookupsComplete = $true
+                break
+            }
             if ($jsonReader.TokenType -ne [Newtonsoft.Json.JsonToken]::PropertyName) { continue }
             $propertyName = [string]$jsonReader.Value
-            if (-not $jsonReader.Read()) { break }
+            if (-not $jsonReader.Read()) { throw "Dashboard payload '$PayloadPath' ended inside the lookups object." }
             if ($propertyName -notin $catalogFields) {
                 $jsonReader.Skip()
                 continue
@@ -15381,16 +15392,26 @@ function Get-DashboardPayloadSummaryJson {
 
             $jsonWriter.WriteStartArray()
             if ($jsonReader.TokenType -eq [Newtonsoft.Json.JsonToken]::StartArray) {
-                while ($jsonReader.Read() -and $jsonReader.TokenType -ne [Newtonsoft.Json.JsonToken]::EndArray) {
+                $devicesComplete = $false
+                while ($jsonReader.Read()) {
+                    if ($jsonReader.TokenType -eq [Newtonsoft.Json.JsonToken]::EndArray) {
+                        $devicesComplete = $true
+                        break
+                    }
                     if ($jsonReader.TokenType -ne [Newtonsoft.Json.JsonToken]::StartObject) {
                         $jsonReader.Skip()
                         continue
                     }
                     $jsonWriter.WriteStartObject()
-                    while ($jsonReader.Read() -and $jsonReader.TokenType -ne [Newtonsoft.Json.JsonToken]::EndObject) {
+                    $deviceComplete = $false
+                    while ($jsonReader.Read()) {
+                        if ($jsonReader.TokenType -eq [Newtonsoft.Json.JsonToken]::EndObject) {
+                            $deviceComplete = $true
+                            break
+                        }
                         if ($jsonReader.TokenType -ne [Newtonsoft.Json.JsonToken]::PropertyName) { continue }
                         $devicePropertyName = [string]$jsonReader.Value
-                        if (-not $jsonReader.Read()) { break }
+                        if (-not $jsonReader.Read()) { throw "Dashboard payload '$PayloadPath' ended inside a lookup device." }
                         if ($devicePropertyName -in @('id', 'n', 'g', 't')) {
                             $jsonWriter.WritePropertyName($devicePropertyName)
                             $devicePropertyToken = [Newtonsoft.Json.Linq.JToken]::ReadFrom($jsonReader)
@@ -15400,14 +15421,17 @@ function Get-DashboardPayloadSummaryJson {
                             $jsonReader.Skip()
                         }
                     }
+                    if (-not $deviceComplete) { throw "Dashboard payload '$PayloadPath' ended inside a lookup device." }
                     $jsonWriter.WriteEndObject()
                 }
+                if (-not $devicesComplete) { throw "Dashboard payload '$PayloadPath' ended inside the lookup devices array." }
             }
             else {
                 $jsonReader.Skip()
             }
             $jsonWriter.WriteEndArray()
         }
+        if (-not $lookupsComplete) { throw "Dashboard payload '$PayloadPath' ended inside the lookups object." }
 
         foreach ($missingField in $catalogFields) {
             if ($writtenFields.ContainsKey($missingField)) { continue }
@@ -22324,7 +22348,7 @@ function ConvertTo-NormalizedData {
         PayloadPath = $writerCloseResult.PayloadPath
     }
 }
-# ArtifactFingerprint: 19ca9e456acc98478c179aa3ea9a15d535b8502de93cdb6ea67a9513bc3a968c
+# ArtifactFingerprint: 6bc2404001a5142034e2ba8597c042de2b5f1c90a9badbe42cf8678ff6f25d11
 
 
 
