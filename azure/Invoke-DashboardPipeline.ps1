@@ -13705,14 +13705,14 @@ function Get-JsonReaderArrayElementCount {
     $count = 0
     while ($Reader.Read()) {
         if ($Reader.TokenType -eq [Newtonsoft.Json.JsonToken]::EndArray) {
-            break
+            return $count
         }
 
-        Skip-JsonReaderValue -Reader $Reader
+        $Reader.Skip()
         $count++
     }
 
-    return $count
+    throw "Unexpected end of JSON array in '$Path'."
 }
 
 function Get-PayloadVulnCountFromJsonReader {
@@ -22348,7 +22348,7 @@ function ConvertTo-NormalizedData {
         PayloadPath = $writerCloseResult.PayloadPath
     }
 }
-# ArtifactFingerprint: 6bc2404001a5142034e2ba8597c042de2b5f1c90a9badbe42cf8678ff6f25d11
+# ArtifactFingerprint: f956ebff7253728b14e39058ea66e2b17a8f6f8ccedeed30f5373f2406df6f31
 
 
 

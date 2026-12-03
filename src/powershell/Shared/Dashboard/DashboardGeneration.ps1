@@ -1416,14 +1416,14 @@ function Get-JsonReaderArrayElementCount {
     $count = 0
     while ($Reader.Read()) {
         if ($Reader.TokenType -eq [Newtonsoft.Json.JsonToken]::EndArray) {
-            break
+            return $count
         }
 
-        Skip-JsonReaderValue -Reader $Reader
+        $Reader.Skip()
         $count++
     }
 
-    return $count
+    throw "Unexpected end of JSON array in '$Path'."
 }
 
 function Get-PayloadVulnCountFromJsonReader {

@@ -36,6 +36,35 @@ function Test-DashboardPayloadSummaryRootScan {
     }
 }
 
+function Test-DashboardPayloadRowCountStreaming {
+    [CmdletBinding()]
+    param()
+
+    $tempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('payload-row-count-' + [guid]::NewGuid().ToString('N'))
+    [void](New-Item -Path $tempRoot -ItemType Directory -Force)
+    try {
+        $payloadPath = Join-Path $tempRoot 'payload.json.gz'
+        $cases = @(
+            @{ Payload = '{"vulns":[]}'; Count = 0 }
+            @{ Payload = '{"vulns":[[1,[2,3]],{"nested":[4,{"id":5}]},null,6]}'; Count = 4 }
+            @{ Payload = '{"vulnsFormat":"columns-v1","vulns":{"extra":[[1,2]],"d":[1,null,3]}}'; Count = 3 }
+        )
+        foreach ($case in $cases) {
+            Write-GzipTextFile -Path $payloadPath -Content $case.Payload
+            Assert-True ((Get-CompressedPayloadVulnCount -Path $payloadPath) -eq $case.Count) 'Expected the count of top-level vulnerability entries.'
+        }
+        foreach ($invalid in @('{"vulns":[[1,2]', '{"vulns":[{"nested":[1,2', '{"vulnsFormat":"columns-v1","vulns":{"d":[1,2')) {
+            Write-GzipTextFile -Path $payloadPath -Content $invalid
+            $failure = $null
+            try { $null = Get-CompressedPayloadVulnCount -Path $payloadPath } catch { $failure = $_ }
+            Assert-True ($null -ne $failure) 'Expected truncated vulnerability arrays to fail.'
+        }
+    }
+    finally {
+        if (Test-Path -LiteralPath $tempRoot) { Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+}
+
 function Test-NormalizedPayloadCacheRejectsManifestHashMismatch {
     [CmdletBinding()]
     param()
