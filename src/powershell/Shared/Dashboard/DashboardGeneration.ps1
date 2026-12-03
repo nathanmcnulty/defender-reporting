@@ -246,7 +246,7 @@ function Find-SharedDashboardLibraryCacheFile {
             continue
         }
 
-        $cacheMatches = Get-ChildItem -LiteralPath $searchRoot -Filter $CacheFileName -File -Recurse -ErrorAction SilentlyContinue |
+        $cacheMatches = Get-ChildItem -LiteralPath $searchRoot -Filter $CacheFileName -File -Recurse -Force -ErrorAction SilentlyContinue |
             Where-Object { $_.DirectoryName.EndsWith($libraryCacheSuffix, [System.StringComparison]::OrdinalIgnoreCase) -and $_.Length -gt 0 }
 
         foreach ($cacheMatch in $cacheMatches) {

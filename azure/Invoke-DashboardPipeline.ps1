@@ -12535,7 +12535,7 @@ function Find-SharedDashboardLibraryCacheFile {
             continue
         }
 
-        $cacheMatches = Get-ChildItem -LiteralPath $searchRoot -Filter $CacheFileName -File -Recurse -ErrorAction SilentlyContinue |
+        $cacheMatches = Get-ChildItem -LiteralPath $searchRoot -Filter $CacheFileName -File -Recurse -Force -ErrorAction SilentlyContinue |
             Where-Object { $_.DirectoryName.EndsWith($libraryCacheSuffix, [System.StringComparison]::OrdinalIgnoreCase) -and $_.Length -gt 0 }
 
         foreach ($cacheMatch in $cacheMatches) {
@@ -22324,7 +22324,7 @@ function ConvertTo-NormalizedData {
         PayloadPath = $writerCloseResult.PayloadPath
     }
 }
-# ArtifactFingerprint: d162862f794b23f01e3bb3c102d9897a4bfdac29cd832429cf5490cf7037db99
+# ArtifactFingerprint: 19ca9e456acc98478c179aa3ea9a15d535b8502de93cdb6ea67a9513bc3a968c
 
 
 
