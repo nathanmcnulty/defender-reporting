@@ -311,10 +311,10 @@ namespace DefenderReporting.Store
             trimWorkingSet();
             long postTrimWorkingSet, postTrimPrivateMemory; ReadMemory(out postTrimWorkingSet, out postTrimPrivateMemory);
             result.PostTrimWorkingSetBytes = postTrimWorkingSet; result.PostTrimPrivateMemoryBytes = postTrimPrivateMemory; result.PostTrimGcHeapBytes = GC.GetTotalMemory(false); result.ElapsedMilliseconds = stopwatch.ElapsedMilliseconds;
-            if (timer != null) timer.Dispose(); process.Dispose(); return result;
+            if (timer != null) timer.Dispose(); lock (process) process.Dispose(); return result;
         }
 
-        public void Dispose() { if (Interlocked.Exchange(ref completed, 1) == 0) { if (timer != null) timer.Dispose(); process.Dispose(); } }
+        public void Dispose() { if (Interlocked.Exchange(ref completed, 1) == 0) { if (timer != null) timer.Dispose(); lock (process) process.Dispose(); } }
         private static void UpdatePeak(ref long peak, long value, ref string peakStage, string currentStage)
         {
             long observed;
@@ -330,14 +330,21 @@ namespace DefenderReporting.Store
             // counters on Unix, so keep private-memory telemetry useful in Linux CI and
             // Azure-hosted PowerShell as well.
             try {
-                workingSet = process.WorkingSet64;
-                privateMemory = process.PrivateMemorySize64;
+                ReadPortableMemory(out workingSet, out privateMemory);
             }
             catch {
                 workingSet = 0; privateMemory = 0;
             }
             if (workingSet <= 0) workingSet = Environment.WorkingSet;
             if (privateMemory <= 0) privateMemory = workingSet;
+        }
+        private void ReadPortableMemory(out long workingSet, out long privateMemory)
+        {
+            lock (process) {
+                process.Refresh();
+                workingSet = process.WorkingSet64;
+                privateMemory = process.PrivateMemorySize64;
+            }
         }
     }
 
@@ -938,7 +945,16 @@ public static class BoundedContentNormalizer
             writer.WriteEndArray();
         }
 
-        private static void CopyJsonLines(Utf8JsonWriter writer, string path) { writer.WriteStartArray(); foreach (var line in File.ReadLines(path, Utf8)) { if (String.IsNullOrWhiteSpace(line)) continue; writer.WriteRawValue(line, true); } writer.WriteEndArray(); }
+        private static void CopyJsonLines(Utf8JsonWriter writer, string path)
+        {
+            writer.WriteStartArray();
+            foreach (var line in File.ReadLines(path, Utf8)) {
+                if (String.IsNullOrWhiteSpace(line)) continue;
+                writer.WriteRawValue(line, true);
+                if (writer.BytesPending >= 65536) writer.Flush();
+            }
+            writer.WriteEndArray();
+        }
         private static void WriteIntArray(Utf8JsonWriter writer, int[] values) { writer.WriteStartArray(); if (values != null) foreach (var value in values) writer.WriteNumberValue(value); writer.WriteEndArray(); }
         private static void WriteNullableIntArray(Utf8JsonWriter writer, int[] values) { if (values == null || values.Length == 0) { writer.WriteNullValue(); return; } WriteIntArray(writer, values); }
         private static void WriteNullableStringArray(Utf8JsonWriter writer, string[] values) { if (values == null || values.Length == 0) { writer.WriteNullValue(); return; } writer.WriteStartArray(); foreach (var value in values) writer.WriteStringValue(value); writer.WriteEndArray(); }
@@ -12492,9 +12508,23 @@ function Get-LocalDashboardRepositoryRoot {
     return $null
 }
 
+function Test-DashboardLibraryCacheIntegrity {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    $hashPath = $Path + '.sha256'
+    if (-not (Test-Path -LiteralPath $hashPath -PathType Leaf)) {
+        return $false
+    }
+
+    $expectedHash = [System.IO.File]::ReadAllText($hashPath).Trim()
+    return ($expectedHash -match '^[a-fA-F0-9]{64}$' -and $expectedHash -eq (Get-FileSha256Hex -Path $Path))
+}
+
 function Find-SharedDashboardLibraryCacheFile {
     [CmdletBinding()]
-    [OutputType([string])]
+    [OutputType([pscustomobject])]
     param(
         [Parameter(Mandatory = $true)]
         [string]$CacheFileName
@@ -12514,12 +12544,21 @@ function Find-SharedDashboardLibraryCacheFile {
             continue
         }
 
-        $cacheMatch = Get-ChildItem -LiteralPath $searchRoot -Filter $CacheFileName -File -Recurse -ErrorAction SilentlyContinue |
-            Where-Object { $_.DirectoryName.EndsWith($libraryCacheSuffix, [System.StringComparison]::OrdinalIgnoreCase) -and $_.Length -gt 0 } |
-            Select-Object -First 1
+        $cacheMatches = Get-ChildItem -LiteralPath $searchRoot -Filter $CacheFileName -File -Recurse -Force -ErrorAction SilentlyContinue |
+            Where-Object { $_.DirectoryName.EndsWith($libraryCacheSuffix, [System.StringComparison]::OrdinalIgnoreCase) -and $_.Length -gt 0 }
 
-        if ($null -ne $cacheMatch) {
-            return $cacheMatch.FullName
+        foreach ($cacheMatch in $cacheMatches) {
+            $hashPath = $cacheMatch.FullName + '.sha256'
+            if (-not (Test-Path -LiteralPath $hashPath -PathType Leaf)) {
+                continue
+            }
+
+            if (-not (Test-DashboardLibraryCacheIntegrity -Path $cacheMatch.FullName)) {
+                Write-Warning "Shared cached library '$($cacheMatch.FullName)' failed its integrity check; skipping."
+                continue
+            }
+
+            return [pscustomobject]@{ Path = $cacheMatch.FullName; Sha256 = [System.IO.File]::ReadAllText($hashPath).Trim() }
         }
     }
 
@@ -12562,9 +12601,12 @@ function Save-JSLibraryFile {
         $cacheFileName = [System.IO.Path]::GetFileName($cachePath)
         if (Test-Path -LiteralPath $cachePath -PathType Leaf) {
             $cachedLibrary = Get-Item -LiteralPath $cachePath
-            if ($cachedLibrary.Length -le 0) {
-                Write-Warning "Cached $Name library was empty; refreshing."
+            $cacheHashPath = $cachePath + '.sha256'
+            if ($cachedLibrary.Length -le 0 -or
+                ((Test-Path -LiteralPath $cacheHashPath -PathType Leaf) -and -not (Test-DashboardLibraryCacheIntegrity -Path $cachePath))) {
+                Write-Warning "Cached $Name library was empty or failed its integrity check; refreshing."
                 Remove-Item -LiteralPath $cachePath -Force -ErrorAction SilentlyContinue
+                Remove-Item -LiteralPath $cacheHashPath -Force -ErrorAction SilentlyContinue
             }
             else {
                 Copy-Item -LiteralPath $cachePath -Destination $OutputPath -Force
@@ -12575,15 +12617,20 @@ function Save-JSLibraryFile {
     }
 
     if (-not [string]::IsNullOrWhiteSpace($cacheFileName)) {
-        $sharedCachePath = Find-SharedDashboardLibraryCacheFile -CacheFileName $cacheFileName
-        if (-not [string]::IsNullOrWhiteSpace($sharedCachePath)) {
-            Copy-Item -LiteralPath $sharedCachePath -Destination $OutputPath -Force
-            if (-not [string]::IsNullOrWhiteSpace($cachePath) -and -not $sharedCachePath.Equals($cachePath, [System.StringComparison]::OrdinalIgnoreCase)) {
-                Copy-Item -LiteralPath $sharedCachePath -Destination $cachePath -Force
+        $sharedCache = Find-SharedDashboardLibraryCacheFile -CacheFileName $cacheFileName
+        if ($null -ne $sharedCache) {
+            Copy-Item -LiteralPath $sharedCache.Path -Destination $OutputPath -Force
+            if ((Get-FileSha256Hex -Path $OutputPath) -eq $sharedCache.Sha256) {
+                if (-not [string]::IsNullOrWhiteSpace($cachePath) -and -not $sharedCache.Path.Equals($cachePath, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    Copy-Item -LiteralPath $OutputPath -Destination $cachePath -Force
+                    [System.IO.File]::WriteAllText(($cachePath + '.sha256'), $sharedCache.Sha256)
+                }
+
+                Write-Information "Reusing shared cached $Name library" -InformationAction Continue
+                return $OutputPath
             }
 
-            Write-Information "Reusing shared cached $Name library" -InformationAction Continue
-            return $OutputPath
+            Write-Warning "Shared cached $Name library changed while being copied; downloading it again."
         }
     }
 
@@ -12598,6 +12645,7 @@ function Save-JSLibraryFile {
 
         if ($cachePath) {
             Copy-Item -LiteralPath $OutputPath -Destination $cachePath -Force
+            [System.IO.File]::WriteAllText(($cachePath + '.sha256'), (Get-FileSha256Hex -Path $cachePath))
         }
         Write-Information "  $Name downloaded successfully" -InformationAction Continue
         return $OutputPath
@@ -13666,14 +13714,14 @@ function Get-JsonReaderArrayElementCount {
     $count = 0
     while ($Reader.Read()) {
         if ($Reader.TokenType -eq [Newtonsoft.Json.JsonToken]::EndArray) {
-            break
+            return $count
         }
 
-        Skip-JsonReaderValue -Reader $Reader
+        $Reader.Skip()
         $count++
     }
 
-    return $count
+    throw "Unexpected end of JSON array in '$Path'."
 }
 
 function Get-PayloadVulnCountFromJsonReader {
@@ -15301,20 +15349,26 @@ function Get-DashboardPayloadSummaryJson {
         $jsonWriter.WriteStartObject()
 
         $foundLookups = $false
-        while ($jsonReader.Read()) {
+        if (-not $jsonReader.Read() -or $jsonReader.TokenType -ne [Newtonsoft.Json.JsonToken]::StartObject) {
+            throw "Dashboard payload '$PayloadPath' must be a JSON object."
+        }
+        while ($jsonReader.Read() -and $jsonReader.TokenType -ne [Newtonsoft.Json.JsonToken]::EndObject) {
             if ($jsonReader.TokenType -ne [Newtonsoft.Json.JsonToken]::PropertyName) {
-                continue
+                throw "Dashboard payload '$PayloadPath' contains an invalid root property."
             }
 
-            if ([string]$jsonReader.Value -ne 'lookups') {
-                continue
+            $rootPropertyName = [string]$jsonReader.Value
+            if (-not $jsonReader.Read()) {
+                throw "Dashboard payload '$PayloadPath' ended before the '$rootPropertyName' value."
             }
-
-            if (-not $jsonReader.Read() -or $jsonReader.TokenType -ne [Newtonsoft.Json.JsonToken]::StartObject) {
-                throw "Dashboard payload '$PayloadPath' contains an invalid lookups object."
+            if ($rootPropertyName -eq 'lookups') {
+                if ($jsonReader.TokenType -ne [Newtonsoft.Json.JsonToken]::StartObject) {
+                    throw "Dashboard payload '$PayloadPath' contains an invalid lookups object."
+                }
+                $foundLookups = $true
+                break
             }
-            $foundLookups = $true
-            break
+            $jsonReader.Skip()
         }
 
         if (-not $foundLookups) {
@@ -15323,10 +15377,15 @@ function Get-DashboardPayloadSummaryJson {
 
         $catalogFields = @('groups', 'tags', 'devices')
         $writtenFields = @{}
-        while ($jsonReader.Read() -and $jsonReader.TokenType -ne [Newtonsoft.Json.JsonToken]::EndObject) {
+        $lookupsComplete = $false
+        while ($jsonReader.Read()) {
+            if ($jsonReader.TokenType -eq [Newtonsoft.Json.JsonToken]::EndObject) {
+                $lookupsComplete = $true
+                break
+            }
             if ($jsonReader.TokenType -ne [Newtonsoft.Json.JsonToken]::PropertyName) { continue }
             $propertyName = [string]$jsonReader.Value
-            if (-not $jsonReader.Read()) { break }
+            if (-not $jsonReader.Read()) { throw "Dashboard payload '$PayloadPath' ended inside the lookups object." }
             if ($propertyName -notin $catalogFields) {
                 $jsonReader.Skip()
                 continue
@@ -15342,16 +15401,26 @@ function Get-DashboardPayloadSummaryJson {
 
             $jsonWriter.WriteStartArray()
             if ($jsonReader.TokenType -eq [Newtonsoft.Json.JsonToken]::StartArray) {
-                while ($jsonReader.Read() -and $jsonReader.TokenType -ne [Newtonsoft.Json.JsonToken]::EndArray) {
+                $devicesComplete = $false
+                while ($jsonReader.Read()) {
+                    if ($jsonReader.TokenType -eq [Newtonsoft.Json.JsonToken]::EndArray) {
+                        $devicesComplete = $true
+                        break
+                    }
                     if ($jsonReader.TokenType -ne [Newtonsoft.Json.JsonToken]::StartObject) {
                         $jsonReader.Skip()
                         continue
                     }
                     $jsonWriter.WriteStartObject()
-                    while ($jsonReader.Read() -and $jsonReader.TokenType -ne [Newtonsoft.Json.JsonToken]::EndObject) {
+                    $deviceComplete = $false
+                    while ($jsonReader.Read()) {
+                        if ($jsonReader.TokenType -eq [Newtonsoft.Json.JsonToken]::EndObject) {
+                            $deviceComplete = $true
+                            break
+                        }
                         if ($jsonReader.TokenType -ne [Newtonsoft.Json.JsonToken]::PropertyName) { continue }
                         $devicePropertyName = [string]$jsonReader.Value
-                        if (-not $jsonReader.Read()) { break }
+                        if (-not $jsonReader.Read()) { throw "Dashboard payload '$PayloadPath' ended inside a lookup device." }
                         if ($devicePropertyName -in @('id', 'n', 'g', 't')) {
                             $jsonWriter.WritePropertyName($devicePropertyName)
                             $devicePropertyToken = [Newtonsoft.Json.Linq.JToken]::ReadFrom($jsonReader)
@@ -15361,14 +15430,17 @@ function Get-DashboardPayloadSummaryJson {
                             $jsonReader.Skip()
                         }
                     }
+                    if (-not $deviceComplete) { throw "Dashboard payload '$PayloadPath' ended inside a lookup device." }
                     $jsonWriter.WriteEndObject()
                 }
+                if (-not $devicesComplete) { throw "Dashboard payload '$PayloadPath' ended inside the lookup devices array." }
             }
             else {
                 $jsonReader.Skip()
             }
             $jsonWriter.WriteEndArray()
         }
+        if (-not $lookupsComplete) { throw "Dashboard payload '$PayloadPath' ended inside the lookups object." }
 
         foreach ($missingField in $catalogFields) {
             if ($writtenFields.ContainsKey($missingField)) { continue }
@@ -22285,7 +22357,7 @@ function ConvertTo-NormalizedData {
         PayloadPath = $writerCloseResult.PayloadPath
     }
 }
-# ArtifactFingerprint: 46dc20e2adeee3ed466f9b2982bad200f6bbefa4c2a3723725d00385d672d0e1
+# ArtifactFingerprint: a6366cb7d5e4790c47305995f5e418049c6d8733d826e86f6205cd72143dd92c
 
 
 

@@ -2605,6 +2605,40 @@ function Read-GzipBytesFile {
     finally { $file.Dispose() }
 }
 
+function Test-CompiledBoundedContentNormalizationBoundsJsonWriterBuffer {
+    [CmdletBinding()]
+    param()
+    $tempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('compiled-writer-buffer-' + [guid]::NewGuid().ToString('N'))
+    try {
+        [void](New-Item -Path $tempRoot -ItemType Directory -Force)
+        Initialize-CompiledVulnContentProjector
+        $path = Join-Path $tempRoot 'rows.ndjson'
+        $row = '["' + ('x' * 100) + '",1,null]'
+        $largeRow = '["' + ('y' * 70000) + '",2,null]'
+        $rows = [string[]]@(([string[]]@($row) * 1200) + $largeRow)
+        [System.IO.File]::WriteAllLines($path, $rows, [System.Text.UTF8Encoding]::new($false))
+        $stream = [System.IO.MemoryStream]::new()
+        try {
+            $writer = [System.Text.Json.Utf8JsonWriter]::new($stream)
+            try {
+                $writer.WriteStartObject(); $writer.WritePropertyName('rows')
+                $method = [DefenderReporting.Store.BoundedContentNormalizer].GetMethod('CopyJsonLines', [System.Reflection.BindingFlags]'NonPublic,Static')
+                $arguments = [object[]]::new(2)
+                $arguments[0] = $writer.PSObject.BaseObject
+                $arguments[1] = $path.PSObject.BaseObject
+                [void]$method.Invoke($null, $arguments)
+                Assert-True ($writer.BytesPending -le 65536) 'Expected the JSON writer to flush buffered rows before the complete array is retained.'
+                $writer.WriteEndObject(); $writer.Flush()
+                $payload = [System.Text.Encoding]::UTF8.GetString($stream.ToArray()) | ConvertFrom-Json
+                Assert-True (@($payload.rows).Count -eq 1201 -and $payload.rows[0][0] -ceq ('x' * 100) -and $payload.rows[1200][0] -ceq ('y' * 70000) -and $payload.rows[1200][1] -eq 2 -and $null -eq $payload.rows[1200][2]) 'Expected flushing to preserve every row and value, including an oversized row.'
+            }
+            finally { $writer.Dispose() }
+        }
+        finally { $stream.Dispose() }
+    }
+    finally { if (Test-Path -LiteralPath $tempRoot) { Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue } }
+}
+
 function Test-CompiledBoundedContentNormalizationRawPayloadParity {
     [CmdletBinding()]
     param()

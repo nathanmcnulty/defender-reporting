@@ -716,7 +716,16 @@ public static class BoundedContentNormalizer
             writer.WriteEndArray();
         }
 
-        private static void CopyJsonLines(Utf8JsonWriter writer, string path) { writer.WriteStartArray(); foreach (var line in File.ReadLines(path, Utf8)) { if (String.IsNullOrWhiteSpace(line)) continue; writer.WriteRawValue(line, true); } writer.WriteEndArray(); }
+        private static void CopyJsonLines(Utf8JsonWriter writer, string path)
+        {
+            writer.WriteStartArray();
+            foreach (var line in File.ReadLines(path, Utf8)) {
+                if (String.IsNullOrWhiteSpace(line)) continue;
+                writer.WriteRawValue(line, true);
+                if (writer.BytesPending >= 65536) writer.Flush();
+            }
+            writer.WriteEndArray();
+        }
         private static void WriteIntArray(Utf8JsonWriter writer, int[] values) { writer.WriteStartArray(); if (values != null) foreach (var value in values) writer.WriteNumberValue(value); writer.WriteEndArray(); }
         private static void WriteNullableIntArray(Utf8JsonWriter writer, int[] values) { if (values == null || values.Length == 0) { writer.WriteNullValue(); return; } WriteIntArray(writer, values); }
         private static void WriteNullableStringArray(Utf8JsonWriter writer, string[] values) { if (values == null || values.Length == 0) { writer.WriteNullValue(); return; } writer.WriteStartArray(); foreach (var value in values) writer.WriteStringValue(value); writer.WriteEndArray(); }
