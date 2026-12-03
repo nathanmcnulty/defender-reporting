@@ -15199,9 +15199,9 @@ function Write-TemplatedHtml {
             [System.IO.FileMode]::Create,
             [System.IO.FileAccess]::Write,
             [System.IO.FileShare]::Read,
-            4096,
+            65536,
             [System.IO.FileOptions]::WriteThrough)
-        $writer = [System.IO.StreamWriter]::new($outputStream, [System.Text.UTF8Encoding]::new($false), 4096, $false)
+        $writer = [System.IO.StreamWriter]::new($outputStream, [System.Text.UTF8Encoding]::new($false), 65536, $false)
         $position = 0
         foreach ($segment in $Segments) {
             $placeholder = $segment.Placeholder
@@ -22357,7 +22357,7 @@ function ConvertTo-NormalizedData {
         PayloadPath = $writerCloseResult.PayloadPath
     }
 }
-# ArtifactFingerprint: a6366cb7d5e4790c47305995f5e418049c6d8733d826e86f6205cd72143dd92c
+# ArtifactFingerprint: c3961e3949c3fead4031e67e5bd25c9b4554c6b449446d4138518ff3e61d9d33
 
 
 

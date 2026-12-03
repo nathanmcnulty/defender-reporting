@@ -10,6 +10,8 @@ The biggest cache-integrity issue found during the pipeline review has been addr
 
 Compiled payload assembly flushes JSON fragments after 64 KiB of pending bytes; an individual fragment can exceed that threshold. Flushing can change compressed bytes, but not the decompressed payload.
 
+Self-contained dashboard generation uses larger buffered writes while retaining write-through file I/O. Base64 output and embedded payload inspection continue to cover single-line and wrapped payloads.
+
 The main remaining risks are process and breadth gaps rather than a missing core validator:
 
 1. Heavy live, large-dataset, and Azure acceptance gates are manual by design, with PR checklist attestation added on this branch.

@@ -2901,9 +2901,9 @@ function Write-TemplatedHtml {
             [System.IO.FileMode]::Create,
             [System.IO.FileAccess]::Write,
             [System.IO.FileShare]::Read,
-            4096,
+            65536,
             [System.IO.FileOptions]::WriteThrough)
-        $writer = [System.IO.StreamWriter]::new($outputStream, [System.Text.UTF8Encoding]::new($false), 4096, $false)
+        $writer = [System.IO.StreamWriter]::new($outputStream, [System.Text.UTF8Encoding]::new($false), 65536, $false)
         $position = 0
         foreach ($segment in $Segments) {
             $placeholder = $segment.Placeholder
