@@ -8,6 +8,8 @@ The project already has a solid validation spine: a deterministic preflight, hel
 
 The biggest cache-integrity issue found during the pipeline review has been addressed on this branch: normalized payload cache hits now validate payload bytes against the manifest hash, package-only payloads fail fast on mismatch, normal cached reuse falls back to live normalization if a cache entry changes after lookup, and zero-byte JavaScript library cache files are refreshed instead of reused. Cross-directory JavaScript library reuse requires a matching SHA-256 marker written when downloading or copying the library; unmarked older caches are not shared, but remain usable within their own export directory. The marker detects accidental changes, not malicious content or CDN authenticity.
 
+Compiled payload assembly flushes JSON fragments after 64 KiB of pending bytes; an individual fragment can exceed that threshold. Flushing can change compressed bytes, but not the decompressed payload.
+
 The main remaining risks are process and breadth gaps rather than a missing core validator:
 
 1. Heavy live, large-dataset, and Azure acceptance gates are manual by design, with PR checklist attestation added on this branch.

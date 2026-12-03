@@ -945,7 +945,16 @@ public static class BoundedContentNormalizer
             writer.WriteEndArray();
         }
 
-        private static void CopyJsonLines(Utf8JsonWriter writer, string path) { writer.WriteStartArray(); foreach (var line in File.ReadLines(path, Utf8)) { if (String.IsNullOrWhiteSpace(line)) continue; writer.WriteRawValue(line, true); } writer.WriteEndArray(); }
+        private static void CopyJsonLines(Utf8JsonWriter writer, string path)
+        {
+            writer.WriteStartArray();
+            foreach (var line in File.ReadLines(path, Utf8)) {
+                if (String.IsNullOrWhiteSpace(line)) continue;
+                writer.WriteRawValue(line, true);
+                if (writer.BytesPending >= 65536) writer.Flush();
+            }
+            writer.WriteEndArray();
+        }
         private static void WriteIntArray(Utf8JsonWriter writer, int[] values) { writer.WriteStartArray(); if (values != null) foreach (var value in values) writer.WriteNumberValue(value); writer.WriteEndArray(); }
         private static void WriteNullableIntArray(Utf8JsonWriter writer, int[] values) { if (values == null || values.Length == 0) { writer.WriteNullValue(); return; } WriteIntArray(writer, values); }
         private static void WriteNullableStringArray(Utf8JsonWriter writer, string[] values) { if (values == null || values.Length == 0) { writer.WriteNullValue(); return; } writer.WriteStartArray(); foreach (var value in values) writer.WriteStringValue(value); writer.WriteEndArray(); }
@@ -22348,7 +22357,7 @@ function ConvertTo-NormalizedData {
         PayloadPath = $writerCloseResult.PayloadPath
     }
 }
-# ArtifactFingerprint: f956ebff7253728b14e39058ea66e2b17a8f6f8ccedeed30f5373f2406df6f31
+# ArtifactFingerprint: a6366cb7d5e4790c47305995f5e418049c6d8733d826e86f6205cd72143dd92c
 
 
 
