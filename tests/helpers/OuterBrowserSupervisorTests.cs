@@ -184,19 +184,30 @@ namespace OuterSupervisorTests {
         public static void ChildSurvival(string pwsh, string marker) {
             var f = new NativeFault { Fault = "success" };
             string path = marker.Replace("'", "''");
+            string acknowledgement = marker + ".observed";
+            string acknowledgementPath = acknowledgement.Replace("'", "''");
             string child = "[IO.File]::WriteAllText('" + path + "',[string]$PID); Start-Sleep -Seconds 30";
             string encoded = Convert.ToBase64String(System.Text.Encoding.Unicode.GetBytes(child));
-            string root = "Start-Sleep -Seconds 2; Start-Process -FilePath '" + pwsh.Replace("'", "''") +
+            // Admission plus this delay exceeds the old observer timeout before the child exists.
+            string root = "Start-Sleep -Seconds 11; Start-Process -FilePath '" + pwsh.Replace("'", "''") +
                 "' -ArgumentList @('-NoProfile','-NonInteractive','-EncodedCommand','" + encoded +
-                "'); while (-not [IO.File]::Exists('" + path + "')) { Start-Sleep -Milliseconds 20 }; Start-Sleep -Seconds 2";
+                "'); while (-not [IO.File]::Exists('" + path + "')) { Start-Sleep -Milliseconds 20 }; " +
+                "$watch = [Diagnostics.Stopwatch]::StartNew(); while (-not [IO.File]::Exists('" + acknowledgementPath +
+                "')) { if ($watch.ElapsedMilliseconds -ge 12000) { throw 'Child observer did not acknowledge the handle.' }; Start-Sleep -Milliseconds 20 }; Start-Sleep -Seconds 2";
+            using var observerStop = new CancellationTokenSource();
             var observer = Task.Run(() => {
-                var clock = Stopwatch.StartNew();
-                while (clock.ElapsedMilliseconds < 12000) {
+                while (!observerStop.IsCancellationRequested) {
                     if (File.Exists(marker)) {
                         int pid;
-                        if (Int32.TryParse(File.ReadAllText(marker), out pid) && pid > 0) {
+                        string contents;
+                        try { contents = File.ReadAllText(marker); }
+                        catch (IOException) { Thread.Sleep(10); continue; }
+                        if (Int32.TryParse(contents, out pid) && pid > 0) {
                             var handle = new KernelHandle(LaunchBound.Native.OpenProcess(0x100000, false, pid));
-                            if (!handle.IsInvalid) return handle;
+                            if (!handle.IsInvalid) {
+                                try { File.WriteAllText(acknowledgement, "observed"); return handle; }
+                                catch { handle.Dispose(); throw; }
+                            }
                             handle.Dispose();
                         }
                     }
@@ -205,7 +216,9 @@ namespace OuterSupervisorTests {
                 return null;
             });
             var report = new OuterResult();
-            int result = OuterBrowserSupervisor.RunCore(pwsh, new[] { "-NoProfile", "-NonInteractive", "-EncodedCommand", Convert.ToBase64String(System.Text.Encoding.Unicode.GetBytes(root)) }, f, report);
+            int result;
+            try { result = OuterBrowserSupervisor.RunCore(pwsh, new[] { "-NoProfile", "-NonInteractive", "-EncodedCommand", Convert.ToBase64String(System.Text.Encoding.Unicode.GetBytes(root)) }, f, report); }
+            finally { observerStop.Cancel(); }
             Require(observer.Wait(12000), "child observer timeout");
             using (var childHandle = observer.Result) {
                 Require(result == 1 && f.MaxActive >= 2 && f.RootExitObserved && f.AbortConfirmed && childHandle != null &&
@@ -215,6 +228,7 @@ namespace OuterSupervisorTests {
                     ", abortConfirmed=" + f.AbortConfirmed + ", observer=" + (childHandle != null));
             }
             if (File.Exists(marker)) File.Delete(marker);
+            if (File.Exists(acknowledgement)) File.Delete(acknowledgement);
         }
     }
 }

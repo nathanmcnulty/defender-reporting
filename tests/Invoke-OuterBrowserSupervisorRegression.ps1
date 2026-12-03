@@ -19,7 +19,7 @@ try {
     [OuterSupervisorTests.Tests]::Watchdog([Environment]::ProcessPath, (Join-Path $directory 'watchdog'))
 }
 finally {
-    foreach ($name in @('marker', 'child', 'inner', 'watchdog')) {
+    foreach ($name in @('marker', 'child', 'child.observed', 'inner', 'watchdog')) {
         $file = Join-Path $directory $name
         if (Test-Path -LiteralPath $file -PathType Leaf) { Remove-Item -LiteralPath $file -Force }
     }
