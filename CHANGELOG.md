@@ -10,6 +10,12 @@ All notable changes to this project will be documented in this file.
 - Azure release packages now receive a generated, self-contained template publisher instead of relying on repository-only `build/` files.
 - Package validation now exercises the staged and extracted template publisher with `-WhatIf`, and package manifests record its source fingerprint and payload hash.
 
+### Dashboard publication safeguards
+
+#### Fixed
+- Cross-directory JavaScript library cache reuse now requires a matching SHA-256 marker (including caches under hidden directories); changed or unmarked shared caches are skipped and changed marked local caches are refreshed.
+- Daily demo publication rejects a linked `exports` directory, copies outputs without dereferencing links, and rejects dangling linked outputs before staging.
+
 ## 2026-07-13
 
 ### Function App large-dataset validation

@@ -12184,9 +12184,23 @@ function Get-LocalDashboardRepositoryRoot {
     return $null
 }
 
+function Test-DashboardLibraryCacheIntegrity {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    $hashPath = $Path + '.sha256'
+    if (-not (Test-Path -LiteralPath $hashPath -PathType Leaf)) {
+        return $false
+    }
+
+    $expectedHash = [System.IO.File]::ReadAllText($hashPath).Trim()
+    return ($expectedHash -match '^[a-fA-F0-9]{64}$' -and $expectedHash -eq (Get-FileSha256Hex -Path $Path))
+}
+
 function Find-SharedDashboardLibraryCacheFile {
     [CmdletBinding()]
-    [OutputType([string])]
+    [OutputType([pscustomobject])]
     param(
         [Parameter(Mandatory = $true)]
         [string]$CacheFileName
@@ -12206,12 +12220,21 @@ function Find-SharedDashboardLibraryCacheFile {
             continue
         }
 
-        $cacheMatch = Get-ChildItem -LiteralPath $searchRoot -Filter $CacheFileName -File -Recurse -ErrorAction SilentlyContinue |
-            Where-Object { $_.DirectoryName.EndsWith($libraryCacheSuffix, [System.StringComparison]::OrdinalIgnoreCase) -and $_.Length -gt 0 } |
-            Select-Object -First 1
+        $cacheMatches = Get-ChildItem -LiteralPath $searchRoot -Filter $CacheFileName -File -Recurse -Force -ErrorAction SilentlyContinue |
+            Where-Object { $_.DirectoryName.EndsWith($libraryCacheSuffix, [System.StringComparison]::OrdinalIgnoreCase) -and $_.Length -gt 0 }
 
-        if ($null -ne $cacheMatch) {
-            return $cacheMatch.FullName
+        foreach ($cacheMatch in $cacheMatches) {
+            $hashPath = $cacheMatch.FullName + '.sha256'
+            if (-not (Test-Path -LiteralPath $hashPath -PathType Leaf)) {
+                continue
+            }
+
+            if (-not (Test-DashboardLibraryCacheIntegrity -Path $cacheMatch.FullName)) {
+                Write-Warning "Shared cached library '$($cacheMatch.FullName)' failed its integrity check; skipping."
+                continue
+            }
+
+            return [pscustomobject]@{ Path = $cacheMatch.FullName; Sha256 = [System.IO.File]::ReadAllText($hashPath).Trim() }
         }
     }
 
@@ -12254,9 +12277,12 @@ function Save-JSLibraryFile {
         $cacheFileName = [System.IO.Path]::GetFileName($cachePath)
         if (Test-Path -LiteralPath $cachePath -PathType Leaf) {
             $cachedLibrary = Get-Item -LiteralPath $cachePath
-            if ($cachedLibrary.Length -le 0) {
-                Write-Warning "Cached $Name library was empty; refreshing."
+            $cacheHashPath = $cachePath + '.sha256'
+            if ($cachedLibrary.Length -le 0 -or
+                ((Test-Path -LiteralPath $cacheHashPath -PathType Leaf) -and -not (Test-DashboardLibraryCacheIntegrity -Path $cachePath))) {
+                Write-Warning "Cached $Name library was empty or failed its integrity check; refreshing."
                 Remove-Item -LiteralPath $cachePath -Force -ErrorAction SilentlyContinue
+                Remove-Item -LiteralPath $cacheHashPath -Force -ErrorAction SilentlyContinue
             }
             else {
                 Copy-Item -LiteralPath $cachePath -Destination $OutputPath -Force
@@ -12267,15 +12293,20 @@ function Save-JSLibraryFile {
     }
 
     if (-not [string]::IsNullOrWhiteSpace($cacheFileName)) {
-        $sharedCachePath = Find-SharedDashboardLibraryCacheFile -CacheFileName $cacheFileName
-        if (-not [string]::IsNullOrWhiteSpace($sharedCachePath)) {
-            Copy-Item -LiteralPath $sharedCachePath -Destination $OutputPath -Force
-            if (-not [string]::IsNullOrWhiteSpace($cachePath) -and -not $sharedCachePath.Equals($cachePath, [System.StringComparison]::OrdinalIgnoreCase)) {
-                Copy-Item -LiteralPath $sharedCachePath -Destination $cachePath -Force
+        $sharedCache = Find-SharedDashboardLibraryCacheFile -CacheFileName $cacheFileName
+        if ($null -ne $sharedCache) {
+            Copy-Item -LiteralPath $sharedCache.Path -Destination $OutputPath -Force
+            if ((Get-FileSha256Hex -Path $OutputPath) -eq $sharedCache.Sha256) {
+                if (-not [string]::IsNullOrWhiteSpace($cachePath) -and -not $sharedCache.Path.Equals($cachePath, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    Copy-Item -LiteralPath $OutputPath -Destination $cachePath -Force
+                    [System.IO.File]::WriteAllText(($cachePath + '.sha256'), $sharedCache.Sha256)
+                }
+
+                Write-Information "Reusing shared cached $Name library" -InformationAction Continue
+                return $OutputPath
             }
 
-            Write-Information "Reusing shared cached $Name library" -InformationAction Continue
-            return $OutputPath
+            Write-Warning "Shared cached $Name library changed while being copied; downloading it again."
         }
     }
 
@@ -12290,6 +12321,7 @@ function Save-JSLibraryFile {
 
         if ($cachePath) {
             Copy-Item -LiteralPath $OutputPath -Destination $cachePath -Force
+            [System.IO.File]::WriteAllText(($cachePath + '.sha256'), (Get-FileSha256Hex -Path $cachePath))
         }
         Write-Information "  $Name downloaded successfully" -InformationAction Continue
         return $OutputPath
@@ -21777,7 +21809,7 @@ function ConvertTo-NormalizedData {
         PayloadPath = $writerCloseResult.PayloadPath
     }
 }
-# ArtifactFingerprint: 155e9dd37484b2d2509df9b9536b566e14de632799e7531637af3a96f04f3fc8
+# ArtifactFingerprint: 4a014a78396c10dd59ab75561123fb9b7cd00fc1c058ad3255f50997c8b50d9a
 
 
 
