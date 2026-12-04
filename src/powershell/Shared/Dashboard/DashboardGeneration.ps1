@@ -4460,9 +4460,8 @@ function Get-NormalizationExecutionPlan {
         [Parameter(Mandatory = $true)][string]$Path,
         [Parameter(Mandatory = $false)][string]$DeliveryMode = 'SelfContained',
         [Parameter(Mandatory = $false)][ValidateRange(1000, 1000000)][int]$MaximumInProcessContentTemplates = 10000,
-        # Set when the caller writes the payload directly without direct-merge device lookups.
-        [Parameter(Mandatory = $false)][switch]$CompiledPayloadSupported,
-        [Parameter(Mandatory = $false)][switch]$UseExperimentalCompiledSmallPayload
+        # Set when the caller writes the payload directly without direct-merge device lookups and has not opted out of compiled normalization.
+        [Parameter(Mandatory = $false)][switch]$CompiledPayloadSupported
     )
 
     $manifestPath = Join-Path $Path 'synthetic-manifest.json'
@@ -4488,7 +4487,7 @@ function Get-NormalizationExecutionPlan {
     $machineInputFile = @(Get-ChildItem -LiteralPath $Path -Filter 'Machines_Current.json*' -File -ErrorAction SilentlyContinue | Select-Object -First 1)
     $hasMachineInput = if ($machineInputFile.Count -eq 0) { $false } else { $null -ne (Read-VulnNdjsonLinesFromPath -Path $machineInputFile[0].FullName | Select-Object -First 1) }
     $hasEnrichmentInput = @(Get-ChildItem -LiteralPath $Path -Filter 'AdvancedHunting_Current.json*' -File -ErrorAction SilentlyContinue).Count -gt 0 -or @(Get-ChildItem -LiteralPath $Path -Filter 'NvdCve_Current.json*' -File -ErrorAction SilentlyContinue).Count -gt 0
-    $compiledContentEligible = $requiresPartitionedContent -or ($CompiledPayloadSupported -and $UseExperimentalCompiledSmallPayload -and (Test-Path -LiteralPath $dictionaryPath -PathType Leaf))
+    $compiledContentEligible = $requiresPartitionedContent -or ($CompiledPayloadSupported -and (Test-Path -LiteralPath $dictionaryPath -PathType Leaf))
     $estimatedPrivateMemoryMb = if ($compiledContentEligible) {
         [math]::Round((160 + ($deviceProfileCount * 0.001) + ($contentTemplateCount * 0.0012)), 1)
     }
@@ -4515,7 +4514,6 @@ function Get-NormalizationExecutionPlan {
         EstimatedWorkingSetMb = $estimatedWorkingSetMb
         MaximumInProcessContentTemplates = $MaximumInProcessContentTemplates
         CompiledPayloadSupported = [bool]$CompiledPayloadSupported
-        UseExperimentalCompiledSmallPayload = [bool]$UseExperimentalCompiledSmallPayload
         HasMachineInput = $hasMachineInput
         HasEnrichmentInput = $hasEnrichmentInput
         SafeToExecute = (-not $requiresPartitionedContent -or $compiledContentEligible)
@@ -9855,12 +9853,9 @@ function ConvertTo-NormalizedData {
         [Parameter(Mandatory = $false)]
         [switch]$DirectMergeDeviceLookup,
 
-        # Forces the in-process streaming normalizer when the content cardinality allows it (compatibility/diagnostics).
+        # Opts out of the default compiled normalizer and forces the legacy in-process streaming normalizer when the content cardinality allows it.
         [Parameter(Mandatory = $false)]
-        [switch]$DisableCompiledContentNormalization,
-
-        [Parameter(Mandatory = $false)]
-        [switch]$UseExperimentalCompiledSmallPayload
+        [switch]$DisableCompiledContentNormalization
     )
 
     Write-Information '  Normalizing data structure...' -InformationAction Continue
@@ -9875,7 +9870,7 @@ function ConvertTo-NormalizedData {
     if ($unsupportedCompiledInventoryComparer) {
         $compiledPayloadSupported = $false
     }
-    $executionPlan = Get-NormalizationExecutionPlan -Path $DataPath -CompiledPayloadSupported:$compiledPayloadSupported -UseExperimentalCompiledSmallPayload:$UseExperimentalCompiledSmallPayload
+    $executionPlan = Get-NormalizationExecutionPlan -Path $DataPath -CompiledPayloadSupported:$compiledPayloadSupported
     if ($executionPlan.ContentNormalizationMode -eq 'compiled-bounded-standard-payload') {
         if ([string]::IsNullOrWhiteSpace($PayloadOutputPath) -or -not $ConsumeLookupsOnPayloadClose) { throw 'Compiled bounded content normalization requires direct payload output and lookup consumption.' }
         if ($DirectMergeDeviceLookup) { throw 'Experimental direct-merge device lookup requires in-process normalization; high-cardinality content requires a preloaded machine lookup.' }

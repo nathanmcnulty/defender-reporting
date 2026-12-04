@@ -122,9 +122,9 @@ $sharedHelperRegressionTests = @(
     @{ Name = 'Test-ConvertToNormalizedDataPreservesOptionalNvdFallback'; SuccessMessage = 'Optional NVD fallback normalization checks passed.' }
     @{ Name = 'Test-ConvertToNormalizedDataCanConsumeLookupsOnPayloadClose'; SuccessMessage = 'Consuming payload-close lookup checks passed.' }
     @{ Name = 'Test-ConvertToNormalizedDataContentStorePathDoesNotUseLegacyDictionaryReader'; SuccessMessage = 'Content-store streaming normalization checks passed.' }
-    @{ Name = 'Test-RunbookBenchmarkPublicationReaderOptIn'; SuccessMessage = 'Runbook benchmark reader opt-in/default and trial flag forwarding checks passed.' }
+    @{ Name = 'Test-RunbookBenchmarkOptimizationDefault'; SuccessMessage = 'Runbook benchmark optimization defaults, opt-outs and trial flag forwarding checks passed.' }
     @{ Name = 'Test-BenchmarkPortableMemoryCountersRefresh'; SuccessMessage = 'Portable process memory refresh checks passed.' }
-    @{ Name = 'Test-RunbookExperimentalNormalizationCacheIsolation'; SuccessMessage = 'Experimental normalization cache isolation checks passed.' }
+    @{ Name = 'Test-RunbookCompiledNormalizationDefaultAndOptOut'; SuccessMessage = 'Runbook compiled normalization default, opt-out and shared cache checks passed.' }
     @{ Name = 'Test-CompiledBoundedContentNormalizationRejectsIncompatibleMode'; SuccessMessage = 'Compiled normalization incompatible-mode guards passed.' }
     @{ Name = 'Test-ConvertToNormalizedDataSupportsDirectMergeDeviceLookup'; SuccessMessage = 'Direct-merge device lookup success-path checks passed.' }
     @{ Name = 'Test-ConvertToNormalizedDataDirectMergeDeviceLookupRejectsOutOfOrderMachineStream'; SuccessMessage = 'Direct-merge device lookup exact-order guard checks passed.' }
@@ -214,6 +214,7 @@ $sharedHelperRegressionTests = @(
     @{ Name = 'Test-CompiledBoundedStagingCleanupSurfacesDisposalAndProbeFailure'; SuccessMessage = 'Compiled bounded staging disposal and probe hardening checks passed.' }
     @{ Name = 'Test-CompiledBoundedContentNormalizationExpandedParity'; SuccessMessage = 'Compiled bounded content normalization expanded-parity checks passed.' }
     @{ Name = 'Test-SyntheticUploadManifestSelectsRawReplayArtifact'; SuccessMessage = 'Synthetic raw replay upload-manifest checks passed.' }
+    @{ Name = 'Test-AzureValidationSeedSelection'; SuccessMessage = 'Azure replay seed selection checks passed.' }
     @{ Name = 'Test-AtomicDashboardExecutableDiscovery'; SuccessMessage = 'Atomic executable discovery duplicate PATH, caller mock, and non-Windows fallback checks passed.' }
 )
 

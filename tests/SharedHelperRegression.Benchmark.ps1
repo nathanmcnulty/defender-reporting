@@ -446,15 +446,17 @@ function Test-BenchmarkEvidenceEnvelopeWritesTransactionally {
     }
 }
 
-function Test-RunbookBenchmarkPublicationReaderOptIn {
+function Test-RunbookBenchmarkOptimizationDefault {
     [CmdletBinding()]
     param()
 
     $repoRoot = Split-Path $PSScriptRoot -Parent
     $benchmarkPath = Join-Path $PSScriptRoot 'Measure-RunbookOnlyAzureBenchmark.ps1'
     $benchmarkAst = [System.Management.Automation.Language.Parser]::ParseFile($benchmarkPath, [ref]$null, [ref]$null)
-    $parameter = $benchmarkAst.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq 'UseBoundedPublicationMetadataReader' }
-    Assert-True ($parameter.DefaultValue.Extent.Text -eq '$false') 'Benchmark reader flag must default false.'
+    foreach ($name in @('UseBoundedPublicationMetadataReader', 'UseCompiledNormalization')) {
+        $parameter = $benchmarkAst.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq $name }
+        Assert-True ($parameter.DefaultValue.Extent.Text -eq '$true') "Benchmark $name flag must default true."
+    }
     $startDefinition = $benchmarkAst.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Start-RunbookBenchmark' }, $true)
     . ([scriptblock]::Create($startDefinition.Extent.Text))
     . (Join-Path $PSScriptRoot 'helpers/TestScriptSupport.ps1')
@@ -467,38 +469,72 @@ function Test-RunbookBenchmarkPublicationReaderOptIn {
     $script:AutomationAccountName = 'fixture'
     $script:AutomationResourceGroup = 'fixture'
     $script:RunbookName = 'fixture'
+    $script:StorageAccountName = 'fixturestorage'
     $script:DashboardDeliveryMode = 'Dual'
     $script:UseExistingExportsOnly = $true
     $script:UseDirectMergeDeviceLookup = $true
-    foreach ($enabled in @($false, $true)) {
+    foreach ($enabled in @($true, $false)) {
         $script:UseBoundedPublicationMetadataReader = $enabled
-        $script:UseExperimentalCompiledSmallPayload = $enabled
+        $script:UseCompiledNormalization = $enabled
         $null = Start-RunbookBenchmark -Confirm:$false
-        Assert-True (($script:ReaderBenchmarkArguments -contains 'UseBoundedPublicationMetadataReader=true') -eq $enabled) 'Benchmark job reader selection differs from requested treatment.'
-        Assert-True (($script:ReaderBenchmarkArguments -contains 'UseExperimentalCompiledSmallPayload=true') -eq $enabled) 'Benchmark job compiled-small-payload selection differs from requested treatment.'
+        Assert-True (($script:ReaderBenchmarkArguments -contains 'UseBoundedPublicationMetadataReader=false') -eq (-not $enabled)) 'Benchmark job reader selection differs from requested treatment.'
+        Assert-True (($script:ReaderBenchmarkArguments -contains 'UseCompiledNormalization=false') -eq (-not $enabled)) 'Benchmark job compiled normalization selection differs from requested treatment.'
+        Assert-True (@($script:ReaderBenchmarkArguments | Where-Object { $_ -match '^Use(BoundedPublicationMetadataReader|CompiledNormalization)=true$' }).Count -eq 0) 'Benchmark must not pass default-on flags to older runbooks.'
         Assert-True ($script:ReaderBenchmarkArguments -contains 'UseExistingExportsOnly=true' -and $script:ReaderBenchmarkArguments -contains 'UseDirectMergeDeviceLookup=true') 'Benchmark omitted replay/direct-merge trial flags.'
+        Assert-True ($script:ReaderBenchmarkArguments -contains 'StorageAccountName=fixturestorage') 'Benchmark job must use the storage account selected for seeding and evidence.'
     }
     Assert-True ($benchmarkAst.Extent.Text.Contains('use_bounded_publication_metadata_reader = $script:UseBoundedPublicationMetadataReader')) 'Benchmark must record its reader selection.'
-    Assert-True ($benchmarkAst.Extent.Text.Contains('use_experimental_compiled_small_payload = $script:UseExperimentalCompiledSmallPayload')) 'Benchmark must record its compiled-small-payload selection.'
+    Assert-True ($benchmarkAst.Extent.Text.Contains('use_compiled_normalization = $script:UseCompiledNormalization')) 'Benchmark must record its compiled normalization selection.'
     $validationAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'Invoke-AzureRunbookValidation.ps1'), [ref]$null, [ref]$null)
-    $validationParameter = $validationAst.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq 'UseBoundedPublicationMetadataReader' }
-    Assert-True ($validationParameter.DefaultValue.Extent.Text -eq '$false') 'Guarded wrapper must default to legacy reading.'
+    foreach ($name in @('UseBoundedPublicationMetadataReader', 'UseCompiledNormalization')) {
+        $validationParameter = $validationAst.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq $name }
+        Assert-True ($validationParameter.DefaultValue.Extent.Text -eq '$true') "Guarded wrapper $name must default true."
+    }
     Assert-True ($validationAst.Extent.Text.Contains('-UseBoundedPublicationMetadataReader $UseBoundedPublicationMetadataReader -UseDirectMergeDeviceLookup:$UseDirectMergeDeviceLookup')) 'Guarded wrapper must forward trial treatment flags.'
-    Assert-True ($validationAst.Extent.Text.Contains('-UseExperimentalCompiledSmallPayload:$UseExperimentalCompiledSmallPayload')) 'Guarded wrapper must forward the compiled-small-payload trial flag.'
+    Assert-True ($validationAst.Extent.Text.Contains('-UseCompiledNormalization $UseCompiledNormalization')) 'Guarded wrapper must forward the compiled normalization flag.'
     $functionBuilder = Get-Content (Join-Path $repoRoot 'build/azure/Build-FunctionApp.ps1') -Raw
-    Assert-True ($functionBuilder.Contains('$UseBoundedPublicationMetadataReader = $false') -and -not $functionBuilder.Contains('$env:USE_BOUNDED_PUBLICATION_METADATA_READER')) 'Function must stay legacy without a new setting.'
-    Assert-True ($functionBuilder.Contains('$UseExperimentalCompiledSmallPayload = $false') -and -not $functionBuilder.Contains('$env:USE_EXPERIMENTAL_COMPILED_SMALL_PAYLOAD')) 'Function must keep the experimental compiled-small-payload path disabled.'
+    Assert-True ($functionBuilder.Contains('$UseBoundedPublicationMetadataReader = $true') -and -not $functionBuilder.Contains('$env:USE_BOUNDED_PUBLICATION_METADATA_READER')) 'Function must use the bounded reader without a new setting.'
+    Assert-True ($functionBuilder.Contains('$UseCompiledNormalization = $true') -and -not $functionBuilder.Contains('$env:USE_COMPILED_NORMALIZATION')) 'Function must use compiled normalization without a new setting.'
 }
 
-function Test-RunbookExperimentalNormalizationCacheIsolation {
+function Test-AzureValidationSeedSelection {
+    [CmdletBinding()]
+    param()
+
+    $validationAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'Invoke-AzureRunbookValidation.ps1'), [ref]$null, [ref]$null)
+    $definition = $validationAst.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Test-AzureValidationSeedFile' }, $true)
+    Assert-True ($null -ne $definition) 'Expected a testable Azure replay seed selection function.'
+    . ([scriptblock]::Create($definition.Extent.Text))
+    foreach ($name in @('Machines_Current.json.gz', 'AdvancedHunting_Current.json.gz', 'NvdCve_Current.json.gz', 'synthetic-manifest.json', 'benchmark-dataset.json')) {
+        Assert-True (Test-AzureValidationSeedFile -Name $name -Mode 'ContentReplay') "Expected content replay to include $name."
+        Assert-True (Test-AzureValidationSeedFile -Name $name -Mode 'RawReplay') "Expected raw replay to include $name."
+    }
+    Assert-True (Test-AzureValidationSeedFile -Name 'VulnCurrentRefs.json.gz' -Mode 'ContentReplay') 'Expected content replay refs.'
+    Assert-True (Test-AzureValidationSeedFile -Name 'VulnHistoryRefs_2026Q1.json.gz' -Mode 'ContentReplay') 'Expected content replay history refs.'
+    Assert-True (-not (Test-AzureValidationSeedFile -Name 'VulnCurrentRefs.json.gz' -Mode 'RawReplay')) 'Raw replay must not seed content refs.'
+    Assert-True (Test-AzureValidationSeedFile -Name 'VulnExport_2026-01-01.json.gz' -Mode 'RawReplay') 'Expected raw replay export.'
+    Assert-True (-not (Test-AzureValidationSeedFile -Name 'VulnExport_current.json.gz' -Mode 'RawReplay')) 'Raw replay must not seed the current-store artifact.'
+    Assert-True (-not (Test-AzureValidationSeedFile -Name 'unrelated.txt' -Mode 'ContentReplay')) 'Content replay must exclude unrelated files.'
+    Assert-True (Test-AzureValidationSeedFile -Name 'unrelated.txt' -Mode 'Exact') 'Exact replay must include all root files.'
+}
+
+function Test-RunbookCompiledNormalizationDefaultAndOptOut {
     [CmdletBinding()]
     param()
 
     $repoRoot = Split-Path $PSScriptRoot -Parent
     $runbookPath = Join-Path $repoRoot 'build\azure\runbook-source.ps1'
     $runbookAst = [System.Management.Automation.Language.Parser]::ParseFile($runbookPath, [ref]$null, [ref]$null)
-    $parameter = $runbookAst.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq 'UseExperimentalCompiledSmallPayload' }
-    Assert-True ($parameter.DefaultValue.Extent.Text -eq '$false') 'Runbook compiled-small-payload flag must default false.'
+    foreach ($name in @('UseCompiledNormalization', 'UseBoundedPublicationMetadataReader')) {
+        $parameter = $runbookAst.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq $name }
+        Assert-True ($null -ne $parameter -and $parameter.StaticType -eq [bool] -and $parameter.DefaultValue.Extent.Text -eq '$true') "Runbook $name must be a bool that defaults true so false opts out."
+    }
+    Assert-True (-not $runbookAst.Extent.Text.Contains('UseExperimentalCompiledSmallPayload')) 'Runbook must not keep the experimental compiled flag.'
+
+    $planCall = $runbookAst.Find({ param($node) $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq 'Get-NormalizationExecutionPlan' }, $true)
+    Assert-True ($planCall.Extent.Text.Contains('-CompiledPayloadSupported:($UseCompiledNormalization -and ')) 'Runbook plan must only advertise compiled payload support when compiled normalization is enabled.'
+    $normalizeCall = $runbookAst.Find({ param($node) $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq 'ConvertTo-NormalizedData' }, $true)
+    Assert-True ($normalizeCall.Extent.Text.Contains('-DisableCompiledContentNormalization:(-not $UseCompiledNormalization)')) 'Runbook must map UseCompiledNormalization=false to the in-process opt-out.'
 
     $lookupAssignments = @($runbookAst.FindAll({
                 param($node)
@@ -517,13 +553,13 @@ function Test-RunbookExperimentalNormalizationCacheIsolation {
     function Get-NormalizedPayloadCacheEntry {
         param($BasePath, [switch]$SkipObservedWindowMerge)
         if ($BasePath -ne $tempExports -or [bool]$SkipObservedWindowMerge -ne $skipObservedWindowMerge) { throw 'Unexpected cache lookup arguments.' }
-        $script:ExperimentalCacheLookupCalls++
+        $script:NormalizationCacheLookupCalls++
         return [PSCustomObject]@{ Kind = 'lookup' }
     }
     function Publish-NormalizedPayloadCache {
         param($BasePath, $PayloadPath, $VulnCount, $DeviceCount, $CveCount, $Quality, $SourceMetadata, [switch]$SkipObservedWindowMerge)
         if ($BasePath -ne $tempExports -or $PayloadPath -ne $tempPayloadPath -or $VulnCount -ne 1 -or $DeviceCount -ne 1 -or $CveCount -ne 1 -or $Quality -ne $normalizedQuality -or $null -ne $SourceMetadata -or [bool]$SkipObservedWindowMerge -ne $skipObservedWindowMerge) { throw 'Unexpected cache publication arguments.' }
-        $script:ExperimentalCachePublishCalls++
+        $script:NormalizationCachePublishCalls++
         return [PSCustomObject]@{ Kind = 'publication' }
     }
     $tempExports = 'fixture'
@@ -534,21 +570,14 @@ function Test-RunbookExperimentalNormalizationCacheIsolation {
     $cveCount = 1
     $normalizedQuality = $null
     $sourceMetadata = $null
-    foreach ($UseExperimentalCompiledSmallPayload in @($false, $true)) {
-        $script:ExperimentalCacheLookupCalls = 0
-        $script:ExperimentalCachePublishCalls = 0
+    foreach ($UseCompiledNormalization in @($true, $false)) {
+        $script:NormalizationCacheLookupCalls = 0
+        $script:NormalizationCachePublishCalls = 0
         . ([scriptblock]::Create($lookupAssignments[0].Extent.Text))
         . ([scriptblock]::Create($publicationAssignments[0].Extent.Text))
-        if ($UseExperimentalCompiledSmallPayload) {
-            Assert-True ($script:ExperimentalCacheLookupCalls -eq 0 -and $null -eq $payloadCacheEntry) 'Experimental runs must not read the normal payload cache.'
-            Assert-True ($script:ExperimentalCachePublishCalls -eq 0 -and $null -eq $cacheEntry) 'Experimental runs must not publish into the normal payload cache.'
-        }
-        else {
-            Assert-True ($script:ExperimentalCacheLookupCalls -eq 1 -and $payloadCacheEntry.Kind -eq 'lookup') 'Default runs must retain payload cache lookup.'
-            Assert-True ($script:ExperimentalCachePublishCalls -eq 1 -and $cacheEntry.Kind -eq 'publication') 'Default runs must retain payload cache publication.'
-        }
+        Assert-True ($script:NormalizationCacheLookupCalls -eq 1 -and $payloadCacheEntry.Kind -eq 'lookup') "Runs with UseCompiledNormalization=$UseCompiledNormalization must use payload cache lookup."
+        Assert-True ($script:NormalizationCachePublishCalls -eq 1 -and $cacheEntry.Kind -eq 'publication') "Runs with UseCompiledNormalization=$UseCompiledNormalization must publish to the payload cache."
     }
-    Assert-True ($runbookAst.Extent.Text.Contains('-UseExperimentalCompiledSmallPayload:$UseExperimentalCompiledSmallPayload')) 'Runbook must forward the experimental flag.'
 }
 
 function Test-BenchmarkWorkloadProfilesArePinned {

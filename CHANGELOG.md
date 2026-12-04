@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+### Compiled normalization by default
+
+#### Changed
+- Azure runbook and Function App normalization now uses the compiled bounded normalizer for every eligible direct-payload workload, not only above 10,000 content templates. Below that threshold it uses an in-process-compatible payload contract that writes the same payload bytes as the PowerShell normalizer. Set the runbook parameter `UseCompiledNormalization` to `false` to use the PowerShell normalizer; the PowerShell normalizer also remains the automatic fallback when the inventory key comparer is unsupported.
+- Compiled and PowerShell normalization share the normalized payload cache, so unchanged exports skip normalization on either path.
+- Dashboard publication reads metadata and asset references from recovery, prior and candidate roots with the bounded streaming reader by default. Set `UseBoundedPublicationMetadataReader` to `false` to restore whole-HTML reading.
+- The compiled payload writer flushes `Utf8JsonWriter` output every 64 KiB, and portable memory counters refresh process state before sampling.
+
 ### Azure release package self-containment
 
 #### Fixed

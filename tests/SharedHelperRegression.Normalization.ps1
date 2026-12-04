@@ -2223,10 +2223,8 @@ function Test-NormalizationExecutionPlanUsesCardinalityAndLegacyFallback {
         $legacy = Get-NormalizationExecutionPlan -Path $tempRoot
         Assert-True ($legacy.SafeToExecute -eq $true -and $legacy.DeviceProfileCount -eq 1 -and $legacy.ContentTemplateCount -eq 1) 'Expected exact dictionary cardinalities without procedural metadata.'
         Assert-True ($legacy.ContentNormalizationMode -eq 'in-process-streaming' -and $legacy.CompiledPayloadSupported -eq $false) 'Expected callers without direct payload output to keep the in-process streaming fallback.'
-        $compiledCapable = Get-NormalizationExecutionPlan -Path $tempRoot -CompiledPayloadSupported
-        Assert-True ($compiledCapable.SafeToExecute -eq $true -and $compiledCapable.ContentNormalizationMode -eq 'in-process-streaming' -and $compiledCapable.CompiledPayloadSupported -and -not $compiledCapable.UseExperimentalCompiledSmallPayload) 'Expected direct-payload callers to keep in-process normalization by default below the cardinality ceiling.'
-        $compiledOptIn = Get-NormalizationExecutionPlan -Path $tempRoot -CompiledPayloadSupported -UseExperimentalCompiledSmallPayload
-        Assert-True ($compiledOptIn.SafeToExecute -eq $true -and $compiledOptIn.ContentNormalizationMode -eq 'compiled-bounded-standard-payload' -and $compiledOptIn.UseExperimentalCompiledSmallPayload) 'Expected explicit experimental opt-in to select the compiled bounded normalizer below the cardinality ceiling.'
+        $compiledOptIn = Get-NormalizationExecutionPlan -Path $tempRoot -CompiledPayloadSupported
+        Assert-True ($compiledOptIn.SafeToExecute -eq $true -and $compiledOptIn.ContentNormalizationMode -eq 'compiled-bounded-standard-payload' -and $compiledOptIn.CompiledPayloadSupported) 'Expected direct-payload callers to select the compiled bounded normalizer by default below the cardinality ceiling.'
         Assert-True ($compiledOptIn.EstimatedPrivateMemoryMb -eq 160 -and $compiledOptIn.EstimatedWorkingSetMb -eq 260) 'Expected compiled low-cardinality estimates to use the compiled envelope.'
         Assert-True ($compiledOptIn.CompiledPayloadContract -eq 'in-process-compatible' -and $null -eq $legacy.CompiledPayloadContract) 'Expected low-cardinality compiled plans to request the in-process-compatible payload contract and in-process plans to request none.'
     }
@@ -2292,8 +2290,8 @@ function Test-CompiledBoundedContentNormalizationDeduplicatesDeviceProfile {
         $legacyPath = Join-Path $tempRoot 'legacy.json.gz'
         $legacy = ConvertTo-NormalizedData -DataPath $tempRoot -VulnOutputPath (Join-Path $tempRoot 'legacy.json') -PayloadOutputPath $legacyPath -Machines (& $newMachines) -AdvancedHuntingData @{} -SkipObservedWindowMerge -ConsumeLookupsOnPayloadClose -DisableCompiledContentNormalization
         $compiledPath = Join-Path $tempRoot 'compiled.json.gz'
-        $compiled = ConvertTo-NormalizedData -DataPath $tempRoot -VulnOutputPath (Join-Path $tempRoot 'compiled.json') -PayloadOutputPath $compiledPath -Machines (& $newMachines) -AdvancedHuntingData @{} -SkipObservedWindowMerge -ConsumeLookupsOnPayloadClose -UseExperimentalCompiledSmallPayload
-        Assert-True ($compiled -is [hashtable] -and $null -ne $compiled.CompiledMemoryTelemetry) 'Expected the opted-in direct-payload run to use the compiled bounded normalizer.'
+        $compiled = ConvertTo-NormalizedData -DataPath $tempRoot -VulnOutputPath (Join-Path $tempRoot 'compiled.json') -PayloadOutputPath $compiledPath -Machines (& $newMachines) -AdvancedHuntingData @{} -SkipObservedWindowMerge -ConsumeLookupsOnPayloadClose
+        Assert-True ($compiled -is [hashtable] -and $null -ne $compiled.CompiledMemoryTelemetry) 'Expected the default direct-payload run to use the compiled bounded normalizer.'
         Assert-True ($legacy.VulnCount -eq 6 -and $compiled.VulnCount -eq 6) "Expected both paths to keep onboarded rows from duplicate profiles and drop the non-onboarded profile, got legacy=$($legacy.VulnCount) compiled=$($compiled.VulnCount)."
         Assert-True ($legacy.DeviceCount -eq 4 -and $compiled.DeviceCount -eq 4) "Expected both paths to deduplicate device lookups by device ID or empty-ID fallback key, got legacy=$($legacy.DeviceCount) compiled=$($compiled.DeviceCount)."
 
@@ -2330,7 +2328,7 @@ function Invoke-CompiledVersusInProcessNormalization {
     $legacyPath = Join-Path $DataPath "$Label-legacy.json.gz"
     $legacy = ConvertTo-NormalizedData -DataPath $DataPath -VulnOutputPath (Join-Path $DataPath "$Label-legacy.json") -PayloadOutputPath $legacyPath -Machines @{} -AdvancedHuntingData (& $NewAdvancedHunting) -NvdCveData (& $NewNvd) -AdvancedHuntingInventoryData (& $NewInventory) -SkipObservedWindowMerge -ConsumeLookupsOnPayloadClose -DisableCompiledContentNormalization
     $compiledPath = Join-Path $DataPath "$Label-compiled.json.gz"
-    $compiled = ConvertTo-NormalizedData -DataPath $DataPath -VulnOutputPath (Join-Path $DataPath "$Label-compiled.json") -PayloadOutputPath $compiledPath -Machines @{} -AdvancedHuntingData (& $NewAdvancedHunting) -NvdCveData (& $NewNvd) -AdvancedHuntingInventoryData (& $NewInventory) -SkipObservedWindowMerge -ConsumeLookupsOnPayloadClose -UseExperimentalCompiledSmallPayload
+    $compiled = ConvertTo-NormalizedData -DataPath $DataPath -VulnOutputPath (Join-Path $DataPath "$Label-compiled.json") -PayloadOutputPath $compiledPath -Machines @{} -AdvancedHuntingData (& $NewAdvancedHunting) -NvdCveData (& $NewNvd) -AdvancedHuntingInventoryData (& $NewInventory) -SkipObservedWindowMerge -ConsumeLookupsOnPayloadClose
     & node (Join-Path $repoRoot 'tests\helpers\Assert-ExpandedPayloadParity.js') $legacyPath $compiledPath | Out-Host
     Assert-True ($LASTEXITCODE -eq 0) "Expected $Label compiled and in-process payloads to have expanded row parity."
     return [PSCustomObject]@{
@@ -2406,7 +2404,7 @@ function Test-CompiledBoundedContentNormalizationKeyComparerParity {
         try { [void](Get-NormalizationKeyComparerDescriptor -Table $unsupportedInventory -Name 'inventory') } catch { $unsupportedError = $_.Exception }
         Assert-True ($unsupportedError -is [System.NotSupportedException]) 'Expected an unrecognized inventory key comparer to fail explicitly instead of assuming default semantics.'
         $fallbackPath = Join-Path $tempRoot 'fallback.json.gz'
-        $fallback = ConvertTo-NormalizedData -DataPath $tempRoot -VulnOutputPath (Join-Path $tempRoot 'fallback.json') -PayloadOutputPath $fallbackPath -Machines @{} -AdvancedHuntingData @{} -AdvancedHuntingInventoryData $unsupportedInventory -SkipObservedWindowMerge -ConsumeLookupsOnPayloadClose -UseExperimentalCompiledSmallPayload -InformationAction SilentlyContinue
+        $fallback = ConvertTo-NormalizedData -DataPath $tempRoot -VulnOutputPath (Join-Path $tempRoot 'fallback.json') -PayloadOutputPath $fallbackPath -Machines @{} -AdvancedHuntingData @{} -AdvancedHuntingInventoryData $unsupportedInventory -SkipObservedWindowMerge -ConsumeLookupsOnPayloadClose -InformationAction SilentlyContinue
         $fallbackTelemetry = if ($fallback -is [hashtable]) { $fallback['CompiledMemoryTelemetry'] } else { $fallback.PSObject.Properties['CompiledMemoryTelemetry']?.Value }
         Assert-True ($null -eq $fallbackTelemetry -and $fallback.VulnCount -eq 6) ("Expected an unsupported inventory comparer to fall back to the in-process normalizer, got {0} with VulnCount={1}." -f $fallback.GetType().FullName, $fallback.VulnCount)
         [System.IO.File]::WriteAllText((Join-Path $tempRoot 'synthetic-manifest.json'), '{"actualDeviceCount":1,"contentTemplateCount":10001}', [System.Text.UTF8Encoding]::new($false))
@@ -2649,7 +2647,7 @@ function Test-CompiledBoundedContentNormalizationRawPayloadParity {
         $legacyPath = Join-Path $tempRoot 'legacy.json.gz'
         $null = ConvertTo-NormalizedData -DataPath $tempRoot -VulnOutputPath (Join-Path $tempRoot 'legacy.json') -PayloadOutputPath $legacyPath -Machines @{} -AdvancedHuntingData (Get-CompiledRawPayloadParityAdvancedHunting) -NvdCveData (Get-CompiledRawPayloadParityNvd) -AdvancedHuntingInventoryData @{} -SkipObservedWindowMerge -ConsumeLookupsOnPayloadClose -DisableCompiledContentNormalization
         $compiledPath = Join-Path $tempRoot 'compiled.json.gz'
-        $compiled = ConvertTo-NormalizedData -DataPath $tempRoot -VulnOutputPath (Join-Path $tempRoot 'compiled.json') -PayloadOutputPath $compiledPath -Machines @{} -AdvancedHuntingData (Get-CompiledRawPayloadParityAdvancedHunting) -NvdCveData (Get-CompiledRawPayloadParityNvd) -AdvancedHuntingInventoryData @{} -SkipObservedWindowMerge -ConsumeLookupsOnPayloadClose -UseExperimentalCompiledSmallPayload
+        $compiled = ConvertTo-NormalizedData -DataPath $tempRoot -VulnOutputPath (Join-Path $tempRoot 'compiled.json') -PayloadOutputPath $compiledPath -Machines @{} -AdvancedHuntingData (Get-CompiledRawPayloadParityAdvancedHunting) -NvdCveData (Get-CompiledRawPayloadParityNvd) -AdvancedHuntingInventoryData @{} -SkipObservedWindowMerge -ConsumeLookupsOnPayloadClose
         Assert-True ($compiled -is [hashtable] -and $null -ne $compiled.CompiledMemoryTelemetry) 'Expected the small direct-payload run to use the compiled bounded normalizer.'
         $legacyText = Read-GzipTextFile -Path $legacyPath
         $compiledText = Read-GzipTextFile -Path $compiledPath
@@ -2707,8 +2705,8 @@ function Test-CompiledBoundedContentNormalizationNonStringPathParity {
         $legacyPath = Join-Path $tempRoot 'legacy.json.gz'
         $compiledPath = Join-Path $tempRoot 'compiled.json.gz'
         $null = ConvertTo-NormalizedData -DataPath $tempRoot -VulnOutputPath (Join-Path $tempRoot 'legacy.json') -PayloadOutputPath $legacyPath -Machines @{} -SkipObservedWindowMerge -ConsumeLookupsOnPayloadClose -DisableCompiledContentNormalization
-        $compiled = ConvertTo-NormalizedData -DataPath $tempRoot -VulnOutputPath (Join-Path $tempRoot 'compiled.json') -PayloadOutputPath $compiledPath -Machines @{} -SkipObservedWindowMerge -ConsumeLookupsOnPayloadClose -UseExperimentalCompiledSmallPayload
-        Assert-True ($null -ne $compiled.CompiledMemoryTelemetry) 'Expected the experimental compiled path to process non-string path entries.'
+        $compiled = ConvertTo-NormalizedData -DataPath $tempRoot -VulnOutputPath (Join-Path $tempRoot 'compiled.json') -PayloadOutputPath $compiledPath -Machines @{} -SkipObservedWindowMerge -ConsumeLookupsOnPayloadClose
+        Assert-True ($null -ne $compiled.CompiledMemoryTelemetry) 'Expected the default compiled path to process non-string path entries.'
         $legacyPayload = (Read-GzipTextFile -Path $legacyPath) | ConvertFrom-Json -Depth 30
         $compiledPayload = (Read-GzipTextFile -Path $compiledPath) | ConvertFrom-Json -Depth 30
         $legacyPaths = ConvertTo-Json -InputObject $legacyPayload.lookups.diskPaths -Depth 20 -Compress
@@ -2790,7 +2788,7 @@ function Test-CompiledBoundedContentNormalizationMachineInfoParity {
         $legacyMachines = & $newMachines; $legacyInventory = & $newInventory
         $compiledMachines = & $newMachines; $compiledInventory = & $newInventory
         $null = ConvertTo-NormalizedData -DataPath $tempRoot -VulnOutputPath (Join-Path $tempRoot 'legacy.json') -PayloadOutputPath $legacyPath -Machines $legacyMachines -AdvancedHuntingData @{} -AdvancedHuntingDeviceUsers (& $newUsers) -AdvancedHuntingInventoryData $legacyInventory -SkipObservedWindowMerge -ConsumeLookupsOnPayloadClose -DisableCompiledContentNormalization
-        $compiled = ConvertTo-NormalizedData -DataPath $tempRoot -VulnOutputPath (Join-Path $tempRoot 'compiled.json') -PayloadOutputPath $compiledPath -Machines $compiledMachines -AdvancedHuntingData @{} -AdvancedHuntingDeviceUsers (& $newUsers) -AdvancedHuntingInventoryData $compiledInventory -SkipObservedWindowMerge -ConsumeLookupsOnPayloadClose -UseExperimentalCompiledSmallPayload
+        $compiled = ConvertTo-NormalizedData -DataPath $tempRoot -VulnOutputPath (Join-Path $tempRoot 'compiled.json') -PayloadOutputPath $compiledPath -Machines $compiledMachines -AdvancedHuntingData @{} -AdvancedHuntingDeviceUsers (& $newUsers) -AdvancedHuntingInventoryData $compiledInventory -SkipObservedWindowMerge -ConsumeLookupsOnPayloadClose
         Assert-True ($null -ne $compiled.CompiledMemoryTelemetry) 'Expected machine-info parity to exercise the compiled bounded normalizer.'
         Assert-True ($compiledMachines.Count -eq $legacyMachines.Count -and $compiledMachines.Count -eq 3 -and $compiledInventory.Count -eq $legacyInventory.Count -and $compiledInventory.Count -eq 1) 'Expected the in-process-compatible path to preserve caller-owned machine and inventory tables.'
         $payload = Read-GzipTextFile -Path $compiledPath | ConvertFrom-Json -Depth 30
@@ -2914,7 +2912,7 @@ function Test-CompiledBoundedContentNormalizationInvalidCalendarDateParity {
             param([string]$StorePath, [string]$Label, [switch]$InProcess)
             $failure = $null
             try {
-                [void](ConvertTo-NormalizedData -DataPath $StorePath -VulnOutputPath (Join-Path $StorePath "$Label.json") -PayloadOutputPath (Join-Path $StorePath "$Label.json.gz") -Machines @{} -AdvancedHuntingData @{} -SkipObservedWindowMerge -ConsumeLookupsOnPayloadClose -DisableCompiledContentNormalization:$InProcess -UseExperimentalCompiledSmallPayload:(-not $InProcess))
+                [void](ConvertTo-NormalizedData -DataPath $StorePath -VulnOutputPath (Join-Path $StorePath "$Label.json") -PayloadOutputPath (Join-Path $StorePath "$Label.json.gz") -Machines @{} -AdvancedHuntingData @{} -SkipObservedWindowMerge -ConsumeLookupsOnPayloadClose -DisableCompiledContentNormalization:$InProcess)
             }
             catch { $failure = $_.Exception }
             Assert-True ($null -ne $failure) "Expected the $Label normalization of an invalid calendar seen date to fail instead of accepting it."
@@ -3122,15 +3120,10 @@ function Test-CompiledBoundedContentNormalizationExpandedParity {
         $defaultInputs = & $newEnrichmentInputs
         $defaultPath = Join-Path $tempRoot 'default.json.gz'
         $default = ConvertTo-NormalizedData -DataPath $tempRoot -VulnOutputPath (Join-Path $tempRoot 'default.json') -PayloadOutputPath $defaultPath -Machines $defaultInputs.Machines -AdvancedHuntingData $defaultInputs.AdvancedHuntingData -AdvancedHuntingDeviceUsers $defaultInputs.DeviceUsers -AdvancedHuntingInventoryData $defaultInputs.InventoryData -NvdCveData $defaultInputs.NvdCveData -SkipObservedWindowMerge -ConsumeLookupsOnPayloadClose
-        Assert-True (-not $default.ContainsKey('CompiledMemoryTelemetry') -and $default.VulnCount -eq 2) 'Expected low-cardinality direct payload output to retain the in-process normalizer by default.'
-        Assert-True ([System.Collections.StructuralComparisons]::StructuralEqualityComparer.Equals((Read-GzipBytesFile -Path $baselinePath), (Read-GzipBytesFile -Path $defaultPath))) 'Expected default and explicit in-process payloads to have identical bytes.'
-        $experimentalInputs = & $newEnrichmentInputs
-        $experimentalPath = Join-Path $tempRoot 'experimental.json.gz'
-        $experimental = ConvertTo-NormalizedData -DataPath $tempRoot -VulnOutputPath (Join-Path $tempRoot 'experimental.json') -PayloadOutputPath $experimentalPath -Machines $experimentalInputs.Machines -AdvancedHuntingData $experimentalInputs.AdvancedHuntingData -AdvancedHuntingDeviceUsers $experimentalInputs.DeviceUsers -AdvancedHuntingInventoryData $experimentalInputs.InventoryData -NvdCveData $experimentalInputs.NvdCveData -SkipObservedWindowMerge -ConsumeLookupsOnPayloadClose -UseExperimentalCompiledSmallPayload
-        Assert-True ($experimental.ContainsKey('CompiledMemoryTelemetry') -and $null -ne $experimental.CompiledMemoryTelemetry -and $experimental.VulnCount -eq 2) 'Expected explicit opt-in to select the low-cardinality compiled normalizer.'
-        & node (Join-Path $repoRoot 'tests\helpers\Assert-ExpandedPayloadParity.js') $baselinePath $experimentalPath
-        Assert-True ($LASTEXITCODE -eq 0) 'Expected experimental compiled and in-process payloads to have expanded enrichment parity.'
-        Assert-True ([System.Collections.StructuralComparisons]::StructuralEqualityComparer.Equals((Read-GzipBytesFile -Path $baselinePath), (Read-GzipBytesFile -Path $experimentalPath))) 'Expected combined machine, device-user, inventory, AH, and NVD enrichment to preserve exact in-process payload bytes.'
+        Assert-True ($default.ContainsKey('CompiledMemoryTelemetry') -and $null -ne $default.CompiledMemoryTelemetry -and $default.VulnCount -eq 2) 'Expected low-cardinality direct payload output to select the compiled normalizer by default.'
+        & node (Join-Path $repoRoot 'tests\helpers\Assert-ExpandedPayloadParity.js') $baselinePath $defaultPath
+        Assert-True ($LASTEXITCODE -eq 0) 'Expected default compiled and opted-out in-process payloads to have expanded enrichment parity.'
+        Assert-True ([System.Collections.StructuralComparisons]::StructuralEqualityComparer.Equals((Read-GzipBytesFile -Path $baselinePath), (Read-GzipBytesFile -Path $defaultPath))) 'Expected combined machine, device-user, inventory, AH, and NVD enrichment to preserve exact in-process payload bytes.'
         $matchingBaselineInputs = & $newEnrichmentInputs
         $matchingBaselineInputs.AdvancedHuntingData['CVE-2026-7001'].AffectedSoftware = @('contoso:legacy_agent', ' Contoso :other')
         $matchingBaselinePath = Join-Path $tempRoot 'matching-baseline.json.gz'

@@ -32,9 +32,15 @@
     Include Advanced Hunting data for CVE enrichment (PublishedDate, Description, EPSS).
     Requires AdvancedQuery.Read.All permission on the Managed Identity. Default: true
 
-.PARAMETER UseExperimentalCompiledSmallPayload
-    Opt in to the compiled normalizer for smaller direct-payload workloads during
-    controlled validation. Defaults to false; normalized payload caching is bypassed.
+.PARAMETER UseBoundedPublicationMetadataReader
+    Read dashboard metadata and asset references from recovery, prior and candidate roots
+    with the bounded streaming reader instead of loading whole HTML files. Default: true.
+    Set to false to use the legacy whole-HTML reader.
+
+.PARAMETER UseCompiledNormalization
+    Normalize direct-payload workloads with the compiled bounded normalizer, which produces
+    the same payload bytes as the in-process normalizer with less time and memory. Default: true.
+    Set to false to use the legacy in-process normalizer where content cardinality allows it.
 
 .PARAMETER Export
     Export target for the generated dashboard. Default: BlobStorage
@@ -70,10 +76,11 @@ param(
 
     [Parameter(Mandatory = $false)]
     [bool]$UseDirectMergeDeviceLookup = $false,
-    [bool]$UseBoundedPublicationMetadataReader = $false,
+    [Parameter(Mandatory = $false)]
+    [bool]$UseBoundedPublicationMetadataReader = $true,
 
     [Parameter(Mandatory = $false)]
-    [bool]$UseExperimentalCompiledSmallPayload = $false,
+    [bool]$UseCompiledNormalization = $true,
 
     [Parameter(Mandatory = $false)]
     [ValidateSet('BlobStorage', 'SharePoint', 'StaticWebApp')]
@@ -12513,13 +12520,71 @@ function Test-DashboardLibraryCacheIntegrity {
     [OutputType([bool])]
     param([Parameter(Mandatory = $true)][string]$Path)
 
-    $hashPath = $Path + '.sha256'
-    if (-not (Test-Path -LiteralPath $hashPath -PathType Leaf)) {
+    $Path = $PSCmdlet.GetUnresolvedProviderPathFromPSPath($Path)
+    $expectedHash = Read-DashboardLibraryCacheMarker -Path $Path
+    if ($expectedHash -notmatch '^[a-fA-F0-9]{64}$') {
         return $false
     }
 
-    $expectedHash = [System.IO.File]::ReadAllText($hashPath).Trim()
-    return ($expectedHash -match '^[a-fA-F0-9]{64}$' -and $expectedHash -eq (Get-FileSha256Hex -Path $Path))
+    try {
+        return ($expectedHash -eq (Get-FileSha256Hex -Path $Path))
+    }
+    catch {
+        return $false
+    }
+}
+
+function Read-DashboardLibraryCacheMarker {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    # Returns $null when no marker exists and an empty (never-valid) value when the marker cannot be read,
+    # so an unreadable marker is treated as untrusted rather than as a legacy unmarked cache.
+    $hashPath = $PSCmdlet.GetUnresolvedProviderPathFromPSPath($Path + '.sha256')
+    if (-not (Test-Path -LiteralPath $hashPath -PathType Leaf)) {
+        return $null
+    }
+
+    try {
+        return [System.IO.File]::ReadAllText($hashPath).Trim()
+    }
+    catch {
+        Write-Warning "Could not read library cache marker '$hashPath'; treating the cache as untrusted. $($_.Exception.Message)"
+        return ''
+    }
+}
+
+function Save-DashboardLibraryCacheCopy {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][string]$SourcePath,
+        [Parameter(Mandatory = $true)][string]$CachePath,
+        [Parameter(Mandatory = $true)][string]$ExpectedSha256,
+        [Parameter(Mandatory = $true)][string]$Name
+    )
+
+    # The marker is set to an untrusted value before writing and replaced only after the cache bytes are verified,
+    # so a failed write never signs stale bytes or leaves them looking like a legacy unmarked cache.
+    # .NET file APIs resolve relative paths against the process directory, not the PowerShell location.
+    $SourcePath = $PSCmdlet.GetUnresolvedProviderPathFromPSPath($SourcePath)
+    $CachePath = $PSCmdlet.GetUnresolvedProviderPathFromPSPath($CachePath)
+    $hashPath = $CachePath + '.sha256'
+    $untrustedMarker = 'untrusted'
+    try {
+        [System.IO.File]::WriteAllText($hashPath, $untrustedMarker)
+        Copy-Item -LiteralPath $SourcePath -Destination $CachePath -Force -ErrorAction Stop
+        $actualSha256 = Get-FileSha256Hex -Path $CachePath
+        if ($actualSha256 -ne $ExpectedSha256) {
+            throw "Cache copy has SHA-256 '$actualSha256' but expected '$ExpectedSha256'."
+        }
+
+        [System.IO.File]::WriteAllText($hashPath, $ExpectedSha256)
+    }
+    catch {
+        Write-Warning "Could not update cached $Name library '$CachePath'; it will not be trusted for reuse. $($_.Exception.Message)"
+        try { [System.IO.File]::WriteAllText($hashPath, $untrustedMarker) } catch { $null = $_ }
+    }
 }
 
 function Find-SharedDashboardLibraryCacheFile {
@@ -12548,8 +12613,8 @@ function Find-SharedDashboardLibraryCacheFile {
             Where-Object { $_.DirectoryName.EndsWith($libraryCacheSuffix, [System.StringComparison]::OrdinalIgnoreCase) -and $_.Length -gt 0 }
 
         foreach ($cacheMatch in $cacheMatches) {
-            $hashPath = $cacheMatch.FullName + '.sha256'
-            if (-not (Test-Path -LiteralPath $hashPath -PathType Leaf)) {
+            $expectedHash = Read-DashboardLibraryCacheMarker -Path $cacheMatch.FullName
+            if ($null -eq $expectedHash) {
                 continue
             }
 
@@ -12558,7 +12623,7 @@ function Find-SharedDashboardLibraryCacheFile {
                 continue
             }
 
-            return [pscustomobject]@{ Path = $cacheMatch.FullName; Sha256 = [System.IO.File]::ReadAllText($hashPath).Trim() }
+            return [pscustomobject]@{ Path = $cacheMatch.FullName; Sha256 = $expectedHash }
         }
     }
 
@@ -12585,9 +12650,12 @@ function Save-JSLibraryFile {
         [string]$CacheBasePath
     )
 
+    # Resolve once: provider cmdlets use the PowerShell location while .NET file APIs use the process directory.
+    $OutputPath = $PSCmdlet.GetUnresolvedProviderPathFromPSPath($OutputPath)
     $cachePath = $null
     $cacheFileName = $null
     if (-not [string]::IsNullOrWhiteSpace($CacheBasePath)) {
+        $CacheBasePath = $PSCmdlet.GetUnresolvedProviderPathFromPSPath($CacheBasePath)
         $cacheDirectory = Get-DashboardCacheDirectory -BasePath $CacheBasePath -ChildPath 'libraries' -Create
         $urlHashBytes = [System.Security.Cryptography.SHA256]::HashData([System.Text.Encoding]::UTF8.GetBytes($Url))
         $urlHash = ([System.BitConverter]::ToString($urlHashBytes)).Replace('-', '').ToLowerInvariant().Substring(0, 16)
@@ -12602,16 +12670,30 @@ function Save-JSLibraryFile {
         if (Test-Path -LiteralPath $cachePath -PathType Leaf) {
             $cachedLibrary = Get-Item -LiteralPath $cachePath
             $cacheHashPath = $cachePath + '.sha256'
-            if ($cachedLibrary.Length -le 0 -or
-                ((Test-Path -LiteralPath $cacheHashPath -PathType Leaf) -and -not (Test-DashboardLibraryCacheIntegrity -Path $cachePath))) {
+            # Unmarked local caches predate integrity markers and remain reusable within their own export directory.
+            $expectedLocalHash = Read-DashboardLibraryCacheMarker -Path $cachePath
+
+            $localCacheValid = $cachedLibrary.Length -gt 0 -and (
+                $null -eq $expectedLocalHash -or
+                ($expectedLocalHash -match '^[a-fA-F0-9]{64}$' -and $expectedLocalHash -eq (Get-FileSha256Hex -Path $cachePath))
+            )
+            if (-not $localCacheValid) {
                 Write-Warning "Cached $Name library was empty or failed its integrity check; refreshing."
-                Remove-Item -LiteralPath $cachePath -Force -ErrorAction SilentlyContinue
-                Remove-Item -LiteralPath $cacheHashPath -Force -ErrorAction SilentlyContinue
             }
             else {
                 Copy-Item -LiteralPath $cachePath -Destination $OutputPath -Force
-                Write-Information "Reusing cached $Name library" -InformationAction Continue
-                return $OutputPath
+                if ($null -eq $expectedLocalHash -or (Get-FileSha256Hex -Path $OutputPath) -eq $expectedLocalHash) {
+                    Write-Information "Reusing cached $Name library" -InformationAction Continue
+                    return $OutputPath
+                }
+
+                Write-Warning "Cached $Name library changed while being copied; refreshing."
+            }
+
+            Remove-Item -LiteralPath $cachePath -Force -ErrorAction SilentlyContinue
+            # Keep the failing marker while the rejected bytes remain, so they are never treated as a legacy unmarked cache.
+            if (-not (Test-Path -LiteralPath $cachePath)) {
+                Remove-Item -LiteralPath $cacheHashPath -Force -ErrorAction SilentlyContinue
             }
         }
     }
@@ -12622,8 +12704,7 @@ function Save-JSLibraryFile {
             Copy-Item -LiteralPath $sharedCache.Path -Destination $OutputPath -Force
             if ((Get-FileSha256Hex -Path $OutputPath) -eq $sharedCache.Sha256) {
                 if (-not [string]::IsNullOrWhiteSpace($cachePath) -and -not $sharedCache.Path.Equals($cachePath, [System.StringComparison]::OrdinalIgnoreCase)) {
-                    Copy-Item -LiteralPath $OutputPath -Destination $cachePath -Force
-                    [System.IO.File]::WriteAllText(($cachePath + '.sha256'), $sharedCache.Sha256)
+                    Save-DashboardLibraryCacheCopy -SourcePath $OutputPath -CachePath $cachePath -ExpectedSha256 $sharedCache.Sha256 -Name $Name
                 }
 
                 Write-Information "Reusing shared cached $Name library" -InformationAction Continue
@@ -12644,8 +12725,7 @@ function Save-JSLibraryFile {
         }
 
         if ($cachePath) {
-            Copy-Item -LiteralPath $OutputPath -Destination $cachePath -Force
-            [System.IO.File]::WriteAllText(($cachePath + '.sha256'), (Get-FileSha256Hex -Path $cachePath))
+            Save-DashboardLibraryCacheCopy -SourcePath $OutputPath -CachePath $cachePath -ExpectedSha256 (Get-FileSha256Hex -Path $OutputPath) -Name $Name
         }
         Write-Information "  $Name downloaded successfully" -InformationAction Continue
         return $OutputPath
@@ -15199,9 +15279,9 @@ function Write-TemplatedHtml {
             [System.IO.FileMode]::Create,
             [System.IO.FileAccess]::Write,
             [System.IO.FileShare]::Read,
-            4096,
+            65536,
             [System.IO.FileOptions]::WriteThrough)
-        $writer = [System.IO.StreamWriter]::new($outputStream, [System.Text.UTF8Encoding]::new($false), 4096, $false)
+        $writer = [System.IO.StreamWriter]::new($outputStream, [System.Text.UTF8Encoding]::new($false), 65536, $false)
         $position = 0
         foreach ($segment in $Segments) {
             $placeholder = $segment.Placeholder
@@ -16685,9 +16765,8 @@ function Get-NormalizationExecutionPlan {
         [Parameter(Mandatory = $true)][string]$Path,
         [Parameter(Mandatory = $false)][string]$DeliveryMode = 'SelfContained',
         [Parameter(Mandatory = $false)][ValidateRange(1000, 1000000)][int]$MaximumInProcessContentTemplates = 10000,
-        # Set when the caller writes the payload directly without direct-merge device lookups.
-        [Parameter(Mandatory = $false)][switch]$CompiledPayloadSupported,
-        [Parameter(Mandatory = $false)][switch]$UseExperimentalCompiledSmallPayload
+        # Set when the caller writes the payload directly without direct-merge device lookups and has not opted out of compiled normalization.
+        [Parameter(Mandatory = $false)][switch]$CompiledPayloadSupported
     )
 
     $manifestPath = Join-Path $Path 'synthetic-manifest.json'
@@ -16713,7 +16792,7 @@ function Get-NormalizationExecutionPlan {
     $machineInputFile = @(Get-ChildItem -LiteralPath $Path -Filter 'Machines_Current.json*' -File -ErrorAction SilentlyContinue | Select-Object -First 1)
     $hasMachineInput = if ($machineInputFile.Count -eq 0) { $false } else { $null -ne (Read-VulnNdjsonLinesFromPath -Path $machineInputFile[0].FullName | Select-Object -First 1) }
     $hasEnrichmentInput = @(Get-ChildItem -LiteralPath $Path -Filter 'AdvancedHunting_Current.json*' -File -ErrorAction SilentlyContinue).Count -gt 0 -or @(Get-ChildItem -LiteralPath $Path -Filter 'NvdCve_Current.json*' -File -ErrorAction SilentlyContinue).Count -gt 0
-    $compiledContentEligible = $requiresPartitionedContent -or ($CompiledPayloadSupported -and $UseExperimentalCompiledSmallPayload -and (Test-Path -LiteralPath $dictionaryPath -PathType Leaf))
+    $compiledContentEligible = $requiresPartitionedContent -or ($CompiledPayloadSupported -and (Test-Path -LiteralPath $dictionaryPath -PathType Leaf))
     $estimatedPrivateMemoryMb = if ($compiledContentEligible) {
         [math]::Round((160 + ($deviceProfileCount * 0.001) + ($contentTemplateCount * 0.0012)), 1)
     }
@@ -16740,7 +16819,6 @@ function Get-NormalizationExecutionPlan {
         EstimatedWorkingSetMb = $estimatedWorkingSetMb
         MaximumInProcessContentTemplates = $MaximumInProcessContentTemplates
         CompiledPayloadSupported = [bool]$CompiledPayloadSupported
-        UseExperimentalCompiledSmallPayload = [bool]$UseExperimentalCompiledSmallPayload
         HasMachineInput = $hasMachineInput
         HasEnrichmentInput = $hasEnrichmentInput
         SafeToExecute = (-not $requiresPartitionedContent -or $compiledContentEligible)
@@ -22080,12 +22158,9 @@ function ConvertTo-NormalizedData {
         [Parameter(Mandatory = $false)]
         [switch]$DirectMergeDeviceLookup,
 
-        # Forces the in-process streaming normalizer when the content cardinality allows it (compatibility/diagnostics).
+        # Opts out of the default compiled normalizer and forces the legacy in-process streaming normalizer when the content cardinality allows it.
         [Parameter(Mandatory = $false)]
-        [switch]$DisableCompiledContentNormalization,
-
-        [Parameter(Mandatory = $false)]
-        [switch]$UseExperimentalCompiledSmallPayload
+        [switch]$DisableCompiledContentNormalization
     )
 
     Write-Information '  Normalizing data structure...' -InformationAction Continue
@@ -22100,7 +22175,7 @@ function ConvertTo-NormalizedData {
     if ($unsupportedCompiledInventoryComparer) {
         $compiledPayloadSupported = $false
     }
-    $executionPlan = Get-NormalizationExecutionPlan -Path $DataPath -CompiledPayloadSupported:$compiledPayloadSupported -UseExperimentalCompiledSmallPayload:$UseExperimentalCompiledSmallPayload
+    $executionPlan = Get-NormalizationExecutionPlan -Path $DataPath -CompiledPayloadSupported:$compiledPayloadSupported
     if ($executionPlan.ContentNormalizationMode -eq 'compiled-bounded-standard-payload') {
         if ([string]::IsNullOrWhiteSpace($PayloadOutputPath) -or -not $ConsumeLookupsOnPayloadClose) { throw 'Compiled bounded content normalization requires direct payload output and lookup consumption.' }
         if ($DirectMergeDeviceLookup) { throw 'Experimental direct-merge device lookup requires in-process normalization; high-cardinality content requires a preloaded machine lookup.' }
@@ -22357,7 +22432,7 @@ function ConvertTo-NormalizedData {
         PayloadPath = $writerCloseResult.PayloadPath
     }
 }
-# ArtifactFingerprint: a6366cb7d5e4790c47305995f5e418049c6d8733d826e86f6205cd72143dd92c
+# ArtifactFingerprint: ec33b9022b1b233dfccbde093ce9d0ceaf26d0f37825fde9b82d1a916a3423cf
 
 
 
@@ -23393,7 +23468,7 @@ function Export-ToBlobStorage {
 
         $ExportSnapshot = $null,
 
-        [bool]$UseBoundedPublicationMetadataReader = $false
+        [bool]$UseBoundedPublicationMetadataReader = $true
     )
 
     Write-Output "`nUploading results to blob storage..."
@@ -23947,8 +24022,8 @@ try {
     $skipObservedWindowMerge = (Test-Path -LiteralPath $syntheticManifestPath -PathType Leaf)
     Set-PipelineExecutionStage -Stage 'CheckDashboardPayloadCache' -Message 'Checking for a reusable normalized payload cache.'
     [void](Write-PipelineExecutionStatus -AccountName $StorageAccountName -StorageToken $storageToken -Status 'running')
-    $payloadCacheEntry = if ($UseExperimentalCompiledSmallPayload) { $null } else { Get-NormalizedPayloadCacheEntry -BasePath $tempExports -SkipObservedWindowMerge:$skipObservedWindowMerge }
-    if ($UseExperimentalCompiledSmallPayload) { Write-Output '  Experimental compiled normalization enabled; bypassing the normalized payload cache.' }
+    # Compiled and legacy normalizers produce identical payload bytes, so both share the normalized payload cache.
+    $payloadCacheEntry = Get-NormalizedPayloadCacheEntry -BasePath $tempExports -SkipObservedWindowMerge:$skipObservedWindowMerge
     $Script:PipelineNormalizedPayloadCacheHit = ($null -ne $payloadCacheEntry)
     Invoke-FullGarbageCollection
     Write-MemoryUsage -Label "Post-PayloadCacheCheck"
@@ -23979,7 +24054,7 @@ try {
             (Sync-VulnContentStoreSidecar -BasePath $tempExports) -and
             (Test-VulnContentStoreSupportsDirectMerge -BasePath $tempExports)
         )
-        $normalizationExecutionPlan = Get-NormalizationExecutionPlan -Path $tempExports -DeliveryMode $DashboardDeliveryMode -CompiledPayloadSupported:(-not $useDirectMergeDeviceLookupForRun -and (Sync-VulnContentStoreSidecar -BasePath $tempExports)) -UseExperimentalCompiledSmallPayload:$UseExperimentalCompiledSmallPayload
+        $normalizationExecutionPlan = Get-NormalizationExecutionPlan -Path $tempExports -DeliveryMode $DashboardDeliveryMode -CompiledPayloadSupported:($UseCompiledNormalization -and -not $useDirectMergeDeviceLookupForRun -and (Sync-VulnContentStoreSidecar -BasePath $tempExports))
         Write-Output ("  Normalization plan: devices={0}; contentTemplates={1}; machineLookup={2}; contentMode={3}; estimatedPrivate={4}MB; estimatedWorkingSet={5}MB" -f $normalizationExecutionPlan.DeviceProfileCount, $normalizationExecutionPlan.ContentTemplateCount, $normalizationExecutionPlan.DeviceLookupMode, $normalizationExecutionPlan.ContentNormalizationMode, $normalizationExecutionPlan.EstimatedPrivateMemoryMb, $normalizationExecutionPlan.EstimatedWorkingSetMb)
         [void](Write-PipelineExecutionStatus -AccountName $StorageAccountName -StorageToken $storageToken -Status 'running' -AdditionalProperties @{ normalizationExecutionPlan = $normalizationExecutionPlan })
         if (-not $normalizationExecutionPlan.SafeToExecute) {
@@ -24053,7 +24128,7 @@ try {
                 [bool]$UseDirectMergeDeviceLookupForAttempt
             )
 
-            ConvertTo-NormalizedData -DataPath $tempExports -VulnOutputPath $tempVulnsPath -PayloadOutputPath $tempPayloadPath -Machines $machines -AdvancedHuntingData $advancedHuntingData -AdvancedHuntingDeviceUsers $advancedHuntingDeviceUsers -AdvancedHuntingInventoryData $advancedHuntingInventoryData -NvdCveData $nvdCveData -SkipObservedWindowMerge:$skipObservedWindowMerge -ConsumeLookupsOnPayloadClose -DirectMergeDeviceLookup:$UseDirectMergeDeviceLookupForAttempt -UseExperimentalCompiledSmallPayload:$UseExperimentalCompiledSmallPayload -NormalizationProgressCallback {
+            ConvertTo-NormalizedData -DataPath $tempExports -VulnOutputPath $tempVulnsPath -PayloadOutputPath $tempPayloadPath -Machines $machines -AdvancedHuntingData $advancedHuntingData -AdvancedHuntingDeviceUsers $advancedHuntingDeviceUsers -AdvancedHuntingInventoryData $advancedHuntingInventoryData -NvdCveData $nvdCveData -SkipObservedWindowMerge:$skipObservedWindowMerge -ConsumeLookupsOnPayloadClose -DirectMergeDeviceLookup:$UseDirectMergeDeviceLookupForAttempt -DisableCompiledContentNormalization:(-not $UseCompiledNormalization) -NormalizationProgressCallback {
             param($NormalizationEvent)
 
             if ($null -eq $NormalizationEvent) {
@@ -24255,7 +24330,7 @@ try {
         }
         Invoke-FullGarbageCollection
 
-        $cacheEntry = if ($UseExperimentalCompiledSmallPayload) { $null } else { Publish-NormalizedPayloadCache -BasePath $tempExports -PayloadPath $tempPayloadPath -VulnCount $vulnCount -DeviceCount $deviceCount -CveCount $cveCount -Quality $normalizedQuality -SourceMetadata $sourceMetadata -SkipObservedWindowMerge:$skipObservedWindowMerge }
+        $cacheEntry = Publish-NormalizedPayloadCache -BasePath $tempExports -PayloadPath $tempPayloadPath -VulnCount $vulnCount -DeviceCount $deviceCount -CveCount $cveCount -Quality $normalizedQuality -SourceMetadata $sourceMetadata -SkipObservedWindowMerge:$skipObservedWindowMerge
         if ($cacheEntry) {
             Write-Output ("  Cached normalized payload as {0}" -f $cacheEntry.Fingerprint.Substring(0, 12))
             $payloadManifest = $cacheEntry.Manifest

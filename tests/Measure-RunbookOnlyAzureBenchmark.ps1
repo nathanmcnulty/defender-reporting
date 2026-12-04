@@ -31,10 +31,10 @@ param(
     [switch]$UseDirectMergeDeviceLookup,
 
     [Parameter(Mandatory = $false)]
-    [switch]$UseExperimentalCompiledSmallPayload,
+    [bool]$UseCompiledNormalization = $true,
 
     [Parameter(Mandatory = $false)]
-    [bool]$UseBoundedPublicationMetadataReader = $false,
+    [bool]$UseBoundedPublicationMetadataReader = $true,
 
     [Parameter(Mandatory = $false)]
     [int]$ExpectedTotalRows = 1500000,
@@ -72,7 +72,7 @@ $script:StorageAccountName = $StorageAccountName
 $script:DashboardDeliveryMode = $DashboardDeliveryMode
 $script:UseExistingExportsOnly = if ($PSBoundParameters.ContainsKey('UseExistingExportsOnly')) { [bool]$UseExistingExportsOnly } else { $true }
 $script:UseDirectMergeDeviceLookup = if ($PSBoundParameters.ContainsKey('UseDirectMergeDeviceLookup')) { [bool]$UseDirectMergeDeviceLookup } else { $false }
-$script:UseExperimentalCompiledSmallPayload = [bool]$UseExperimentalCompiledSmallPayload
+$script:UseCompiledNormalization = $UseCompiledNormalization
 $script:UseBoundedPublicationMetadataReader = $UseBoundedPublicationMetadataReader
 $script:ExpectedTotalRows = $ExpectedTotalRows
 $script:PollIntervalSeconds = $PollIntervalSeconds
@@ -246,18 +246,19 @@ function Start-RunbookBenchmark {
         return $null
     }
 
-    $parameterPairs = @("DashboardDeliveryMode=$script:DashboardDeliveryMode")
+    $parameterPairs = @("DashboardDeliveryMode=$script:DashboardDeliveryMode", "StorageAccountName=$script:StorageAccountName")
     if ($script:UseExistingExportsOnly) {
         $parameterPairs += 'UseExistingExportsOnly=true'
     }
     if ($script:UseDirectMergeDeviceLookup) {
         $parameterPairs += 'UseDirectMergeDeviceLookup=true'
     }
-    if ($script:UseExperimentalCompiledSmallPayload) {
-        $parameterPairs += 'UseExperimentalCompiledSmallPayload=true'
+    # Only pass non-default opt-outs so the same benchmark can start runbooks that predate these parameters.
+    if (-not $script:UseCompiledNormalization) {
+        $parameterPairs += 'UseCompiledNormalization=false'
     }
-    if ($script:UseBoundedPublicationMetadataReader) {
-        $parameterPairs += 'UseBoundedPublicationMetadataReader=true'
+    if (-not $script:UseBoundedPublicationMetadataReader) {
+        $parameterPairs += 'UseBoundedPublicationMetadataReader=false'
     }
 
     $arguments = @(
@@ -575,7 +576,7 @@ $result = [ordered]@{
         dashboard_delivery_mode = $script:DashboardDeliveryMode
         use_existing_exports_only = $script:UseExistingExportsOnly
         use_direct_merge_device_lookup = $script:UseDirectMergeDeviceLookup
-        use_experimental_compiled_small_payload = $script:UseExperimentalCompiledSmallPayload
+        use_compiled_normalization = $script:UseCompiledNormalization
         use_bounded_publication_metadata_reader = $script:UseBoundedPublicationMetadataReader
         expected_total_rows = $script:ExpectedTotalRows
     }
