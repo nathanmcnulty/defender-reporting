@@ -278,6 +278,64 @@ function Test-LibraryCacheWriteFailureHandling {
     }
 }
 
+function Test-LibraryCacheRelativePathResolution {
+    [CmdletBinding()]
+    param()
+
+    $tempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('library-cache-relative-' + [guid]::NewGuid().ToString('N'))
+    $workDirectory = Join-Path $tempRoot 'work'
+    $processDirectory = Join-Path $tempRoot 'process'
+    [void](New-Item -Path $workDirectory -ItemType Directory -Force)
+    [void](New-Item -Path $processDirectory -ItemType Directory -Force)
+    $originalProcessDirectory = [System.Environment]::CurrentDirectory
+    $markerLock = $null
+    Push-Location
+
+    try {
+        $script:RelativeCacheDownloadAttempts = 0
+        function Get-LocalDashboardRepositoryRoot { return $null }
+        function Invoke-WebRequest {
+            [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidOverwritingBuiltInCmdlets', '', Justification = 'Regression test shim without network access.')]
+            param([string]$Uri, [string]$OutFile, [int]$TimeoutSec)
+            $null = $Uri
+            $null = $TimeoutSec
+            $script:RelativeCacheDownloadAttempts++
+            # Mirror Invoke-WebRequest, which resolves -OutFile against the PowerShell location.
+            $resolvedOutFile = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutFile)
+            [System.IO.File]::WriteAllText($resolvedOutFile, ("download-{0}" -f $script:RelativeCacheDownloadAttempts))
+        }
+
+        # pwsh does not sync the process directory on Set-Location, so .NET APIs would resolve relative paths elsewhere.
+        [System.Environment]::CurrentDirectory = $processDirectory
+        Set-Location -LiteralPath $workDirectory
+        $url = 'https://example.invalid/relative-library.js'
+
+        $null = Save-JSLibraryFile -Url $url -Name 'Test Library' -OutputPath '.\first.js' -Critical $true -CacheBasePath '.\exports'
+        $cacheFile = Get-ChildItem -LiteralPath (Join-Path $workDirectory 'exports\.dashboard-cache\libraries') -Filter '*.js' -File -ErrorAction SilentlyContinue | Select-Object -First 1
+        Assert-True ($null -ne $cacheFile) 'Expected the library cache to be written under the PowerShell location.'
+        Assert-True (Test-DashboardLibraryCacheIntegrity -Path $cacheFile.FullName) 'Expected a valid integrity marker beside the relative-path cache.'
+        Assert-True ((Get-Content -LiteralPath (Join-Path $workDirectory 'first.js') -Raw) -eq 'download-1') 'Expected the relative output path to resolve under the PowerShell location.'
+        Assert-True (@(Get-ChildItem -LiteralPath $processDirectory -Recurse -Force).Count -eq 0) 'Expected nothing written relative to the process directory.'
+
+        $null = Save-JSLibraryFile -Url $url -Name 'Test Library' -OutputPath '.\second.js' -Critical $true -CacheBasePath '.\exports'
+        Assert-True ($script:RelativeCacheDownloadAttempts -eq 1) 'Expected the relative-path cache to be reused on the second call.'
+        Assert-True ((Get-Content -LiteralPath (Join-Path $workDirectory 'second.js') -Raw) -eq 'download-1') 'Expected cached bytes on the second call.'
+
+        $markerLock = [System.IO.File]::Open(($cacheFile.FullName + '.sha256'), 'Open', 'ReadWrite', 'None')
+        $null = Save-JSLibraryFile -Url $url -Name 'Test Library' -OutputPath '.\third.js' -Critical $true -CacheBasePath '.\exports' -WarningAction SilentlyContinue
+        Assert-True ($script:RelativeCacheDownloadAttempts -eq 2) 'Expected an unreadable marker to be treated as untrusted rather than failing or reusing the cache.'
+    }
+    finally {
+        if ($null -ne $markerLock) { $markerLock.Dispose() }
+        Pop-Location
+        [System.Environment]::CurrentDirectory = $originalProcessDirectory
+        Remove-Variable -Name RelativeCacheDownloadAttempts -Scope Script -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $tempRoot) {
+            Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
 function Test-LocalExportArtifactCleanup {
     [CmdletBinding()]
     param()

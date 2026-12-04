@@ -69,6 +69,7 @@ $sharedHelperRegressionTests = @(
     @{ Name = 'Test-SharedLibraryCacheRequiresIntegrityMarker'; SuccessMessage = 'Shared JavaScript library cache integrity checks passed.' }
     @{ Name = 'Test-LocalLibraryCacheCopyVerification'; SuccessMessage = 'Local JavaScript library cache copy verification checks passed.' }
     @{ Name = 'Test-LibraryCacheWriteFailureHandling'; SuccessMessage = 'JavaScript library cache write-failure checks passed.' }
+    @{ Name = 'Test-LibraryCacheRelativePathResolution'; SuccessMessage = 'JavaScript library cache relative-path checks passed.' }
     @{ Name = 'Test-VulnContentStoreExistenceNeedsRef'; SuccessMessage = 'Content-store existence checks passed.' }
     @{ Name = 'Test-LocalExportArtifactCleanup'; SuccessMessage = 'Local export artifact cleanup checks passed.' }
     @{ Name = 'Test-InitializeMachineHistoryStoreBackfillsCurrentRecordMetadata'; SuccessMessage = 'Machine store initialization checks passed.' }

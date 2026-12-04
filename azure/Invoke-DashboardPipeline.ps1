@@ -12189,13 +12189,39 @@ function Test-DashboardLibraryCacheIntegrity {
     [OutputType([bool])]
     param([Parameter(Mandatory = $true)][string]$Path)
 
-    $hashPath = $Path + '.sha256'
-    if (-not (Test-Path -LiteralPath $hashPath -PathType Leaf)) {
+    $Path = $PSCmdlet.GetUnresolvedProviderPathFromPSPath($Path)
+    $expectedHash = Read-DashboardLibraryCacheMarker -Path $Path
+    if ($expectedHash -notmatch '^[a-fA-F0-9]{64}$') {
         return $false
     }
 
-    $expectedHash = [System.IO.File]::ReadAllText($hashPath).Trim()
-    return ($expectedHash -match '^[a-fA-F0-9]{64}$' -and $expectedHash -eq (Get-FileSha256Hex -Path $Path))
+    try {
+        return ($expectedHash -eq (Get-FileSha256Hex -Path $Path))
+    }
+    catch {
+        return $false
+    }
+}
+
+function Read-DashboardLibraryCacheMarker {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    # Returns $null when no marker exists and an empty (never-valid) value when the marker cannot be read,
+    # so an unreadable marker is treated as untrusted rather than as a legacy unmarked cache.
+    $hashPath = $PSCmdlet.GetUnresolvedProviderPathFromPSPath($Path + '.sha256')
+    if (-not (Test-Path -LiteralPath $hashPath -PathType Leaf)) {
+        return $null
+    }
+
+    try {
+        return [System.IO.File]::ReadAllText($hashPath).Trim()
+    }
+    catch {
+        Write-Warning "Could not read library cache marker '$hashPath'; treating the cache as untrusted. $($_.Exception.Message)"
+        return ''
+    }
 }
 
 function Save-DashboardLibraryCacheCopy {
@@ -12209,6 +12235,9 @@ function Save-DashboardLibraryCacheCopy {
 
     # The marker is set to an untrusted value before writing and replaced only after the cache bytes are verified,
     # so a failed write never signs stale bytes or leaves them looking like a legacy unmarked cache.
+    # .NET file APIs resolve relative paths against the process directory, not the PowerShell location.
+    $SourcePath = $PSCmdlet.GetUnresolvedProviderPathFromPSPath($SourcePath)
+    $CachePath = $PSCmdlet.GetUnresolvedProviderPathFromPSPath($CachePath)
     $hashPath = $CachePath + '.sha256'
     $untrustedMarker = 'untrusted'
     try {
@@ -12253,8 +12282,8 @@ function Find-SharedDashboardLibraryCacheFile {
             Where-Object { $_.DirectoryName.EndsWith($libraryCacheSuffix, [System.StringComparison]::OrdinalIgnoreCase) -and $_.Length -gt 0 }
 
         foreach ($cacheMatch in $cacheMatches) {
-            $hashPath = $cacheMatch.FullName + '.sha256'
-            if (-not (Test-Path -LiteralPath $hashPath -PathType Leaf)) {
+            $expectedHash = Read-DashboardLibraryCacheMarker -Path $cacheMatch.FullName
+            if ($null -eq $expectedHash) {
                 continue
             }
 
@@ -12263,7 +12292,7 @@ function Find-SharedDashboardLibraryCacheFile {
                 continue
             }
 
-            return [pscustomobject]@{ Path = $cacheMatch.FullName; Sha256 = [System.IO.File]::ReadAllText($hashPath).Trim() }
+            return [pscustomobject]@{ Path = $cacheMatch.FullName; Sha256 = $expectedHash }
         }
     }
 
@@ -12290,9 +12319,12 @@ function Save-JSLibraryFile {
         [string]$CacheBasePath
     )
 
+    # Resolve once: provider cmdlets use the PowerShell location while .NET file APIs use the process directory.
+    $OutputPath = $PSCmdlet.GetUnresolvedProviderPathFromPSPath($OutputPath)
     $cachePath = $null
     $cacheFileName = $null
     if (-not [string]::IsNullOrWhiteSpace($CacheBasePath)) {
+        $CacheBasePath = $PSCmdlet.GetUnresolvedProviderPathFromPSPath($CacheBasePath)
         $cacheDirectory = Get-DashboardCacheDirectory -BasePath $CacheBasePath -ChildPath 'libraries' -Create
         $urlHashBytes = [System.Security.Cryptography.SHA256]::HashData([System.Text.Encoding]::UTF8.GetBytes($Url))
         $urlHash = ([System.BitConverter]::ToString($urlHashBytes)).Replace('-', '').ToLowerInvariant().Substring(0, 16)
@@ -12308,10 +12340,7 @@ function Save-JSLibraryFile {
             $cachedLibrary = Get-Item -LiteralPath $cachePath
             $cacheHashPath = $cachePath + '.sha256'
             # Unmarked local caches predate integrity markers and remain reusable within their own export directory.
-            $expectedLocalHash = $null
-            if (Test-Path -LiteralPath $cacheHashPath -PathType Leaf) {
-                $expectedLocalHash = [System.IO.File]::ReadAllText($cacheHashPath).Trim()
-            }
+            $expectedLocalHash = Read-DashboardLibraryCacheMarker -Path $cachePath
 
             $localCacheValid = $cachedLibrary.Length -gt 0 -and (
                 $null -eq $expectedLocalHash -or
@@ -21853,7 +21882,7 @@ function ConvertTo-NormalizedData {
         PayloadPath = $writerCloseResult.PayloadPath
     }
 }
-# ArtifactFingerprint: f42c4138866750a7dfe6956fadec34a8e57ac372996b55da7f290179c2ad3d64
+# ArtifactFingerprint: ceed96e17b8ed13456ffbb85314d959971a49f20b02fa729132b96969f939a81
 
 
 
