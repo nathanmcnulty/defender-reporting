@@ -123,6 +123,62 @@ function Test-SharedLibraryCacheRequiresIntegrityMarker {
     }
 }
 
+function Test-LocalLibraryCacheCopyVerification {
+    [CmdletBinding()]
+    param()
+
+    $tempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('library-local-cache-race-' + [guid]::NewGuid().ToString('N'))
+    $repoRoot = Join-Path $tempRoot 'repo'
+    $cacheBase = Join-Path $tempRoot 'export'
+    $firstOutput = Join-Path $tempRoot 'first.js'
+    $secondOutput = Join-Path $tempRoot 'second.js'
+    $url = 'https://example.invalid/race-library.js'
+    [void](New-Item -Path $repoRoot -ItemType Directory -Force)
+
+    try {
+        $script:LocalCacheRaceDownloadAttempts = 0
+        $script:LocalCacheRaceInjected = $false
+        $localCachePath = $null
+        function Get-LocalDashboardRepositoryRoot { return $repoRoot }
+        function Invoke-WebRequest {
+            [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidOverwritingBuiltInCmdlets', '', Justification = 'Regression test shim without network access.')]
+            param([string]$Uri, [string]$OutFile, [int]$TimeoutSec)
+            $null = $Uri
+            $null = $TimeoutSec
+            $script:LocalCacheRaceDownloadAttempts++
+            [System.IO.File]::WriteAllText($OutFile, ("download-{0}" -f $script:LocalCacheRaceDownloadAttempts))
+        }
+
+        $null = Save-JSLibraryFile -Url $url -Name 'Test Library' -OutputPath $firstOutput -Critical $true -CacheBasePath $cacheBase
+        $localCachePath = (Get-ChildItem -LiteralPath (Join-Path $cacheBase '.dashboard-cache\libraries') -Filter '*.js' -File | Select-Object -First 1).FullName
+        Assert-True (Test-Path -LiteralPath ($localCachePath + '.sha256')) 'Expected the downloaded local cache to have an integrity marker.'
+
+        # Simulate a concurrent writer changing the cache after its hash was validated but before it is copied.
+        function Copy-Item {
+            [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidOverwritingBuiltInCmdlets', '', Justification = 'Regression test shim that injects a deterministic cache race.')]
+            param([string]$LiteralPath, [string]$Destination, [switch]$Force)
+            if (-not $script:LocalCacheRaceInjected -and $LiteralPath -eq $localCachePath) {
+                $script:LocalCacheRaceInjected = $true
+                [System.IO.File]::WriteAllText($LiteralPath, 'changed-during-copy')
+            }
+
+            Microsoft.PowerShell.Management\Copy-Item -LiteralPath $LiteralPath -Destination $Destination -Force:$Force
+        }
+
+        $null = Save-JSLibraryFile -Url $url -Name 'Test Library' -OutputPath $secondOutput -Critical $true -CacheBasePath $cacheBase -WarningAction SilentlyContinue
+        Assert-True $script:LocalCacheRaceInjected 'Expected the cache race to be injected during the local cache copy.'
+        Assert-True ($script:LocalCacheRaceDownloadAttempts -eq 2) 'Expected a local cache changed during copy to be refreshed instead of reused.'
+        Assert-True ((Get-Content -LiteralPath $secondOutput -Raw) -eq 'download-2') 'Expected output from the refresh, not bytes that do not match the cache marker.'
+        Assert-True (Test-DashboardLibraryCacheIntegrity -Path $localCachePath) 'Expected the refreshed local cache to match its integrity marker.'
+    }
+    finally {
+        Remove-Variable -Name LocalCacheRaceDownloadAttempts, LocalCacheRaceInjected -Scope Script -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $tempRoot) {
+            Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
 function Test-LocalExportArtifactCleanup {
     [CmdletBinding()]
     param()

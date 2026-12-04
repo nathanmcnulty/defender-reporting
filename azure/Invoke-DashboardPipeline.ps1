@@ -12278,17 +12278,31 @@ function Save-JSLibraryFile {
         if (Test-Path -LiteralPath $cachePath -PathType Leaf) {
             $cachedLibrary = Get-Item -LiteralPath $cachePath
             $cacheHashPath = $cachePath + '.sha256'
-            if ($cachedLibrary.Length -le 0 -or
-                ((Test-Path -LiteralPath $cacheHashPath -PathType Leaf) -and -not (Test-DashboardLibraryCacheIntegrity -Path $cachePath))) {
+            # Unmarked local caches predate integrity markers and remain reusable within their own export directory.
+            $expectedLocalHash = $null
+            if (Test-Path -LiteralPath $cacheHashPath -PathType Leaf) {
+                $expectedLocalHash = [System.IO.File]::ReadAllText($cacheHashPath).Trim()
+            }
+
+            $localCacheValid = $cachedLibrary.Length -gt 0 -and (
+                $null -eq $expectedLocalHash -or
+                ($expectedLocalHash -match '^[a-fA-F0-9]{64}$' -and $expectedLocalHash -eq (Get-FileSha256Hex -Path $cachePath))
+            )
+            if (-not $localCacheValid) {
                 Write-Warning "Cached $Name library was empty or failed its integrity check; refreshing."
-                Remove-Item -LiteralPath $cachePath -Force -ErrorAction SilentlyContinue
-                Remove-Item -LiteralPath $cacheHashPath -Force -ErrorAction SilentlyContinue
             }
             else {
                 Copy-Item -LiteralPath $cachePath -Destination $OutputPath -Force
-                Write-Information "Reusing cached $Name library" -InformationAction Continue
-                return $OutputPath
+                if ($null -eq $expectedLocalHash -or (Get-FileSha256Hex -Path $OutputPath) -eq $expectedLocalHash) {
+                    Write-Information "Reusing cached $Name library" -InformationAction Continue
+                    return $OutputPath
+                }
+
+                Write-Warning "Cached $Name library changed while being copied; refreshing."
             }
+
+            Remove-Item -LiteralPath $cachePath -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $cacheHashPath -Force -ErrorAction SilentlyContinue
         }
     }
 
@@ -21809,7 +21823,7 @@ function ConvertTo-NormalizedData {
         PayloadPath = $writerCloseResult.PayloadPath
     }
 }
-# ArtifactFingerprint: 4a014a78396c10dd59ab75561123fb9b7cd00fc1c058ad3255f50997c8b50d9a
+# ArtifactFingerprint: 7224a1dac34d2657fc7b264776dc9389e4b3f5efa267dcd7571e9ee8c9b8ad27
 
 
 
