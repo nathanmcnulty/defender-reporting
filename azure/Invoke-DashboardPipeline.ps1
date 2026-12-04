@@ -12198,6 +12198,35 @@ function Test-DashboardLibraryCacheIntegrity {
     return ($expectedHash -match '^[a-fA-F0-9]{64}$' -and $expectedHash -eq (Get-FileSha256Hex -Path $Path))
 }
 
+function Save-DashboardLibraryCacheCopy {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][string]$SourcePath,
+        [Parameter(Mandatory = $true)][string]$CachePath,
+        [Parameter(Mandatory = $true)][string]$ExpectedSha256,
+        [Parameter(Mandatory = $true)][string]$Name
+    )
+
+    # The marker is set to an untrusted value before writing and replaced only after the cache bytes are verified,
+    # so a failed write never signs stale bytes or leaves them looking like a legacy unmarked cache.
+    $hashPath = $CachePath + '.sha256'
+    $untrustedMarker = 'untrusted'
+    try {
+        [System.IO.File]::WriteAllText($hashPath, $untrustedMarker)
+        Copy-Item -LiteralPath $SourcePath -Destination $CachePath -Force -ErrorAction Stop
+        $actualSha256 = Get-FileSha256Hex -Path $CachePath
+        if ($actualSha256 -ne $ExpectedSha256) {
+            throw "Cache copy has SHA-256 '$actualSha256' but expected '$ExpectedSha256'."
+        }
+
+        [System.IO.File]::WriteAllText($hashPath, $ExpectedSha256)
+    }
+    catch {
+        Write-Warning "Could not update cached $Name library '$CachePath'; it will not be trusted for reuse. $($_.Exception.Message)"
+        try { [System.IO.File]::WriteAllText($hashPath, $untrustedMarker) } catch { $null = $_ }
+    }
+}
+
 function Find-SharedDashboardLibraryCacheFile {
     [CmdletBinding()]
     [OutputType([pscustomobject])]
@@ -12302,7 +12331,10 @@ function Save-JSLibraryFile {
             }
 
             Remove-Item -LiteralPath $cachePath -Force -ErrorAction SilentlyContinue
-            Remove-Item -LiteralPath $cacheHashPath -Force -ErrorAction SilentlyContinue
+            # Keep the failing marker while the rejected bytes remain, so they are never treated as a legacy unmarked cache.
+            if (-not (Test-Path -LiteralPath $cachePath)) {
+                Remove-Item -LiteralPath $cacheHashPath -Force -ErrorAction SilentlyContinue
+            }
         }
     }
 
@@ -12312,8 +12344,7 @@ function Save-JSLibraryFile {
             Copy-Item -LiteralPath $sharedCache.Path -Destination $OutputPath -Force
             if ((Get-FileSha256Hex -Path $OutputPath) -eq $sharedCache.Sha256) {
                 if (-not [string]::IsNullOrWhiteSpace($cachePath) -and -not $sharedCache.Path.Equals($cachePath, [System.StringComparison]::OrdinalIgnoreCase)) {
-                    Copy-Item -LiteralPath $OutputPath -Destination $cachePath -Force
-                    [System.IO.File]::WriteAllText(($cachePath + '.sha256'), $sharedCache.Sha256)
+                    Save-DashboardLibraryCacheCopy -SourcePath $OutputPath -CachePath $cachePath -ExpectedSha256 $sharedCache.Sha256 -Name $Name
                 }
 
                 Write-Information "Reusing shared cached $Name library" -InformationAction Continue
@@ -12334,8 +12365,7 @@ function Save-JSLibraryFile {
         }
 
         if ($cachePath) {
-            Copy-Item -LiteralPath $OutputPath -Destination $cachePath -Force
-            [System.IO.File]::WriteAllText(($cachePath + '.sha256'), (Get-FileSha256Hex -Path $cachePath))
+            Save-DashboardLibraryCacheCopy -SourcePath $OutputPath -CachePath $cachePath -ExpectedSha256 (Get-FileSha256Hex -Path $OutputPath) -Name $Name
         }
         Write-Information "  $Name downloaded successfully" -InformationAction Continue
         return $OutputPath
@@ -21823,7 +21853,7 @@ function ConvertTo-NormalizedData {
         PayloadPath = $writerCloseResult.PayloadPath
     }
 }
-# ArtifactFingerprint: 7224a1dac34d2657fc7b264776dc9389e4b3f5efa267dcd7571e9ee8c9b8ad27
+# ArtifactFingerprint: f42c4138866750a7dfe6956fadec34a8e57ac372996b55da7f290179c2ad3d64
 
 
 

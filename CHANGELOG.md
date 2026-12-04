@@ -13,7 +13,7 @@ All notable changes to this project will be documented in this file.
 ### Dashboard publication safeguards
 
 #### Fixed
-- Cross-directory JavaScript library cache reuse now requires a matching SHA-256 marker (including caches under hidden directories); changed or unmarked shared caches are skipped, and a marked local cache is refreshed if it, or the copy made from it, no longer matches its marker.
+- Cross-directory JavaScript library cache reuse now requires a matching SHA-256 marker (including caches under hidden directories); changed or unmarked shared caches are skipped, and a marked local cache is refreshed if it, or the copy made from it, no longer matches its marker. Failed cache writes leave the cache marked untrusted instead of signing stale bytes.
 - Daily demo publication rejects a linked `exports` directory, copies outputs without dereferencing links, and rejects dangling linked outputs before staging.
 
 ## 2026-07-13

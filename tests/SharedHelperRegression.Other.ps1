@@ -156,6 +156,7 @@ function Test-LocalLibraryCacheCopyVerification {
         # Simulate a concurrent writer changing the cache after its hash was validated but before it is copied.
         function Copy-Item {
             [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidOverwritingBuiltInCmdlets', '', Justification = 'Regression test shim that injects a deterministic cache race.')]
+            [CmdletBinding()]
             param([string]$LiteralPath, [string]$Destination, [switch]$Force)
             if (-not $script:LocalCacheRaceInjected -and $LiteralPath -eq $localCachePath) {
                 $script:LocalCacheRaceInjected = $true
@@ -175,6 +176,104 @@ function Test-LocalLibraryCacheCopyVerification {
         Remove-Variable -Name LocalCacheRaceDownloadAttempts, LocalCacheRaceInjected -Scope Script -ErrorAction SilentlyContinue
         if (Test-Path -LiteralPath $tempRoot) {
             Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function Test-LibraryCacheWriteFailureHandling {
+    [CmdletBinding()]
+    param()
+
+    $tempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('library-cache-write-failure-' + [guid]::NewGuid().ToString('N'))
+    $repoRoot = Join-Path $tempRoot 'repo'
+    $url = 'https://example.invalid/write-failure-library.js'
+    $hashBytes = [System.Security.Cryptography.SHA256]::HashData([System.Text.Encoding]::UTF8.GetBytes($url))
+    $urlHash = ([System.BitConverter]::ToString($hashBytes)).Replace('-', '').ToLowerInvariant().Substring(0, 16)
+    $cacheName = "Test-Library-$urlHash.js"
+    [void](New-Item -Path $repoRoot -ItemType Directory -Force)
+    $ErrorActionPreference = 'Continue'
+
+    try {
+        $script:CacheWriteFailureDownloadAttempts = 0
+        $script:CacheWriteFailureDeniedPath = $null
+        function Get-LocalDashboardRepositoryRoot { return $repoRoot }
+        function Invoke-WebRequest {
+            [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidOverwritingBuiltInCmdlets', '', Justification = 'Regression test shim without network access.')]
+            param([string]$Uri, [string]$OutFile, [int]$TimeoutSec)
+            $null = $Uri
+            $null = $TimeoutSec
+            $script:CacheWriteFailureDownloadAttempts++
+            [System.IO.File]::WriteAllText($OutFile, ("download-{0}" -f $script:CacheWriteFailureDownloadAttempts))
+        }
+        # Deny removing or overwriting one cache file with non-terminating errors, as a locked file would.
+        function Remove-Item {
+            [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidOverwritingBuiltInCmdlets', '', Justification = 'Regression test shim that denies cache removal.')]
+            [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Regression test shim; callers never request WhatIf.')]
+            [CmdletBinding()]
+            param([string]$LiteralPath, [switch]$Force, [switch]$Recurse)
+            if ($LiteralPath -eq $script:CacheWriteFailureDeniedPath) {
+                Write-Error "Access to '$LiteralPath' is denied."
+                return
+            }
+
+            Microsoft.PowerShell.Management\Remove-Item -LiteralPath $LiteralPath -Force:$Force -Recurse:$Recurse
+        }
+        function Copy-Item {
+            [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidOverwritingBuiltInCmdlets', '', Justification = 'Regression test shim that denies cache writes.')]
+            [CmdletBinding()]
+            param([string]$LiteralPath, [string]$Destination, [switch]$Force)
+            if ($Destination -eq $script:CacheWriteFailureDeniedPath) {
+                Write-Error "Access to '$Destination' is denied."
+                return
+            }
+
+            Microsoft.PowerShell.Management\Copy-Item -LiteralPath $LiteralPath -Destination $Destination -Force:$Force
+        }
+
+        # Download path: a corrupted marked local cache that cannot be removed or rewritten must not be re-signed.
+        $localBase = Join-Path $tempRoot 'local'
+        $localCache = Join-Path $localBase ".dashboard-cache\libraries\$cacheName"
+        $null = Save-JSLibraryFile -Url $url -Name 'Test Library' -OutputPath (Join-Path $tempRoot 'seed.js') -Critical $true -CacheBasePath $localBase
+        [System.IO.File]::WriteAllText($localCache, 'corrupt')
+        $script:CacheWriteFailureDeniedPath = $localCache
+        $freshOutput = Join-Path $tempRoot 'fresh.js'
+        $null = Save-JSLibraryFile -Url $url -Name 'Test Library' -OutputPath $freshOutput -Critical $true -CacheBasePath $localBase -WarningAction SilentlyContinue 2>$null
+        Assert-True ((Get-Content -LiteralPath $freshOutput -Raw) -eq 'download-2') 'Expected the refreshed download to be returned.'
+        Assert-True (-not (Test-DashboardLibraryCacheIntegrity -Path $localCache)) 'Expected stale local cache bytes not to be signed after a failed cache write.'
+
+        $script:CacheWriteFailureDeniedPath = $null
+        $laterOutput = Join-Path $tempRoot 'later.js'
+        $null = Save-JSLibraryFile -Url $url -Name 'Test Library' -OutputPath $laterOutput -Critical $true -CacheBasePath $localBase -WarningAction SilentlyContinue
+        Assert-True ((Get-Content -LiteralPath $laterOutput -Raw) -eq 'download-3') 'Expected corrupted local cache bytes not to be reused after a failed cache write.'
+
+        # Shared-cache path: a failed copy into the local cache must not leave a marker for the shared bytes.
+        $sharedDirectory = Join-Path $repoRoot '.local\shared\.dashboard-cache\libraries'
+        [void](New-Item -Path $sharedDirectory -ItemType Directory -Force)
+        $sharedCache = Join-Path $sharedDirectory $cacheName
+        [System.IO.File]::WriteAllText($sharedCache, 'shared-good')
+        [System.IO.File]::WriteAllText(($sharedCache + '.sha256'), (Get-FileSha256Hex -Path $sharedCache))
+        $targetBase = Join-Path $tempRoot 'target'
+        $targetCache = Join-Path $targetBase ".dashboard-cache\libraries\$cacheName"
+        [void](New-Item -Path (Split-Path -Path $targetCache -Parent) -ItemType Directory -Force)
+        [System.IO.File]::WriteAllText($targetCache, 'corrupt')
+        [System.IO.File]::WriteAllText(($targetCache + '.sha256'), ('0' * 64))
+        $script:CacheWriteFailureDeniedPath = $targetCache
+        $sharedOutput = Join-Path $tempRoot 'shared.js'
+        $null = Save-JSLibraryFile -Url $url -Name 'Test Library' -OutputPath $sharedOutput -Critical $true -CacheBasePath $targetBase -WarningAction SilentlyContinue 2>$null
+        Assert-True ((Get-Content -LiteralPath $sharedOutput -Raw) -eq 'shared-good') 'Expected the verified shared library to be returned.'
+        Assert-True (-not (Test-DashboardLibraryCacheIntegrity -Path $targetCache)) 'Expected a local cache whose shared-cache copy failed not to be trusted.'
+        Assert-True ($script:CacheWriteFailureDownloadAttempts -eq 3) 'Expected the shared cache to be reused without downloading.'
+
+        $script:CacheWriteFailureDeniedPath = $null
+        $laterSharedOutput = Join-Path $tempRoot 'later-shared.js'
+        $null = Save-JSLibraryFile -Url $url -Name 'Test Library' -OutputPath $laterSharedOutput -Critical $true -CacheBasePath $targetBase -WarningAction SilentlyContinue
+        Assert-True ((Get-Content -LiteralPath $laterSharedOutput -Raw) -eq 'shared-good') 'Expected corrupted local bytes not to be reused after a failed shared-cache copy.'
+        Assert-True (Test-DashboardLibraryCacheIntegrity -Path $targetCache) 'Expected the local cache to be repaired once writes succeed.'
+    }
+    finally {
+        Remove-Variable -Name CacheWriteFailureDownloadAttempts, CacheWriteFailureDeniedPath -Scope Script -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $tempRoot) {
+            Microsoft.PowerShell.Management\Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
         }
     }
 }
