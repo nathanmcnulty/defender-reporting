@@ -64,6 +64,7 @@ $sharedHelperRegressionTests = @(
     @{ Name = 'Test-ArtifactManifestRejectsGeneratedOutputWithoutFingerprint'; SuccessMessage = 'Artifact manifest fingerprint metadata checks passed.' }
     @{ Name = 'Test-CanonicalLayoutHelper'; SuccessMessage = 'Canonical layout helper checks passed.' }
     @{ Name = 'Test-FileSetFingerprintIgnoresTimestampChange'; SuccessMessage = 'File-set fingerprint stability checks passed.' }
+    @{ Name = 'Test-RunbookIndentationCompaction'; SuccessMessage = 'Runbook indentation compaction and size-limit checks passed.' }
     @{ Name = 'Test-NormalizedPayloadCacheRejectsManifestHashMismatch'; SuccessMessage = 'Normalized payload cache integrity checks passed.' }
     @{ Name = 'Test-NormalizedPayloadCacheVersionPreservesSourceData'; SuccessMessage = 'Normalized payload cache version and source-preservation checks passed.' }
     @{ Name = 'Test-NormalizedPayloadManifestSourceSummary'; SuccessMessage = 'Normalized payload source metadata checks passed.' }

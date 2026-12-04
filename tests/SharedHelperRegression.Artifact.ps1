@@ -329,6 +329,45 @@ function Test-CanonicalLayoutHelper {
     }
 }
 
+function Test-RunbookIndentationCompaction {
+    [CmdletBinding()]
+    param()
+
+    $repoRoot = Split-Path -Path $PSScriptRoot -Parent
+    . (Join-Path $repoRoot 'build\private\AzureArtifactBuildTools.ps1')
+
+    $source = (@(
+            'function Get-Sample {'
+            '    if ($true) {'
+            '        $csharp = @'''
+            '        public class Sample { }'
+            '    '''
+            '''@'
+            '      $text = "first'
+            '        second"'
+            '    }'
+            '}'
+        ) -join "`n")
+    $expected = (@(
+            'function Get-Sample {'
+            "`tif (`$true) {"
+            "`t`t`$csharp = @'"
+            '        public class Sample { }'
+            '    '''
+            '''@'
+            "`t  `$text = `"first"
+            '        second"'
+            "`t}"
+            '}'
+        ) -join "`n")
+    $compacted = ConvertTo-CompactPowerShellIndentation -Content $source
+    Assert-True ($compacted -ceq $expected) 'Expected only PowerShell code indentation to be rewritten, leaving multi-line string content unchanged.'
+
+    $runbookPath = Join-Path $repoRoot 'azure\Invoke-DashboardPipeline.ps1'
+    $runbookBytes = [System.Text.UTF8Encoding]::new($false).GetByteCount([System.IO.File]::ReadAllText($runbookPath))
+    Assert-True ($runbookBytes -le 1048576) "Expected the generated runbook ($runbookBytes bytes) to fit the 1 MiB Azure Automation runbook content limit."
+}
+
 function Test-FileSetFingerprintIgnoresTimestampChange {
     [CmdletBinding()]
     param()
