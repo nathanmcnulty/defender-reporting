@@ -1,5 +1,70 @@
 # Shared-helper regression fragment (Normalization). Dot-sourced by Run-SharedHelperRegression.ps1; not an entrypoint.
 
+function Test-DashboardPayloadSummaryRootScan {
+    [CmdletBinding()]
+    param()
+
+    $tempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('payload-summary-scan-' + [guid]::NewGuid().ToString('N'))
+    [void](New-Item -Path $tempRoot -ItemType Directory -Force)
+    try {
+        $catalog = '{"groups":["expected"],"tags":["tag"],"devices":[{"id":"device","n":"name","g":0,"t":[0]}]}'
+        $payloadPath = Join-Path $tempRoot 'payload.json.gz'
+        $payloads = @(
+            ('{"vulnsFormat":"rows-v1","vulns":[[1,2],{"lookups":{"groups":["decoy"]}}],"other":{"nested":[1,2]},"lookups":' + $catalog + '}')
+            ('{"vulnsFormat":"columns-v1","vulns":{"d":[1,2],"extra":{"lookups":{"groups":["decoy"]}}},"lookups":' + $catalog + '}')
+            ('{"lookups":' + $catalog + ',"vulns":[INVALID]}')
+        )
+        foreach ($payload in $payloads) {
+            Write-GzipTextFile -Path $payloadPath -Content $payload
+            $summary = Get-DashboardPayloadSummaryJson -PayloadPath $payloadPath | ConvertFrom-Json -Depth 20
+            Assert-True ($summary.filterCatalog.groups[0] -eq 'expected' -and $summary.filterCatalog.tags[0] -eq 'tag' -and $summary.filterCatalog.devices[0].id -eq 'device') 'Expected the root lookup catalog for every payload ordering.'
+        }
+        foreach ($invalid in @(
+                '[{"lookups":{}}]', '{"vulns":[{"lookups":{}}]}', '{"vulns":[INVALID],"lookups":{}}', '{"lookups":[]}',
+                '{"vulns":[1,2', '{"vulns":{"nested":[1,2]}', '{"lookups":{"groups":["g"]',
+                '{"lookups":{"devices":[{"id":"device"', '{"lookups":{"devices":[{"id":"device"}]',
+                '{"lookups":{"devices":[{"id":"device","unused":{"nested":[1,2'
+            )) {
+            Write-GzipTextFile -Path $payloadPath -Content $invalid
+            $failure = $null
+            try { $null = Get-DashboardPayloadSummaryJson -PayloadPath $payloadPath } catch { $failure = $_ }
+            Assert-True ($null -ne $failure) 'Expected malformed input or missing root lookups to fail.'
+        }
+    }
+    finally {
+        if (Test-Path -LiteralPath $tempRoot) { Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+function Test-DashboardPayloadRowCountStreaming {
+    [CmdletBinding()]
+    param()
+
+    $tempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('payload-row-count-' + [guid]::NewGuid().ToString('N'))
+    [void](New-Item -Path $tempRoot -ItemType Directory -Force)
+    try {
+        $payloadPath = Join-Path $tempRoot 'payload.json.gz'
+        $cases = @(
+            @{ Payload = '{"vulns":[]}'; Count = 0 }
+            @{ Payload = '{"vulns":[[1,[2,3]],{"nested":[4,{"id":5}]},null,6]}'; Count = 4 }
+            @{ Payload = '{"vulnsFormat":"columns-v1","vulns":{"extra":[[1,2]],"d":[1,null,3]}}'; Count = 3 }
+        )
+        foreach ($case in $cases) {
+            Write-GzipTextFile -Path $payloadPath -Content $case.Payload
+            Assert-True ((Get-CompressedPayloadVulnCount -Path $payloadPath) -eq $case.Count) 'Expected the count of top-level vulnerability entries.'
+        }
+        foreach ($invalid in @('{"vulns":[[1,2]', '{"vulns":[{"nested":[1,2', '{"vulnsFormat":"columns-v1","vulns":{"d":[1,2')) {
+            Write-GzipTextFile -Path $payloadPath -Content $invalid
+            $failure = $null
+            try { $null = Get-CompressedPayloadVulnCount -Path $payloadPath } catch { $failure = $_ }
+            Assert-True ($null -ne $failure) 'Expected truncated vulnerability arrays to fail.'
+        }
+    }
+    finally {
+        if (Test-Path -LiteralPath $tempRoot) { Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+}
+
 function Test-NormalizedPayloadCacheRejectsManifestHashMismatch {
     [CmdletBinding()]
     param()

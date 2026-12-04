@@ -22,6 +22,8 @@ This is a priority order, not a release schedule. Finish the current work and it
 - Finish the remaining hosted runtime acceptance tracked in [#92](https://github.com/nathanmcnulty/defender-reporting/issues/92). Offline checks and package validation do not establish live Azure behavior.
 - Resolve the owner-demo publication work in [PR #98](https://github.com/nathanmcnulty/defender-reporting/pull/98), then align the current setup and workflow documentation with the accepted behavior. Do not treat the intentional demo as an accidental disclosure or extend its publishing exception to other public forks.
 
+**Current status (December 4, 2026):** The owner deferred further expensive [#69](https://github.com/nathanmcnulty/defender-reporting/issues/69)/[#70](https://github.com/nathanmcnulty/defender-reporting/issues/70) benchmarking. Both remain open with their acceptance gates unmet; smaller, independently validated improvements may land without claiming those gates. The dated snapshots below are historical.
+
 **Completion check:** Each current item has a verified result or an explicit remaining gate. Merging, deploying, and running live acceptance remain separate decisions. New review findings are pending at the time of this roadmap; none are asserted here.
 
 ## 2. Make the hosted dashboard feel fast
