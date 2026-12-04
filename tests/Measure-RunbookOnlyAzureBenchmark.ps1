@@ -503,12 +503,12 @@ do {
     }
     $stall = Get-ProgressStallAssessment -LastProgressUtc $lastProgressUtc -WarningSeconds $StallWarningSeconds -FailureSeconds $StallFailureSeconds
     if ($stall.State -eq 'Warning' -and -not $stallWarningIssued) {
-        Write-Warning ("Runbook has not published progress for {0:N1}s (stage={1}; message={2})." -f $stall.AgeSeconds, [string]$statusSample.stage, [string]$statusSample.message)
+        Write-Warning ("Runbook has not published progress for {0:N1}s (stage={1}; message={2})." -f $stall.AgeSeconds, [string]${statusSample}?.stage, [string]${statusSample}?.message)
         $stallWarningIssued = $true
     }
     elseif ($stall.State -eq 'Failed') {
         Invoke-AzCli -Arguments @('automation', 'job', 'stop', '--automation-account-name', $script:AutomationAccountName, '--resource-group', $script:AutomationResourceGroup, '--name', $runbookState.name, '--subscription', [string]$subscription.id, '-o', 'none') -AllowEmpty | Out-Null
-        throw ("Runbook made no progress for {0:N1}s and was stopped (stage={1}; message={2}; memory={3})." -f $stall.AgeSeconds, [string]$statusSample.stage, [string]$statusSample.message, ($statusSample.memory | ConvertTo-Json -Compress -Depth 10))
+        throw ("Runbook made no progress for {0:N1}s and was stopped (stage={1}; message={2}; memory={3})." -f $stall.AgeSeconds, [string]${statusSample}?.stage, [string]${statusSample}?.message, (${statusSample}?.memory | ConvertTo-Json -Compress -Depth 10))
     }
     Write-Host ("Runbook status: {0}" -f [string]$runbookJob.status) -ForegroundColor DarkGray
 }
