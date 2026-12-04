@@ -60,6 +60,282 @@ function Test-SaveJSLibraryFileRefreshesEmptyCache {
     }
 }
 
+function Test-SharedLibraryCacheRequiresIntegrityMarker {
+    [CmdletBinding()]
+    param()
+
+    $tempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('library-shared-cache-' + [guid]::NewGuid().ToString('N'))
+    $repoRoot = Join-Path $tempRoot 'repo'
+    $fixtureCache = Join-Path $repoRoot '.local\fixture\.dashboard-cache\libraries'
+    $downloadBase = Join-Path $repoRoot '.local\download'
+    $firstOutput = Join-Path $tempRoot 'first.js'
+    $secondOutput = Join-Path $tempRoot 'second.js'
+    $thirdOutput = Join-Path $tempRoot 'third.js'
+    $fourthOutput = Join-Path $tempRoot 'fourth.js'
+    $url = 'https://example.invalid/shared-library.js'
+    $hashBytes = [System.Security.Cryptography.SHA256]::HashData([System.Text.Encoding]::UTF8.GetBytes($url))
+    $urlHash = ([System.BitConverter]::ToString($hashBytes)).Replace('-', '').ToLowerInvariant().Substring(0, 16)
+    $cacheName = "Test-Library-$urlHash.js"
+    [void](New-Item -Path $fixtureCache -ItemType Directory -Force)
+    [System.IO.File]::WriteAllText((Join-Path $fixtureCache $cacheName), 'fixture')
+
+    try {
+        $script:SharedLibraryDownloadAttempts = 0
+        function Get-LocalDashboardRepositoryRoot { return $repoRoot }
+        function Invoke-WebRequest {
+            [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidOverwritingBuiltInCmdlets', '', Justification = 'Regression test shim without network access.')]
+            param([string]$Uri, [string]$OutFile, [int]$TimeoutSec)
+            $null = $Uri
+            $null = $TimeoutSec
+            $script:SharedLibraryDownloadAttempts++
+            [System.IO.File]::WriteAllText($OutFile, ("download-{0}" -f $script:SharedLibraryDownloadAttempts))
+        }
+
+        $null = Save-JSLibraryFile -Url $url -Name 'Test Library' -OutputPath $firstOutput -Critical $true -CacheBasePath $downloadBase
+        $downloadCache = Join-Path $downloadBase ".dashboard-cache\libraries\$cacheName"
+        Assert-True ($script:SharedLibraryDownloadAttempts -eq 1) 'Expected an unmarked fixture cache to be ignored.'
+        Assert-True (Test-Path -LiteralPath ($downloadCache + '.sha256')) 'Expected a downloaded library to have an integrity marker.'
+
+        $null = Save-JSLibraryFile -Url $url -Name 'Test Library' -OutputPath $fourthOutput -Critical $true -CacheBasePath (Join-Path $repoRoot '.local\fixture')
+        Assert-True ((Get-Content -LiteralPath $fourthOutput -Raw) -eq 'fixture') 'Expected an existing unmarked cache to remain usable within its own export directory.'
+
+        $secondBase = Join-Path $tempRoot 'second'
+        $null = Save-JSLibraryFile -Url $url -Name 'Test Library' -OutputPath $secondOutput -Critical $true -CacheBasePath $secondBase
+        Assert-True ($script:SharedLibraryDownloadAttempts -eq 1) 'Expected a marked, unchanged shared library to be reused.'
+        Assert-True ((Get-Content -LiteralPath $secondOutput -Raw) -eq 'download-1') 'Expected shared output to match the downloaded library.'
+        Assert-True (Test-Path -LiteralPath (Join-Path $secondBase ".dashboard-cache\libraries\$cacheName.sha256")) 'Expected the copied cache to retain an integrity marker.'
+
+        [System.IO.File]::WriteAllText($downloadCache, 'corrupted')
+        $null = Save-JSLibraryFile -Url $url -Name 'Test Library' -OutputPath $thirdOutput -Critical $true -CacheBasePath (Join-Path $tempRoot 'third')
+        Assert-True ($script:SharedLibraryDownloadAttempts -eq 2) 'Expected a changed shared library to be rejected and downloaded again.'
+        Assert-True ((Get-Content -LiteralPath $thirdOutput -Raw) -eq 'download-2') 'Expected the replacement download, not the corrupt cache.'
+
+        [System.IO.File]::WriteAllText((Join-Path $secondBase ".dashboard-cache\libraries\$cacheName"), 'corrupted')
+        $null = Save-JSLibraryFile -Url $url -Name 'Test Library' -OutputPath $fourthOutput -Critical $true -CacheBasePath $secondBase
+        Assert-True ($script:SharedLibraryDownloadAttempts -eq 3) 'Expected a changed marked local library to be refreshed.'
+        Assert-True ((Get-Content -LiteralPath $fourthOutput -Raw) -eq 'download-3') 'Expected the replacement download after local cache corruption.'
+    }
+    finally {
+        Remove-Variable -Name SharedLibraryDownloadAttempts -Scope Script -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $tempRoot) {
+            Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function Test-LocalLibraryCacheCopyVerification {
+    [CmdletBinding()]
+    param()
+
+    $tempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('library-local-cache-race-' + [guid]::NewGuid().ToString('N'))
+    $repoRoot = Join-Path $tempRoot 'repo'
+    $cacheBase = Join-Path $tempRoot 'export'
+    $firstOutput = Join-Path $tempRoot 'first.js'
+    $secondOutput = Join-Path $tempRoot 'second.js'
+    $url = 'https://example.invalid/race-library.js'
+    [void](New-Item -Path $repoRoot -ItemType Directory -Force)
+
+    try {
+        $script:LocalCacheRaceDownloadAttempts = 0
+        $script:LocalCacheRaceInjected = $false
+        $localCachePath = $null
+        function Get-LocalDashboardRepositoryRoot { return $repoRoot }
+        function Invoke-WebRequest {
+            [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidOverwritingBuiltInCmdlets', '', Justification = 'Regression test shim without network access.')]
+            param([string]$Uri, [string]$OutFile, [int]$TimeoutSec)
+            $null = $Uri
+            $null = $TimeoutSec
+            $script:LocalCacheRaceDownloadAttempts++
+            [System.IO.File]::WriteAllText($OutFile, ("download-{0}" -f $script:LocalCacheRaceDownloadAttempts))
+        }
+
+        $null = Save-JSLibraryFile -Url $url -Name 'Test Library' -OutputPath $firstOutput -Critical $true -CacheBasePath $cacheBase
+        $localCachePath = (Get-ChildItem -LiteralPath (Join-Path $cacheBase '.dashboard-cache\libraries') -Filter '*.js' -File | Select-Object -First 1).FullName
+        Assert-True (Test-Path -LiteralPath ($localCachePath + '.sha256')) 'Expected the downloaded local cache to have an integrity marker.'
+
+        # Simulate a concurrent writer changing the cache after its hash was validated but before it is copied.
+        function Copy-Item {
+            [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidOverwritingBuiltInCmdlets', '', Justification = 'Regression test shim that injects a deterministic cache race.')]
+            [CmdletBinding()]
+            param([string]$LiteralPath, [string]$Destination, [switch]$Force)
+            if (-not $script:LocalCacheRaceInjected -and $LiteralPath -eq $localCachePath) {
+                $script:LocalCacheRaceInjected = $true
+                [System.IO.File]::WriteAllText($LiteralPath, 'changed-during-copy')
+            }
+
+            Microsoft.PowerShell.Management\Copy-Item -LiteralPath $LiteralPath -Destination $Destination -Force:$Force
+        }
+
+        $null = Save-JSLibraryFile -Url $url -Name 'Test Library' -OutputPath $secondOutput -Critical $true -CacheBasePath $cacheBase -WarningAction SilentlyContinue
+        Assert-True $script:LocalCacheRaceInjected 'Expected the cache race to be injected during the local cache copy.'
+        Assert-True ($script:LocalCacheRaceDownloadAttempts -eq 2) 'Expected a local cache changed during copy to be refreshed instead of reused.'
+        Assert-True ((Get-Content -LiteralPath $secondOutput -Raw) -eq 'download-2') 'Expected output from the refresh, not bytes that do not match the cache marker.'
+        Assert-True (Test-DashboardLibraryCacheIntegrity -Path $localCachePath) 'Expected the refreshed local cache to match its integrity marker.'
+    }
+    finally {
+        Remove-Variable -Name LocalCacheRaceDownloadAttempts, LocalCacheRaceInjected -Scope Script -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $tempRoot) {
+            Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function Test-LibraryCacheWriteFailureHandling {
+    [CmdletBinding()]
+    param()
+
+    $tempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('library-cache-write-failure-' + [guid]::NewGuid().ToString('N'))
+    $repoRoot = Join-Path $tempRoot 'repo'
+    $url = 'https://example.invalid/write-failure-library.js'
+    $hashBytes = [System.Security.Cryptography.SHA256]::HashData([System.Text.Encoding]::UTF8.GetBytes($url))
+    $urlHash = ([System.BitConverter]::ToString($hashBytes)).Replace('-', '').ToLowerInvariant().Substring(0, 16)
+    $cacheName = "Test-Library-$urlHash.js"
+    [void](New-Item -Path $repoRoot -ItemType Directory -Force)
+    $ErrorActionPreference = 'Continue'
+
+    try {
+        $script:CacheWriteFailureDownloadAttempts = 0
+        $script:CacheWriteFailureDeniedPath = $null
+        function Get-LocalDashboardRepositoryRoot { return $repoRoot }
+        function Invoke-WebRequest {
+            [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidOverwritingBuiltInCmdlets', '', Justification = 'Regression test shim without network access.')]
+            param([string]$Uri, [string]$OutFile, [int]$TimeoutSec)
+            $null = $Uri
+            $null = $TimeoutSec
+            $script:CacheWriteFailureDownloadAttempts++
+            [System.IO.File]::WriteAllText($OutFile, ("download-{0}" -f $script:CacheWriteFailureDownloadAttempts))
+        }
+        # Deny removing or overwriting one cache file with non-terminating errors, as a locked file would.
+        function Remove-Item {
+            [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidOverwritingBuiltInCmdlets', '', Justification = 'Regression test shim that denies cache removal.')]
+            [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Regression test shim; callers never request WhatIf.')]
+            [CmdletBinding()]
+            param([string]$LiteralPath, [switch]$Force, [switch]$Recurse)
+            if ($LiteralPath -eq $script:CacheWriteFailureDeniedPath) {
+                Write-Error "Access to '$LiteralPath' is denied."
+                return
+            }
+
+            Microsoft.PowerShell.Management\Remove-Item -LiteralPath $LiteralPath -Force:$Force -Recurse:$Recurse
+        }
+        function Copy-Item {
+            [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidOverwritingBuiltInCmdlets', '', Justification = 'Regression test shim that denies cache writes.')]
+            [CmdletBinding()]
+            param([string]$LiteralPath, [string]$Destination, [switch]$Force)
+            if ($Destination -eq $script:CacheWriteFailureDeniedPath) {
+                Write-Error "Access to '$Destination' is denied."
+                return
+            }
+
+            Microsoft.PowerShell.Management\Copy-Item -LiteralPath $LiteralPath -Destination $Destination -Force:$Force
+        }
+
+        # Download path: a corrupted marked local cache that cannot be removed or rewritten must not be re-signed.
+        $localBase = Join-Path $tempRoot 'local'
+        $localCache = Join-Path $localBase ".dashboard-cache\libraries\$cacheName"
+        $null = Save-JSLibraryFile -Url $url -Name 'Test Library' -OutputPath (Join-Path $tempRoot 'seed.js') -Critical $true -CacheBasePath $localBase
+        [System.IO.File]::WriteAllText($localCache, 'corrupt')
+        $script:CacheWriteFailureDeniedPath = $localCache
+        $freshOutput = Join-Path $tempRoot 'fresh.js'
+        $null = Save-JSLibraryFile -Url $url -Name 'Test Library' -OutputPath $freshOutput -Critical $true -CacheBasePath $localBase -WarningAction SilentlyContinue 2>$null
+        Assert-True ((Get-Content -LiteralPath $freshOutput -Raw) -eq 'download-2') 'Expected the refreshed download to be returned.'
+        Assert-True (-not (Test-DashboardLibraryCacheIntegrity -Path $localCache)) 'Expected stale local cache bytes not to be signed after a failed cache write.'
+
+        $script:CacheWriteFailureDeniedPath = $null
+        $laterOutput = Join-Path $tempRoot 'later.js'
+        $null = Save-JSLibraryFile -Url $url -Name 'Test Library' -OutputPath $laterOutput -Critical $true -CacheBasePath $localBase -WarningAction SilentlyContinue
+        Assert-True ((Get-Content -LiteralPath $laterOutput -Raw) -eq 'download-3') 'Expected corrupted local cache bytes not to be reused after a failed cache write.'
+
+        # Shared-cache path: a failed copy into the local cache must not leave a marker for the shared bytes.
+        $sharedDirectory = Join-Path $repoRoot '.local\shared\.dashboard-cache\libraries'
+        [void](New-Item -Path $sharedDirectory -ItemType Directory -Force)
+        $sharedCache = Join-Path $sharedDirectory $cacheName
+        [System.IO.File]::WriteAllText($sharedCache, 'shared-good')
+        [System.IO.File]::WriteAllText(($sharedCache + '.sha256'), (Get-FileSha256Hex -Path $sharedCache))
+        $targetBase = Join-Path $tempRoot 'target'
+        $targetCache = Join-Path $targetBase ".dashboard-cache\libraries\$cacheName"
+        [void](New-Item -Path (Split-Path -Path $targetCache -Parent) -ItemType Directory -Force)
+        [System.IO.File]::WriteAllText($targetCache, 'corrupt')
+        [System.IO.File]::WriteAllText(($targetCache + '.sha256'), ('0' * 64))
+        $script:CacheWriteFailureDeniedPath = $targetCache
+        $sharedOutput = Join-Path $tempRoot 'shared.js'
+        $null = Save-JSLibraryFile -Url $url -Name 'Test Library' -OutputPath $sharedOutput -Critical $true -CacheBasePath $targetBase -WarningAction SilentlyContinue 2>$null
+        Assert-True ((Get-Content -LiteralPath $sharedOutput -Raw) -eq 'shared-good') 'Expected the verified shared library to be returned.'
+        Assert-True (-not (Test-DashboardLibraryCacheIntegrity -Path $targetCache)) 'Expected a local cache whose shared-cache copy failed not to be trusted.'
+        Assert-True ($script:CacheWriteFailureDownloadAttempts -eq 3) 'Expected the shared cache to be reused without downloading.'
+
+        $script:CacheWriteFailureDeniedPath = $null
+        $laterSharedOutput = Join-Path $tempRoot 'later-shared.js'
+        $null = Save-JSLibraryFile -Url $url -Name 'Test Library' -OutputPath $laterSharedOutput -Critical $true -CacheBasePath $targetBase -WarningAction SilentlyContinue
+        Assert-True ((Get-Content -LiteralPath $laterSharedOutput -Raw) -eq 'shared-good') 'Expected corrupted local bytes not to be reused after a failed shared-cache copy.'
+        Assert-True (Test-DashboardLibraryCacheIntegrity -Path $targetCache) 'Expected the local cache to be repaired once writes succeed.'
+    }
+    finally {
+        Remove-Variable -Name CacheWriteFailureDownloadAttempts, CacheWriteFailureDeniedPath -Scope Script -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $tempRoot) {
+            Microsoft.PowerShell.Management\Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function Test-LibraryCacheRelativePathResolution {
+    [CmdletBinding()]
+    param()
+
+    $tempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('library-cache-relative-' + [guid]::NewGuid().ToString('N'))
+    $workDirectory = Join-Path $tempRoot 'work'
+    $processDirectory = Join-Path $tempRoot 'process'
+    [void](New-Item -Path $workDirectory -ItemType Directory -Force)
+    [void](New-Item -Path $processDirectory -ItemType Directory -Force)
+    $originalProcessDirectory = [System.Environment]::CurrentDirectory
+    $markerLock = $null
+    Push-Location
+
+    try {
+        $script:RelativeCacheDownloadAttempts = 0
+        function Get-LocalDashboardRepositoryRoot { return $null }
+        function Invoke-WebRequest {
+            [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidOverwritingBuiltInCmdlets', '', Justification = 'Regression test shim without network access.')]
+            param([string]$Uri, [string]$OutFile, [int]$TimeoutSec)
+            $null = $Uri
+            $null = $TimeoutSec
+            $script:RelativeCacheDownloadAttempts++
+            # Mirror Invoke-WebRequest, which resolves -OutFile against the PowerShell location.
+            $resolvedOutFile = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutFile)
+            [System.IO.File]::WriteAllText($resolvedOutFile, ("download-{0}" -f $script:RelativeCacheDownloadAttempts))
+        }
+
+        # pwsh does not sync the process directory on Set-Location, so .NET APIs would resolve relative paths elsewhere.
+        [System.Environment]::CurrentDirectory = $processDirectory
+        Set-Location -LiteralPath $workDirectory
+        $url = 'https://example.invalid/relative-library.js'
+
+        $null = Save-JSLibraryFile -Url $url -Name 'Test Library' -OutputPath '.\first.js' -Critical $true -CacheBasePath '.\exports'
+        $cacheFile = Get-ChildItem -LiteralPath (Join-Path $workDirectory 'exports\.dashboard-cache\libraries') -Filter '*.js' -File -ErrorAction SilentlyContinue | Select-Object -First 1
+        Assert-True ($null -ne $cacheFile) 'Expected the library cache to be written under the PowerShell location.'
+        Assert-True (Test-DashboardLibraryCacheIntegrity -Path $cacheFile.FullName) 'Expected a valid integrity marker beside the relative-path cache.'
+        Assert-True ((Get-Content -LiteralPath (Join-Path $workDirectory 'first.js') -Raw) -eq 'download-1') 'Expected the relative output path to resolve under the PowerShell location.'
+        Assert-True (@(Get-ChildItem -LiteralPath $processDirectory -Recurse -Force).Count -eq 0) 'Expected nothing written relative to the process directory.'
+
+        $null = Save-JSLibraryFile -Url $url -Name 'Test Library' -OutputPath '.\second.js' -Critical $true -CacheBasePath '.\exports'
+        Assert-True ($script:RelativeCacheDownloadAttempts -eq 1) 'Expected the relative-path cache to be reused on the second call.'
+        Assert-True ((Get-Content -LiteralPath (Join-Path $workDirectory 'second.js') -Raw) -eq 'download-1') 'Expected cached bytes on the second call.'
+
+        $markerLock = [System.IO.File]::Open(($cacheFile.FullName + '.sha256'), 'Open', 'ReadWrite', 'None')
+        $null = Save-JSLibraryFile -Url $url -Name 'Test Library' -OutputPath '.\third.js' -Critical $true -CacheBasePath '.\exports' -WarningAction SilentlyContinue
+        Assert-True ($script:RelativeCacheDownloadAttempts -eq 2) 'Expected an unreadable marker to be treated as untrusted rather than failing or reusing the cache.'
+    }
+    finally {
+        if ($null -ne $markerLock) { $markerLock.Dispose() }
+        Pop-Location
+        [System.Environment]::CurrentDirectory = $originalProcessDirectory
+        Remove-Variable -Name RelativeCacheDownloadAttempts -Scope Script -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $tempRoot) {
+            Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
 function Test-LocalExportArtifactCleanup {
     [CmdletBinding()]
     param()
