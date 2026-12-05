@@ -413,7 +413,41 @@ Cleanup independently confirmed `remainingOwned=0`, profile absent, HTTP server 
 
 Private root paths, payload location, process identities, exact commands, phase trace and sampler timeline remain ignored under the characterization worktree's `.local/characterization/`: `binding.json`, `launch-record.json`, `capture.json`, `capture.log`, `private-edge-after.json` and `result.json`. Capture SHA-256: `cf3771c13b822120825f660a53e621d7672d590f04c1eb09021391fdf7597489`. The structured scalar/source/provenance check is `validate-scalars.js`, with result `scalar-validation.json`; a docs-only result does not require another full preflight. Issue #70 stays open pending parent Astra review before publication and separate evidence for any runtime candidate.
 
-## Current bounded-path acceptance (2026-07-12)
+## Issue 69 compiled-normalization promotion (2026-12-04)
+
+These runs compared current `main` (`d7e0319`) against the promotion branch on isolated temporary Automation runbooks. Both runbooks used the same PowerShell 7.6 runtime environment and separate temporary storage accounts. The primary runbook, its runtime and its schedule were not touched.
+
+### Same-seed 50k replay
+
+The seed is `.local\azure-replay-20261125\seed`: 1,187,395 rows, 49,476 devices and 5,000 CVEs. Each run used `UseExistingExportsOnly` and was driven by `tests\Measure-RunbookOnlyAzureBenchmark.ps1`. Peaks are the authoritative status-blob high-water marks.
+
+| Mode | Lane | Elapsed | Peak WS | Peak private | Peak GC |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Dual | main | `530.86s` | `707.8 MB` | `747.2 MB` | `289.8 MB` |
+| Dual | branch | `170.55s` | `323.5 MB` | `197.6 MB` | `101.4 MB` |
+| Hosted | main | `408.32s` | `408.4 MB` | `247.1 MB` | `168.7 MB` |
+| Hosted | branch | `273.16s` | `329.9 MB` | `209.4 MB` | `107.6 MB` |
+
+In Dual mode, the Generate dashboard stage took `85.68s` on the branch and `397.54s` on main.
+
+**Parity:** all four payloads produce the same output.
+- Canonical signatures (`Read-PayloadCanonicalSignatureStream`, sorted ordinally, joined and hashed): 1,187,395 signatures each, with the identical canonical SHA-256 prefix `45834db4d2f9a14b8c44fbbb3297d5f59599018f8f2f78…`.
+- Decompressed `payload.json` SHA-256 is identical in all four runs: `8577ab073d726387ca3169c7f60702f7d5766293836f996dd696427f9a155e93`.
+- Only the gzip framing differs: main is 23,123,030 bytes compressed and the branch is 23,135,013 bytes.
+
+### Fresh lab-tenant export
+
+Each lane ran 7 times with `UseExistingExportsOnly` false in Dual mode. The lab tenant has 12 devices, 4,915 vulnerabilities and 1,611 CVEs. The lanes were alternated, and their containers were cleared before each run.
+
+| Lane | Runs | Median elapsed | Elapsed range | Max peak WS | Max peak private | Max peak GC | Warnings |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| main | 7 | `130.0s` | `95.4s` to `245.5s` | `360.6 MB` | `192.9 MB` | `111.6 MB` | 1 transient Defender "empty download, retrying" |
+| branch | 7 | `98.9s` | `89.6s` to `868.3s` | `356.4 MB` | `185.4 MB` | `102.9 MB` | 0 |
+
+- All branch runs logged `contentMode=compiled-bounded-standard-payload`; all main runs logged `in-process-streaming`.
+- Two branch outliers, `324.8s` and `868.3s`, came from throttled workers. They queued for 8 to 9 minutes, and their stages before any changed code ran were already slow: startup memory logging took 34 s (normally 2 to 7 s), and Managed Identity connection took 81.6 s (normally about 7 s).
+- On healthy workers, branch normalization took 7 to 21 s, against 26 to 53 s on main.
+- Fresh-export elapsed time on this tiny tenant is dominated by Automation worker variance, so treat the medians as indicative.
 
 | Dataset / lane | Rows | Azure elapsed | True compiled peak WS | Private / GC peak | Semantic proof |
 | --- | ---: | ---: | ---: | ---: | --- |
