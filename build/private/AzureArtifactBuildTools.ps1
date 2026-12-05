@@ -299,6 +299,52 @@ function Initialize-AzureFunctionAppArtifactState {
     }
 }
 
+function ConvertTo-CompactPowerShellIndentation {
+    <#
+    .SYNOPSIS
+        Rewrites leading four-space indentation of PowerShell code lines as tabs.
+    .DESCRIPTION
+        Azure Automation rejects runbook content larger than 1 MiB. Lines inside multi-line string tokens
+        (here-strings, embedded C#/HTML/JavaScript) are left byte-for-byte unchanged, so only insignificant
+        PowerShell indentation is rewritten.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Content
+    )
+
+    $tokens = $null
+    $parseErrors = $null
+    [void][System.Management.Automation.Language.Parser]::ParseInput($Content, [ref]$tokens, [ref]$parseErrors)
+    if (@($parseErrors).Count -gt 0) {
+        throw "Cannot compact indentation of content with parse errors: $(@($parseErrors)[0].Message)"
+    }
+
+    $preservedLines = [System.Collections.Generic.HashSet[int]]::new()
+    foreach ($token in $tokens) {
+        if ($token -is [System.Management.Automation.Language.StringToken] -and $token.Extent.EndLineNumber -gt $token.Extent.StartLineNumber) {
+            for ($lineNumber = $token.Extent.StartLineNumber + 1; $lineNumber -le $token.Extent.EndLineNumber; $lineNumber++) {
+                [void]$preservedLines.Add($lineNumber)
+            }
+        }
+    }
+
+    $lineEnding = if ($Content.Contains("`r`n")) { "`r`n" } else { "`n" }
+    $lines = $Content -split "`r?`n"
+    for ($index = 0; $index -lt $lines.Length; $index++) {
+        if ($preservedLines.Contains($index + 1)) { continue }
+        $line = $lines[$index]
+        $indentLength = $line.Length - $line.TrimStart(' ').Length
+        if ($indentLength -ge 4) {
+            $lines[$index] = ("`t" * [math]::Floor($indentLength / 4)) + (' ' * ($indentLength % 4)) + $line.Substring($indentLength)
+        }
+    }
+
+    return ($lines -join $lineEnding)
+}
+
 function Write-Utf8BomFile {
     [CmdletBinding()]
     param(

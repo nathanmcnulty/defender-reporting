@@ -32,6 +32,16 @@
     Include Advanced Hunting data for CVE enrichment (PublishedDate, Description, EPSS).
     Requires AdvancedQuery.Read.All permission on the Managed Identity. Default: true
 
+.PARAMETER UseBoundedPublicationMetadataReader
+    Read dashboard metadata and asset references from recovery, prior and candidate roots
+    with the bounded streaming reader instead of loading whole HTML files. Default: true.
+    Set to false to use the legacy whole-HTML reader.
+
+.PARAMETER UseCompiledNormalization
+    Normalize direct-payload workloads with the compiled bounded normalizer, which produces
+    the same payload bytes as the in-process normalizer with less time and memory. Default: true.
+    Set to false to use the legacy in-process normalizer where content cardinality allows it.
+
 .PARAMETER Export
     Export target for the generated dashboard. Default: BlobStorage
     Options: BlobStorage, SharePoint, StaticWebApp
@@ -66,7 +76,11 @@ param(
 
     [Parameter(Mandatory = $false)]
     [bool]$UseDirectMergeDeviceLookup = $false,
-    [bool]$UseBoundedPublicationMetadataReader = $false,
+    [Parameter(Mandatory = $false)]
+    [bool]$UseBoundedPublicationMetadataReader = $true,
+
+    [Parameter(Mandatory = $false)]
+    [bool]$UseCompiledNormalization = $true,
 
     [Parameter(Mandatory = $false)]
     [ValidateSet('BlobStorage', 'SharePoint', 'StaticWebApp')]
@@ -1256,7 +1270,7 @@ function Export-ToBlobStorage {
 
         $ExportSnapshot = $null,
 
-        [bool]$UseBoundedPublicationMetadataReader = $false
+        [bool]$UseBoundedPublicationMetadataReader = $true
     )
 
     Write-Output "`nUploading results to blob storage..."
@@ -1810,6 +1824,7 @@ try {
     $skipObservedWindowMerge = (Test-Path -LiteralPath $syntheticManifestPath -PathType Leaf)
     Set-PipelineExecutionStage -Stage 'CheckDashboardPayloadCache' -Message 'Checking for a reusable normalized payload cache.'
     [void](Write-PipelineExecutionStatus -AccountName $StorageAccountName -StorageToken $storageToken -Status 'running')
+    # Compiled and legacy normalizers produce identical payload bytes, so both share the normalized payload cache.
     $payloadCacheEntry = Get-NormalizedPayloadCacheEntry -BasePath $tempExports -SkipObservedWindowMerge:$skipObservedWindowMerge
     $Script:PipelineNormalizedPayloadCacheHit = ($null -ne $payloadCacheEntry)
     Invoke-FullGarbageCollection
@@ -1836,17 +1851,18 @@ try {
         # Step 1: Read machine and Advanced Hunting data
         Set-PipelineExecutionStage -Stage 'ReadNormalizationInputs' -Message 'Loading machine and Advanced Hunting inputs for dashboard normalization.'
         [void](Write-PipelineExecutionStatus -AccountName $StorageAccountName -StorageToken $storageToken -Status 'running')
-        $normalizationExecutionPlan = Get-NormalizationExecutionPlan -Path $tempExports -DeliveryMode $DashboardDeliveryMode
-        Write-Output ("  Normalization plan: devices={0}; contentTemplates={1}; machineLookup={2}; contentMode={3}; estimatedPrivate={4}MB; estimatedWorkingSet={5}MB" -f $normalizationExecutionPlan.DeviceProfileCount, $normalizationExecutionPlan.ContentTemplateCount, $normalizationExecutionPlan.DeviceLookupMode, $normalizationExecutionPlan.ContentNormalizationMode, $normalizationExecutionPlan.EstimatedPrivateMemoryMb, $normalizationExecutionPlan.EstimatedWorkingSetMb)
-        [void](Write-PipelineExecutionStatus -AccountName $StorageAccountName -StorageToken $storageToken -Status 'running' -AdditionalProperties @{ normalizationExecutionPlan = $normalizationExecutionPlan })
-        if (-not $normalizationExecutionPlan.SafeToExecute) {
-            throw [string]$normalizationExecutionPlan.FailureReason
-        }
         $useDirectMergeDeviceLookupForRun = (
             $UseDirectMergeDeviceLookup -and
             (Sync-VulnContentStoreSidecar -BasePath $tempExports) -and
             (Test-VulnContentStoreSupportsDirectMerge -BasePath $tempExports)
         )
+        $normalizationExecutionPlan = Get-NormalizationExecutionPlan -Path $tempExports -DeliveryMode $DashboardDeliveryMode -CompiledPayloadSupported:($UseCompiledNormalization -and -not $useDirectMergeDeviceLookupForRun -and (Sync-VulnContentStoreSidecar -BasePath $tempExports))
+        Write-Output ("  Normalization plan: devices={0}; contentTemplates={1}; machineLookup={2}; contentMode={3}; estimatedPrivate={4}MB; estimatedWorkingSet={5}MB" -f $normalizationExecutionPlan.DeviceProfileCount, $normalizationExecutionPlan.ContentTemplateCount, $normalizationExecutionPlan.DeviceLookupMode, $normalizationExecutionPlan.ContentNormalizationMode, $normalizationExecutionPlan.EstimatedPrivateMemoryMb, $normalizationExecutionPlan.EstimatedWorkingSetMb)
+        [void](Write-PipelineExecutionStatus -AccountName $StorageAccountName -StorageToken $storageToken -Status 'running' -AdditionalProperties @{ normalizationExecutionPlan = $normalizationExecutionPlan })
+        if (-not $normalizationExecutionPlan.SafeToExecute) {
+            throw [string]$normalizationExecutionPlan.FailureReason
+        }
+
         if ($useDirectMergeDeviceLookupForRun) {
             Write-Output "  Experimental direct-merge device lookup enabled for Azure runbook; skipping preloaded machine lookup."
             $machines = @{}
@@ -1914,7 +1930,7 @@ try {
                 [bool]$UseDirectMergeDeviceLookupForAttempt
             )
 
-            ConvertTo-NormalizedData -DataPath $tempExports -VulnOutputPath $tempVulnsPath -PayloadOutputPath $tempPayloadPath -Machines $machines -AdvancedHuntingData $advancedHuntingData -AdvancedHuntingDeviceUsers $advancedHuntingDeviceUsers -AdvancedHuntingInventoryData $advancedHuntingInventoryData -NvdCveData $nvdCveData -SkipObservedWindowMerge:$skipObservedWindowMerge -ConsumeLookupsOnPayloadClose -DirectMergeDeviceLookup:$UseDirectMergeDeviceLookupForAttempt -NormalizationProgressCallback {
+            ConvertTo-NormalizedData -DataPath $tempExports -VulnOutputPath $tempVulnsPath -PayloadOutputPath $tempPayloadPath -Machines $machines -AdvancedHuntingData $advancedHuntingData -AdvancedHuntingDeviceUsers $advancedHuntingDeviceUsers -AdvancedHuntingInventoryData $advancedHuntingInventoryData -NvdCveData $nvdCveData -SkipObservedWindowMerge:$skipObservedWindowMerge -ConsumeLookupsOnPayloadClose -DirectMergeDeviceLookup:$UseDirectMergeDeviceLookupForAttempt -DisableCompiledContentNormalization:(-not $UseCompiledNormalization) -NormalizationProgressCallback {
             param($NormalizationEvent)
 
             if ($null -eq $NormalizationEvent) {

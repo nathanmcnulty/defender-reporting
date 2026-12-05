@@ -58,16 +58,16 @@ function Get-DashboardReferenceHtmlFromPath {
 }
 $readerParameter = $ast.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq 'UseBoundedPublicationMetadataReader' }
 if ($readerParameter) {
-    if ($readerParameter.DefaultValue.Extent.Text -ne '$false') { throw 'Runbook bounded metadata reader must default to false.' }
+    if ($readerParameter.DefaultValue.Extent.Text -ne '$true') { throw 'Runbook bounded metadata reader must default to true.' }
 }
-elseif (-not $ast.Extent.Text.Contains('$UseBoundedPublicationMetadataReader = $false')) { throw 'Function bounded metadata reader must remain fixed false.' }
+elseif (-not $ast.Extent.Text.Contains('$UseBoundedPublicationMetadataReader = $true')) { throw 'Function bounded metadata reader must be fixed true.' }
 $publisherDefinition = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Export-ToBlobStorage' }, $true)
 $publisherParameter = $publisherDefinition.Body.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq 'UseBoundedPublicationMetadataReader' }
-if ($publisherParameter.DefaultValue.Extent.Text -ne '$false') { throw 'Publisher bounded metadata reader must default to false.' }
+if ($publisherParameter.DefaultValue.Extent.Text -ne '$true') { throw 'Publisher bounded metadata reader must default to true.' }
 $readerBranches = @($publisherDefinition.Body.FindAll({ param($node) $node -is [System.Management.Automation.Language.IfStatementAst] -and $node.Clauses[0].Item1.Extent.Text -eq '$UseBoundedPublicationMetadataReader' }, $true))
 if ($readerBranches.Count -ne 3) { throw 'All three publication metadata reads must be gated.' }
 foreach ($branch in $readerBranches) {
-    if ($branch.Clauses[0].Item2.Extent.Text -notlike '*Get-DashboardReferenceHtmlFromPath -Path*' -or $branch.ElseClause.Extent.Text -notlike '*Get-Content -LiteralPath* -Raw*') { throw 'Metadata reader branch changed the legacy default.' }
+    if ($branch.Clauses[0].Item2.Extent.Text -notlike '*Get-DashboardReferenceHtmlFromPath -Path*' -or $branch.ElseClause.Extent.Text -notlike '*Get-Content -LiteralPath* -Raw*') { throw 'Metadata reader branch must keep the bounded reader with a legacy whole-HTML opt-out.' }
 }
 $publisherCalls = @($ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq 'Export-ToBlobStorage' }, $true))
 if ($publisherCalls.Count -ne 3 -or @($publisherCalls | Where-Object { $_.Extent.Text -notlike '*-UseBoundedPublicationMetadataReader $UseBoundedPublicationMetadataReader*' }).Count) { throw 'Pipeline export calls must forward the reader flag.' }
@@ -386,10 +386,11 @@ try {
             $versions += [pscustomobject]@{ Root = $root; Generation = $generation }
         }
         $publish = {
-            param($Root, [bool]$ExplicitRoot = $true, [bool]$UseBoundedPublicationMetadataReader = $false)
+            param($Root, [bool]$ExplicitRoot = $true, [bool]$UseBoundedPublicationMetadataReader = $true)
             $rootParameter = @{}
             if ($ExplicitRoot) { $rootParameter.DashboardRootPath = $Root }
-            if ($UseBoundedPublicationMetadataReader) { $rootParameter.UseBoundedPublicationMetadataReader = $true }
+            # Omit the flag for the default (bounded) reader; pass false only to exercise the legacy opt-out.
+            if (-not $UseBoundedPublicationMetadataReader) { $rootParameter.UseBoundedPublicationMetadataReader = $false }
             $script:BoundedMetadataReads = 0
             $script:ExportTransactionCalls = 0
             Export-ToBlobStorage -AccountName fixture -StorageToken fixture -ExportsPath $exports -ExportSnapshot $script:ReadExportSnapshot -DashboardPath (Join-Path $Root $Script:DashboardBlobName) @rootParameter | Out-Null
@@ -397,7 +398,7 @@ try {
             Assert-True (($script:BoundedMetadataReads -gt 0) -eq $UseBoundedPublicationMetadataReader) 'Publisher selected the wrong metadata reader.'
         }
         $script:Uploads.Clear()
-        & $publish $versions[0].Root $false
+        & $publish $versions[0].Root $false $false
         $untouchedReferences = @()
         if ($mode -eq 'Hosted') {
             $otherRoot = Join-Path $tempRoot 'untouched-root'

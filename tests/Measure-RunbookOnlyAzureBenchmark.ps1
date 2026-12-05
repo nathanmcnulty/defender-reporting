@@ -31,7 +31,10 @@ param(
     [switch]$UseDirectMergeDeviceLookup,
 
     [Parameter(Mandatory = $false)]
-    [bool]$UseBoundedPublicationMetadataReader = $false,
+    [bool]$UseCompiledNormalization = $true,
+
+    [Parameter(Mandatory = $false)]
+    [bool]$UseBoundedPublicationMetadataReader = $true,
 
     [Parameter(Mandatory = $false)]
     [int]$ExpectedTotalRows = 1500000,
@@ -69,6 +72,7 @@ $script:StorageAccountName = $StorageAccountName
 $script:DashboardDeliveryMode = $DashboardDeliveryMode
 $script:UseExistingExportsOnly = if ($PSBoundParameters.ContainsKey('UseExistingExportsOnly')) { [bool]$UseExistingExportsOnly } else { $true }
 $script:UseDirectMergeDeviceLookup = if ($PSBoundParameters.ContainsKey('UseDirectMergeDeviceLookup')) { [bool]$UseDirectMergeDeviceLookup } else { $false }
+$script:UseCompiledNormalization = $UseCompiledNormalization
 $script:UseBoundedPublicationMetadataReader = $UseBoundedPublicationMetadataReader
 $script:ExpectedTotalRows = $ExpectedTotalRows
 $script:PollIntervalSeconds = $PollIntervalSeconds
@@ -242,15 +246,19 @@ function Start-RunbookBenchmark {
         return $null
     }
 
-    $parameterPairs = @("DashboardDeliveryMode=$script:DashboardDeliveryMode")
+    $parameterPairs = @("DashboardDeliveryMode=$script:DashboardDeliveryMode", "StorageAccountName=$script:StorageAccountName")
     if ($script:UseExistingExportsOnly) {
         $parameterPairs += 'UseExistingExportsOnly=true'
     }
     if ($script:UseDirectMergeDeviceLookup) {
         $parameterPairs += 'UseDirectMergeDeviceLookup=true'
     }
-    if ($script:UseBoundedPublicationMetadataReader) {
-        $parameterPairs += 'UseBoundedPublicationMetadataReader=true'
+    # Only pass non-default opt-outs so the same benchmark can start runbooks that predate these parameters.
+    if (-not $script:UseCompiledNormalization) {
+        $parameterPairs += 'UseCompiledNormalization=false'
+    }
+    if (-not $script:UseBoundedPublicationMetadataReader) {
+        $parameterPairs += 'UseBoundedPublicationMetadataReader=false'
     }
 
     $arguments = @(
@@ -495,12 +503,12 @@ do {
     }
     $stall = Get-ProgressStallAssessment -LastProgressUtc $lastProgressUtc -WarningSeconds $StallWarningSeconds -FailureSeconds $StallFailureSeconds
     if ($stall.State -eq 'Warning' -and -not $stallWarningIssued) {
-        Write-Warning ("Runbook has not published progress for {0:N1}s (stage={1}; message={2})." -f $stall.AgeSeconds, [string]$statusSample.stage, [string]$statusSample.message)
+        Write-Warning ("Runbook has not published progress for {0:N1}s (stage={1}; message={2})." -f $stall.AgeSeconds, [string]${statusSample}?.stage, [string]${statusSample}?.message)
         $stallWarningIssued = $true
     }
     elseif ($stall.State -eq 'Failed') {
         Invoke-AzCli -Arguments @('automation', 'job', 'stop', '--automation-account-name', $script:AutomationAccountName, '--resource-group', $script:AutomationResourceGroup, '--name', $runbookState.name, '--subscription', [string]$subscription.id, '-o', 'none') -AllowEmpty | Out-Null
-        throw ("Runbook made no progress for {0:N1}s and was stopped (stage={1}; message={2}; memory={3})." -f $stall.AgeSeconds, [string]$statusSample.stage, [string]$statusSample.message, ($statusSample.memory | ConvertTo-Json -Compress -Depth 10))
+        throw ("Runbook made no progress for {0:N1}s and was stopped (stage={1}; message={2}; memory={3})." -f $stall.AgeSeconds, [string]${statusSample}?.stage, [string]${statusSample}?.message, (${statusSample}?.memory | ConvertTo-Json -Compress -Depth 10))
     }
     Write-Host ("Runbook status: {0}" -f [string]$runbookJob.status) -ForegroundColor DarkGray
 }
@@ -568,6 +576,7 @@ $result = [ordered]@{
         dashboard_delivery_mode = $script:DashboardDeliveryMode
         use_existing_exports_only = $script:UseExistingExportsOnly
         use_direct_merge_device_lookup = $script:UseDirectMergeDeviceLookup
+        use_compiled_normalization = $script:UseCompiledNormalization
         use_bounded_publication_metadata_reader = $script:UseBoundedPublicationMetadataReader
         expected_total_rows = $script:ExpectedTotalRows
     }

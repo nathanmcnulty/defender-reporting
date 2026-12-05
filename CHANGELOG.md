@@ -4,6 +4,19 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+### Compiled normalization by default
+
+#### Changed
+- Azure runbook and Function App normalization now uses the compiled bounded normalizer for every eligible direct-payload workload, not only above 10,000 content templates. Below that threshold it uses an in-process-compatible payload contract that writes the same payload bytes as the PowerShell normalizer. Set the runbook parameter `UseCompiledNormalization` to `false` to use the PowerShell normalizer; the PowerShell normalizer also remains the automatic fallback when the inventory key comparer is unsupported.
+- Compiled and PowerShell normalization share the normalized payload cache, so unchanged exports skip normalization on either path.
+- Dashboard publication reads metadata and asset references from recovery, prior and candidate roots with the bounded streaming reader by default. Set `UseBoundedPublicationMetadataReader` to `false` to restore whole-HTML reading.
+- The compiled payload writer flushes `Utf8JsonWriter` output every 64 KiB, and portable memory counters refresh process state before sampling.
+- `build/azure/Build-Runbook.ps1` compacts leading indentation to tabs and fails the build if the generated runbook exceeds Azure Automation's 1 MiB content limit.
+- On the 50k-device Azure Automation replay (1,187,395 rows), Dual mode went from 530.86 s / 707.8 MB peak working set to 170.55 s / 323.5 MB, and Hosted mode from 408.32 s / 408.4 MB to 273.16 s / 329.9 MB. The decompressed payload is byte-identical. See `docs/performance-baselines.md`.
+
+#### Fixed
+- The runbook benchmark harness's stall diagnostics no longer throw when a status sample is missing.
+
 ### Azure release package self-containment
 
 #### Fixed
