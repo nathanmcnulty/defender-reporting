@@ -48,6 +48,7 @@ $entrypoints = @(
     'tests/Invoke-HostedSmokeSafetyRegression.ps1'
     'tests/Invoke-HotPhaseReview.ps1'
     'tests/Invoke-InstalledInventoryRegression.ps1'
+    'tests/Invoke-PublicNormalizationRegression.ps1'
     'tests/Invoke-LargeDatasetValidation.ps1'
     'tests/Invoke-LargeImportCoverage.ps1'
     'tests/Invoke-LaunchBoundFixtureContracts.ps1'
