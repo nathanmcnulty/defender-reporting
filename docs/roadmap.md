@@ -4,6 +4,8 @@ The goal is a simple, clean, efficient vulnerability-reporting experience for ad
 
 This is a priority order, not a release schedule. Finish the current work and its review before starting the next improvement. There are no target dates or commitments to a framework rewrite.
 
+The [December 2026 review backlog](review-backlog.md) turns the four Astra 6.3 reviews into implementation work with acceptance checks.
+
 ## What stays
 
 - Self-contained HTML, hosted split assets, and Dual packaging remain supported. The hosted app should not become a requirement for opening an offline report.
@@ -17,14 +19,14 @@ This is a priority order, not a release schedule. Finish the current work and it
 **Outcome:** A clear starting point with completed work, verified defects, and remaining acceptance gates recorded separately.
 
 - Finish and reconcile in-flight work before adding features. Review the exact resulting revision rather than treating an older report or an unmerged branch as current behavior.
-- Complete separate pipeline and dashboard reviews. Open issues for reproducible defects with the affected revision, expected and actual behavior, and a bounded reproduction. Review topics remain questions until verified.
+- The four pipeline and dashboard reviews are complete. Their backlog records reproduced defects, the affected revision and bounded acceptance checks for implementation.
 - Performance issues [#67](https://github.com/nathanmcnulty/defender-reporting/issues/67), [#69](https://github.com/nathanmcnulty/defender-reporting/issues/69), and [#70](https://github.com/nathanmcnulty/defender-reporting/issues/70) are closed. #69 was resolved by the compiled-normalization default in [#121](https://github.com/nathanmcnulty/defender-reporting/pull/121), which met the tested memory and wall-time targets with identical output. Reopen for a measured regression or materially different workload; pursue further savings as separate profiled work.
-- Finish the remaining hosted runtime acceptance tracked in [#92](https://github.com/nathanmcnulty/defender-reporting/issues/92). Offline checks and package validation do not establish live Azure behavior.
-- Resolve the owner-demo publication work in [PR #98](https://github.com/nathanmcnulty/defender-reporting/pull/98), then align the current setup and workflow documentation with the accepted behavior. Do not treat the intentional demo as an accidental disclosure or extend its publishing exception to other public forks.
+- The PowerShell 7.6 Function App smoke passed and [#92 closed](https://github.com/nathanmcnulty/defender-reporting/issues/92#issuecomment-7158142678). Live Automation on that runtime and large-dataset acceptance for future performance-sensitive changes still need their own evidence.
+- [PR #98](https://github.com/nathanmcnulty/defender-reporting/pull/98) merged the owner-demo publication changes. The owner-demo admission rules apply to the named repository and tenant.
 
 **Current status (December 2026):** [#121](https://github.com/nathanmcnulty/defender-reporting/pull/121) made the compiled normalizer the default and resolved [#69](https://github.com/nathanmcnulty/defender-reporting/issues/69). On the 50k-device replay, Dual dropped from 531 s and 708 MB to 171 s and 324 MB, and Hosted from 408 s and 408 MB to 273 s and 330 MB, with identical payloads. Seven alternating fresh-export runs per lane showed a 99 s vs. 130 s Dual median and max working sets of 356 MB vs. 361 MB; two slow branch runs were worker queue/startup outliers. [#70](https://github.com/nathanmcnulty/defender-reporting/issues/70) was closed as not planned. The 10-second worker timeout falls back to the main thread without a correctness loss. The validated parts of draft PR [#117](https://github.com/nathanmcnulty/defender-reporting/pull/117) landed in [#118](https://github.com/nathanmcnulty/defender-reporting/pull/118) and [#119](https://github.com/nathanmcnulty/defender-reporting/pull/119); the rest stays available through the closed PR. The dated snapshots below are historical.
 
-**Completion check:** Each current item has a verified result or an explicit remaining gate. Merging, deploying, and running live acceptance remain separate decisions. New review findings are pending at the time of this roadmap; none are asserted here.
+**Completion check:** Each current item has a verified result or an explicit remaining gate. Merging, deploying, and running live acceptance remain separate decisions.
 
 ## 2. Make the hosted dashboard feel fast
 
