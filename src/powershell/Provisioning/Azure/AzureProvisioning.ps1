@@ -170,7 +170,7 @@ function Get-AzureDashboardRefreshHealth {
         if ($latest.publishedOnUtc -and [datetimeoffset]$latest.publishedOnUtc -lt $now.AddHours(-$MaximumRefreshAgeHours)) {
             $issues.Add('The most recent verified dashboard exceeded the refresh interval.')
         }
-        if ($null -eq $export -or $latest.exportGeneration -cne $export.generation) {
+        if ($null -eq $export -or $latest.exportGeneration -cne $export.Generation) {
             $issues.Add('The current export generation differs from the dashboard receipt.')
         }
         if ($null -ne $attempt -and $attempt.runId -cne $latest.runId) {
@@ -215,7 +215,7 @@ function Get-AzureDashboardRefreshHealth {
         LatestOutcome = $outcome
         VerifiedRunId = if ($latest) { $latest.runId }
         VerifiedOnUtc = if ($latest) { $latest.publishedOnUtc }
-        ExportGeneration = if ($export) { $export.generation }
+        ExportGeneration = if ($export) { $export.Generation }
         DashboardExportGeneration = if ($latest) { $latest.exportGeneration }
         VulnerabilitySnapshotDate = $sourceDate
         RootSha256 = $rootHashes
@@ -309,7 +309,7 @@ function Get-AzureDashboardRetentionInventory {
     $response = Invoke-WebRequest -Uri "$base/exports/_publication/exports.current.json" -Headers $headers -SkipHttpErrorCheck -ErrorAction Stop
     if ($response.StatusCode -notin 200,404) { throw "Could not read the export pointer (HTTP $($response.StatusCode))." }
     $manifest = if ($response.StatusCode -eq 200) { $response.Content | ConvertFrom-Json -AsHashtable }
-    $current = if ($manifest) { $manifest['generation'] }
+    $current = if ($manifest) { $manifest['Generation'] }
     if ($manifest -and $current -cnotmatch '^[0-9a-f]{32}$') { throw 'The export pointer does not identify a valid generation.' }
 
     $groups = @{}
@@ -318,7 +318,8 @@ function Get-AzureDashboardRetentionInventory {
         $marker = ''
         do {
             $uri = "$base/${container}?restype=container&comp=list&prefix=$([uri]::EscapeDataString($prefix))&marker=$([uri]::EscapeDataString($marker))"
-            [xml]$page = (Invoke-WebRequest -Uri $uri -Headers $headers -ErrorAction Stop).Content
+            $pageContent = [string](Invoke-WebRequest -Uri $uri -Headers $headers -ErrorAction Stop).Content
+            [xml]$page = $pageContent.TrimStart([char]0xFEFF)
             foreach ($blob in $page.SelectNodes('/EnumerationResults/Blobs/Blob')) {
                 $name = $blob.SelectSingleNode('Name').InnerText
                 $separator = $name.IndexOf('/', $prefix.Length)

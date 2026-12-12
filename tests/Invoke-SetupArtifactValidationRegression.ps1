@@ -343,7 +343,7 @@ try {
             '/dashboards/_publication/dashboard.receipts.json' = @{ version = 1; receipts = @($receipt) }
             '/dashboards/_diagnostics/ExportAndGenerate.status.json' = @{ runId = $id; status = 'succeeded'; publicationOutcome = 'DashboardPublished'; executionHost = 'Automation' }
             '/dashboards/_publication/dashboard.latest-attempt.json' = @{ runId = $id }
-            '/exports/_publication/exports.current.json' = @{ generation = $generation }
+            '/exports/_publication/exports.current.json' = @{ Generation = $generation }
         }
 
         function Invoke-WebRequest {
@@ -358,7 +358,7 @@ try {
                 elseif ($Uri -like '*prefix=_publication*') { "_publication/recovery/$id/candidate.manifest.json" }
                 $marker = if ($path -eq '/exports' -and $Uri -notlike '*marker=next') { 'next' } else { '' }
                 $blob = if ($name) { "<Blob><Name>$name</Name><Properties><Content-Length>19</Content-Length><Last-Modified>Mon, 03 Aug 2026 00:00:00 GMT</Last-Modified></Properties></Blob>" }
-                return @{ StatusCode = 200; Content = "<EnumerationResults><Blobs>$blob</Blobs><NextMarker>$marker</NextMarker></EnumerationResults>" }
+                return @{ StatusCode = 200; Content = ([char]0xFEFF).ToString() + "<?xml version=`"1.0`" encoding=`"utf-8`"?><EnumerationResults><Blobs>$blob</Blobs><NextMarker>$marker</NextMarker></EnumerationResults>" }
             }
             if (-not $blobs.ContainsKey($path)) { return @{ StatusCode = 404 } }
             return @{ StatusCode = 200; Content = ($blobs[$path] | ConvertTo-Json -Depth 10 -Compress) }
@@ -375,12 +375,12 @@ try {
         $blobs.Remove('/dashboards/_diagnostics/ExportAndGenerate.status.json')
         $receipt.sourceHealth.vulnerabilitySnapshotDate = '2020-02-29'
         $receipt.publishedOnUtc = '2020-02-29T00:00:00Z'
-        $blobs['/exports/_publication/exports.current.json'].generation = ('c' * 32)
+        $blobs['/exports/_publication/exports.current.json'].Generation = ('c' * 32)
         Set-Content -LiteralPath $root -Value 'different root'
         $parameters.Schedule = @{ Ready = $false; Message = 'Test schedule disabled.' }
         $health = Get-AzureDashboardRefreshHealth @parameters
         Assert-True (-not $health.Healthy -and $health.Issues.Count -eq 6 -and $health.Serving -eq 'Stale or different') 'Missed refresh, stale data and serving failure did not reconcile independently.'
-        $blobs['/exports/_publication/exports.current.json'].generation = $generation
+        $blobs['/exports/_publication/exports.current.json'].Generation = $generation
         $inventory = @(Get-AzureDashboardRetentionInventory -AccountName fixture)
         $exportGroup = $inventory | Where-Object Container -eq 'exports'
         Assert-True ($inventory.Count -eq 2 -and $exportGroup.BlobCount -eq 2 -and $exportGroup.Bytes -eq 38 -and $exportGroup.Disposition -eq 'Active export') 'Paginated dry-run inventory did not reconcile.'
