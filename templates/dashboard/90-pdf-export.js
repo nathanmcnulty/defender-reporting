@@ -601,7 +601,7 @@ async function exportTableBasedReportToPdf(selectedReport, reportName, snapshot 
                 columnWidths = [55, '*', 92, 60, 69, 69];
                 break;
             case 'impact-analysis':
-                columnWidths = [36, '*', 92, 40, 40, 66];
+                columnWidths = [31, '*', 86, 39, 39, 57, 45];
                 break;
             default:
                 columnWidths = Array(tableHeaders.length).fill('*');
@@ -1011,6 +1011,13 @@ async function exportToPDF() {
         if (selectedReport === 'remediation-activity') {
             filterContent.push({
                 text: INFERRED_RESOLUTION_NOTE,
+                margin: [0, 4, 0, 2],
+                fontSize: 10
+            });
+        }
+        if (selectedReport === 'impact-analysis') {
+            filterContent.push({
+                text: 'Impact score is distinct devices multiplied by distinct CVEs. Finding rows count matching observations.',
                 margin: [0, 4, 0, 2],
                 fontSize: 10
             });

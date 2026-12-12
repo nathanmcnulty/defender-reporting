@@ -194,6 +194,7 @@ __CSS_BLOCK__
                 <canvas id="impactChart" role="img" aria-labelledby="impactChartSummary"></canvas>
             </div>
             <p class="chart-summary" id="impactChartSummary"></p>
+            <p class="chart-summary">Impact score is distinct devices multiplied by distinct CVEs. Finding rows count matching observations.</p>
 
             <!-- Impact Analysis Table -->
             <div class="table-container">
@@ -206,11 +207,12 @@ __CSS_BLOCK__
                             <th scope="col" aria-sort="none"><button type="button" class="sort-button" data-sort-table="impact-analysis" data-column-index="3">Devices</button></th>
                             <th scope="col" aria-sort="none"><button type="button" class="sort-button" data-sort-table="impact-analysis" data-column-index="4">CVE IDs</button></th>
                             <th scope="col" aria-sort="none"><button type="button" class="sort-button" data-sort-table="impact-analysis" data-column-index="5">Impact Score</button></th>
+                            <th scope="col" aria-sort="none"><button type="button" class="sort-button" data-sort-table="impact-analysis" data-column-index="6">Finding Rows</button></th>
                         </tr>
                     </thead>
                     <tbody id="impactAnalysisTableBody">
                         <tr>
-                            <td colspan="6" class="loading">Loading data...</td>
+                            <td colspan="7" class="loading">Loading data...</td>
                         </tr>
                     </tbody>
                 </table>

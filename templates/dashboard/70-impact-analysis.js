@@ -363,7 +363,7 @@ function getImpactAnalysisPager() {
             scrollInfoId: 'impactAnalysisScrollInfo',
             pageSize: TABLE_PAGE_SIZE,
             allItemsLabel: 'rows',
-            emptyStateHtml: '<tr><td colspan="6">No data available</td></tr>',
+            emptyStateHtml: '<tr><td colspan="7">No data available</td></tr>',
             appendRange: appendImpactAnalysisRows
         });
     }
@@ -400,6 +400,7 @@ function createImpactAnalysisRow(item, index) {
         <td>${item.devices}</td>
         <td>${item.cveIds}</td>
         <td>${item.impact}</td>
+        <td>${item.findings}</td>
     `;
     return row;
 }
@@ -452,6 +453,7 @@ function sortImpactAnalysisTable(columnIndex) {
             case 3: aValue = a.devices; bValue = b.devices; break;
             case 4: aValue = a.cveIds; bValue = b.cveIds; break;
             case 5: aValue = a.impact; bValue = b.impact; break;
+            case 6: aValue = a.findings; bValue = b.findings; break;
         }
 
         if (aValue < bValue) return ascending ? -1 : 1;
