@@ -13,6 +13,11 @@ The first-wave data-integrity and report-scope items are implemented. The pipeli
 - On the 1,484,239-row synthetic replay, local payload-cache publication wrote an identical 29,251,624-byte copy in 66.9–198.9 ms across five runs. Keep the existing cache behavior pending evidence of a material Azure cost.
 - The full-scale browser comparison uses identical compressed payload bytes across baseline and candidate. Report timing, memory and PDF acceptance require successful guarded execution.
 
+The complete regression preflight passed, including real pdfmake generation with the version-pinned production files. The public generator passed all 12 cases for 9,999, 10,000 and 10,001 templates across NormalizeOnly, SelfContained, Hosted and Dual. Chromium completed the five-report tours, keyboard and touch checks, and 24 real PDF downloads on the final synthetic build.
+
+Isolated live PowerShell 7.6 checks passed for Hosted and SelfContained on Azure Automation and Dual on Flex Consumption. All three final runs matched the two-row reference. Live export publication also preserved the generation on an identical replay, advanced it after an enrichment change, preserved a held reader and rejected a stale writer. The live evidence covers a small seeded workload. The large generator and browser gates remain separate.
+
+
 ## First wave · Preserve data and report scope
 
 | Work | Why it earns priority | Completion check |
