@@ -39,7 +39,7 @@ async function handleReportChange() {
     const previousReport = activeReportId;
     clearDashboardStatus();
     activateReport(selectedReport);
-    if (previousReport !== selectedReport && vulnerabilityData.length >= 500000) releaseInactiveReportData(previousReport);
+    if (previousReport !== selectedReport && filteredData.length >= LARGE_REPORT_ROW_THRESHOLD) releaseInactiveReportData(previousReport);
     syncUrlViewState();
     publishDashboardDiagnostics();
     scheduleVisibleReportRender(selectedReport);

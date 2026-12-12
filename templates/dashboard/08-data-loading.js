@@ -757,10 +757,11 @@ async function denormalizeWithCaching() {
 
     // For compressed data, try cache using a fingerprint of the raw compressed bytes
     const summaryRows = dashboardPayloadSummary?.meta?.vulnCount;
-    if (hasCompressed && !(Number.isSafeInteger(summaryRows) && summaryRows >= MAX_IDB_CACHE_ROWS)) {
+    if (hasCompressed) {
         compressedFp = await computeCompressedFingerprint(pendingCompressedBytes);
         logDebug('Compressed fingerprint:', compressedFp);
-        const cached = await getCachedData(compressedFp);
+        const cacheEligible = !Number.isSafeInteger(summaryRows) || summaryRows < MAX_IDB_CACHE_ROWS;
+        const cached = cacheEligible ? await getCachedData(compressedFp) : null;
         if (cached && cached.data && cached.data.length > 0) {
             dashboardMetrics.counts.compressedCacheHits = (dashboardMetrics.counts.compressedCacheHits || 0) + 1;
             logDebug('Loaded', cached.data.length, 'records from IndexedDB cache (compressed fingerprint)');

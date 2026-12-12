@@ -29,7 +29,7 @@ function getPdfReportItemCount(report, rows) {
         }
     } else if (report === 'remediations-by-device') {
         for (const row of rows) {
-            count += row.remediations.size;
+            count += row.remediationCount;
             if (count > PDF_MAX_REPORT_ITEMS) break;
         }
     }
@@ -90,19 +90,22 @@ function buildPdfReportData(report, reportSection) {
         return {
             headers: ['Remediation', 'Update Details', 'Severities', 'CVEs', 'Published'],
             widths: ['*', 140, 200, 50, 80],
-            cards: items.map((item, index) => ({
-                title: addText(`${index + 1}. ${item.deviceName}`),
-                metadata: textRow([`IP: ${item.ipAddress}`, `Group: ${item.rbacGroupName}`, `Tags: ${item.machineTags.join(', ') || '(No Tags)'}`]),
-                counts: textRow([`Remediations: ${item.remediationCount}`, `CVEs: ${item.cveCount}`]),
-                cves: [],
-                rows: getSortedDeviceRemediations(item.remediations).map(rem => {
-                    const fallback = rem.patchReference || (rem.updateName !== 'Unknown' ? rem.updateName : '');
-                    const severities = ['Critical', 'High', 'Medium', 'Low']
-                        .filter(severity => rem.severities[severity] > 0)
-                        .map(severity => `${severity}: ${rem.severities[severity]}`).join(', ');
-                    return textRow([rem.title, getPdfUpdateReferences(rem.updateEntries, fallback), severities, rem.cveCount, rem.mostRecentDate]);
-                })
-            }))
+            cards: items.map((summary, index) => {
+                const item = getDeviceRemediationDisplay(summary);
+                return {
+                    title: addText(`${index + 1}. ${item.deviceName}`),
+                    metadata: textRow([`IP: ${item.ipAddress}`, `Group: ${item.rbacGroupName}`, `Tags: ${item.machineTags.join(', ') || '(No Tags)'}`]),
+                    counts: textRow([`Remediations: ${item.remediationCount}`, `CVEs: ${item.cveCount}`]),
+                    cves: [],
+                    rows: getSortedDeviceRemediations(item.remediations).map(rem => {
+                        const fallback = rem.patchReference || (rem.updateName !== 'Unknown' ? rem.updateName : '');
+                        const severities = ['Critical', 'High', 'Medium', 'Low']
+                            .filter(severity => rem.severities[severity] > 0)
+                            .map(severity => `${severity}: ${rem.severities[severity]}`).join(', ');
+                        return textRow([rem.title, getPdfUpdateReferences(rem.updateEntries, fallback), severities, rem.cveCount, rem.mostRecentDate]);
+                    })
+                };
+            })
         };
     }
 

@@ -703,19 +703,19 @@ function buildRemediationsByDeviceRowHtml(remediations) {
     }).join('');
 }
 
-function getDeviceCveSeveritySummary(severityByCve) {
+function getDeviceCveSeveritySummary(severityByCve, includeEvidence = true) {
     const counts = { Critical: 0, High: 0, Medium: 0, Low: 0 };
-    const cvesBySeverity = { Critical: [], High: [], Medium: [], Low: [] };
+    const cvesBySeverity = includeEvidence ? { Critical: [], High: [], Medium: [], Low: [] } : null;
     severityByCve.forEach((severity, cve) => {
         if (Object.hasOwn(counts, severity)) {
             counts[severity]++;
-            cvesBySeverity[severity].push(cve);
+            if (cvesBySeverity) cvesBySeverity[severity].push(cve);
         }
     });
     return { counts, cvesBySeverity };
 }
 
-function buildRemediationsByDeviceData(activeRows) {
+function buildRemediationsByDeviceData(activeRows, includeDetails = activeRows.length < LARGE_REPORT_ROW_THRESHOLD) {
     const devices = Object.create(null);
     const nextRow = new Uint32Array(activeRows.length);
     // Keep source order for first-observation metadata and advisory tie-breaking.
@@ -730,70 +730,93 @@ function buildRemediationsByDeviceData(activeRows) {
         }
     }
 
-    return Object.values(devices).map(device => {
-        const first = activeRows[device.head - 1];
-        const cves = new Map();
-        const buckets = new Map();
-        // Finalize one device at a time so per-finding maps are short-lived.
-        for (let cursor = device.head; cursor; cursor = nextRow[cursor - 1]) {
-            const row = activeRows[cursor - 1];
-            const descriptor = buildRemediationDescriptor(row);
-            let remediation = buckets.get(descriptor.key);
-            if (!remediation) {
-                remediation = {
-                    remediationDescriptor: descriptor,
-                    descriptorObservationMap: new Map(),
-                    updateEntryMap: new Map(),
-                    severityByCve: new Map(),
-                    mostRecentDate: ''
-                };
-                buckets.set(descriptor.key, remediation);
-            }
-            observeRemediationDescriptor(remediation, descriptor);
-            addRemediationUpdateEntry(remediation.updateEntryMap, descriptor);
+    const store = { activeRows, nextRow };
+    return Object.values(devices).map(device => buildDeviceRemediationCard(store, device.head, device.id, includeDetails))
+        .sort((a, b) => b.deviceScore - a.deviceScore || b.remediationCount - a.remediationCount);
+}
 
-            if (!remediation.severityByCve.has(row.CveId)) {
-                remediation.severityByCve.set(row.CveId, row.VulnerabilitySeverityLevel);
-                const date = row.PublishedDate ? formatDateYMD(row.PublishedDate) : '';
-                if (date !== '-' && date > remediation.mostRecentDate) remediation.mostRecentDate = date;
-            }
-            if (!cves.has(row.CveId)) cves.set(row.CveId, row.VulnerabilitySeverityLevel);
+function getDeviceRemediationDisplay(device) {
+    return device.rowStore ? buildDeviceRemediationCard(device.rowStore, device.head, device.deviceId, true) : device;
+}
+
+function buildDeviceRemediationCard(store, head, id, includeDetails) {
+    const { activeRows, nextRow } = store;
+    const first = activeRows[head - 1];
+    const cves = new Map();
+    const buckets = new Map();
+    // Finalize one device at a time so per-finding maps are short-lived.
+    for (let cursor = head; cursor; cursor = nextRow[cursor - 1]) {
+        const row = activeRows[cursor - 1];
+        const descriptor = buildRemediationDescriptor(row);
+        let remediation = buckets.get(descriptor.key);
+        if (!remediation) {
+            remediation = {
+                remediationDescriptor: descriptor,
+                descriptorObservationMap: new Map(),
+                updateEntryMap: includeDetails ? new Map() : null,
+                severityByCve: includeDetails ? new Map() : null,
+                mostRecentDate: ''
+            };
+            buckets.set(descriptor.key, remediation);
         }
+        observeRemediationDescriptor(remediation, descriptor);
+        if (includeDetails) addRemediationUpdateEntry(remediation.updateEntryMap, descriptor);
 
-        const remediations = new Map();
-        mergeRemediationMapBuckets(buckets, mergeDeviceRemediationBuckets).forEach((bucket, key) => {
-            const descriptor = getDominantRemediationDescriptor(bucket) || bucket.remediationDescriptor;
-            const updateEntries = finalizeRemediationUpdateEntries(bucket.updateEntryMap);
-            const { counts, cvesBySeverity } = getDeviceCveSeveritySummary(bucket.severityByCve);
-            remediations.set(key, {
-                title: getScopedRemediationDisplayTitle(descriptor),
-                updateName: descriptor.updateName,
-                updateEntries,
-                patchReference: summarizeRemediationUpdateEntries(updateEntries),
-                updateUrl: getSingleRemediationUpdateUrlFromEntries(updateEntries) || descriptor.updateUrl,
-                mostRecentDate: bucket.mostRecentDate,
-                severities: counts,
-                cvesBySeverity,
-                cveCount: bucket.severityByCve.size,
-                score: calculateRemediationScore(counts)
-            });
-        });
+        if (includeDetails && !remediation.severityByCve.has(row.CveId)) {
+            remediation.severityByCve.set(row.CveId, row.VulnerabilitySeverityLevel);
+            const date = row.PublishedDate ? formatDateYMD(row.PublishedDate) : '';
+            if (date !== '-' && date > remediation.mostRecentDate) remediation.mostRecentDate = date;
+        }
+        if (!cves.has(row.CveId)) cves.set(row.CveId, row.VulnerabilitySeverityLevel);
+    }
 
-        const { counts, cvesBySeverity } = getDeviceCveSeveritySummary(cves);
+    const { counts, cvesBySeverity } = getDeviceCveSeveritySummary(cves, includeDetails);
+    if (!includeDetails) {
+        const families = new Set();
+        for (const [key, bucket] of buckets) families.add(getRemediationAdvisoryFamilyMergeKey(bucket, key));
         return {
-            deviceId: device.id,
+            deviceId: id,
             deviceName: first.DeviceName,
-            ipAddress: first.MachineInfo?.ip || '',
-            machineTags: first.MachineTags || [],
-            rbacGroupName: normalizeGroupName(first.RbacGroupName),
-            remediations,
-            remediationCount: remediations.size,
+            rowStore: store,
+            head,
+            remediationCount: families.size,
             cveCount: cves.size,
-            deviceSeverities: counts,
-            deviceCvesBySeverity: cvesBySeverity,
             deviceScore: calculateRemediationScore(counts)
         };
-    }).sort((a, b) => b.deviceScore - a.deviceScore || b.remediationCount - a.remediationCount);
+    }
+
+    const remediations = new Map();
+    mergeRemediationMapBuckets(buckets, mergeDeviceRemediationBuckets).forEach((bucket, key) => {
+        const descriptor = getDominantRemediationDescriptor(bucket) || bucket.remediationDescriptor;
+        const updateEntries = finalizeRemediationUpdateEntries(bucket.updateEntryMap);
+        const { counts, cvesBySeverity } = getDeviceCveSeveritySummary(bucket.severityByCve);
+        remediations.set(key, {
+            title: getScopedRemediationDisplayTitle(descriptor),
+            updateName: descriptor.updateName,
+            updateEntries,
+            patchReference: summarizeRemediationUpdateEntries(updateEntries),
+            updateUrl: getSingleRemediationUpdateUrlFromEntries(updateEntries) || descriptor.updateUrl,
+            mostRecentDate: bucket.mostRecentDate,
+            severities: counts,
+            cvesBySeverity,
+            cveCount: bucket.severityByCve.size,
+            score: calculateRemediationScore(counts)
+        });
+    });
+
+    return {
+        deviceId: id,
+        deviceName: first.DeviceName,
+        ipAddress: first.MachineInfo?.ip || '',
+        machineTags: first.MachineTags || [],
+        rbacGroupName: normalizeGroupName(first.RbacGroupName),
+        remediations,
+        remediationCount: remediations.size,
+        cveCount: cves.size,
+        deviceSeverities: counts,
+        deviceCvesBySeverity: cvesBySeverity,
+        deviceScore: calculateRemediationScore(counts)
+    };
 }
 
 function renderRemediationsByDeviceTable() {
@@ -821,7 +844,8 @@ function renderRemediationsByDeviceTablePage() {
 /**
  * Append a single device card to the container
  */
-function appendRemediationsByDeviceCard(container, data, index) {
+function appendRemediationsByDeviceCard(container, summary, index) {
+    const data = getDeviceRemediationDisplay(summary);
     const card = document.createElement('div');
     card.className = 'remediation-card';
     

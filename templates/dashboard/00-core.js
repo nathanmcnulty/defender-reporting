@@ -159,6 +159,7 @@ let sortImpactAnalysisDirection = {};
 
 // Render and filter state
 const TABLE_PAGE_SIZE = 100;
+const LARGE_REPORT_ROW_THRESHOLD = 500000;
 const CARD_PAGE_SIZE = 20;
 const CARD_RENDER_BATCH_SIZE = 50;
 const DEVICE_CARD_VIRTUALIZATION_THRESHOLD = 250;

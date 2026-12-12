@@ -1,9 +1,9 @@
 const assert = require('node:assert/strict');
 const { loadDashboardHarness } = require('./helpers/dashboard-test-harness');
 
-async function exercise(report, columnar, eager) {
+async function exercise(report, columnar, eager, deferCards = false) {
     const dashboard = loadDashboardHarness(`
-module.exports = async function exercise(report, columnar, eager) {
+module.exports = async function exercise(report, columnar, eager, deferCards) {
     const devices = Array.from({ length: 25 }, (_, i) => ({
         id: 'device-' + i, n: 'Host ' + (25 - i), g: 0, o: 0, t: [], m: { ls: '2026-03-26' }
     }));
@@ -45,6 +45,10 @@ module.exports = async function exercise(report, columnar, eager) {
     materializeRow = row => { calls++; return expand(row); };
     let cards = [];
     document.createDocumentFragment = () => ({ appendChild(card) { cards.push(card.innerHTML); } });
+    if (deferCards) {
+        const build = buildRemediationsByDeviceData;
+        buildRemediationsByDeviceData = rows => build(rows, false);
+    }
     const byRemediation = report === 'devices-by-remediation';
     const render = byRemediation ? renderDevicesByRemediationTable : renderRemediationsByDeviceTable;
     render();
@@ -77,13 +81,17 @@ module.exports = async function exercise(report, columnar, eager) {
     return JSON.stringify({ output, operations, presence, layoutArrays, html, finalArrays: arrays() });
 };
 `);
-    return JSON.parse(await dashboard(report, columnar, eager));
+    return JSON.parse(await dashboard(report, columnar, eager, deferCards));
 }
 
 async function main() {
     for (const report of ['devices-by-remediation', 'remediations-by-device']) {
         const eager = await exercise(report, false, true);
         assert.equal(eager.operations.arrays, 52);
+        if (report === 'remediations-by-device') {
+            const deferredCards = await exercise(report, true, false, true);
+            assert.deepEqual(deferredCards.output, eager.output, 'Deferred card rendering must preserve rows, ordering and tooltips.');
+        }
         for (const columnar of [false, true]) {
             const lazy = await exercise(report, columnar, false);
             assert.deepEqual(lazy.operations, { calls: 0, pathLookups: 0, arrays: 0, expanded: 0, descriptions: 0 });

@@ -395,7 +395,7 @@ async function runLargeCompressed() {
     pendingCompressedBytes = new Uint8Array([1, 2, 3]);
     getCachedData = async () => { throw new Error('Larger payloads must skip cache reads.'); };
     setCachedData = async () => { throw new Error('Larger payloads must skip cache writes.'); };
-    computeCompressedFingerprint = async () => { throw new Error('Larger Hosted payloads must skip cache hashing.'); };
+    computeCompressedFingerprint = async () => 'large-hosted-payload';
     denormalizeInWorker = async () => ({ lookups: payload.lookups, rawVulns: payload.vulns });
     denormalizeAllVulns = async () => { vulnerabilityData = new Array(MAX_IDB_CACHE_ROWS); };
     await denormalizeWithCaching();
