@@ -536,13 +536,19 @@ function hasAnyEvidence(vulnerabilities) {
     return false;
 }
 
-/**
- * After modal innerHTML is set, attach VirtualModalTable to each tbody
- * that has a data-vt-rows attribute storing row data.
- */
 function attachVirtualTables(scrollContainer, vtRowData) {
     destroyManagedVirtualTables(activeVirtualTables);
-    attachManagedVirtualTables(scrollContainer, vtRowData, activeVirtualTables);
+    let pagedTableNumber = 0;
+    for (const [id, { items, rowBuilder }] of Object.entries(vtRowData)) {
+        const tbody = scrollContainer.querySelector(`tbody[data-vt-id="${id}"]`);
+        if (!tbody) continue;
+        if (items.length > VIRTUAL_SCROLL_THRESHOLD) {
+            pagedTableNumber++;
+            activeVirtualTables.push(attachPagedEvidenceTable(tbody, items, rowBuilder, `Evidence table ${pagedTableNumber} pages`));
+        } else {
+            tbody.innerHTML = items.map(rowBuilder).join('');
+        }
+    }
 }
 
 function buildModalGroupCache(details, summaryCounts) {
@@ -645,7 +651,7 @@ function buildDenseDetailsModalSections(details, modalCache, updateEntries) {
     parts.push('<p class="modal-summary-text">' +
         totalDevices + ' device' + (totalDevices !== 1 ? 's' : '') + ', ' +
         totalCves + ' CVE' + (totalCves !== 1 ? 's' : '') + '</p>');
-    parts.push('<p class="modal-summary-text">Large result set detected. Showing a virtualized flat view to keep this modal responsive.</p>');
+    parts.push('<p class="modal-summary-text">Use the page controls to review large evidence tables.</p>');
 
     parts.push('<h3>Affected Devices</h3>');
     parts.push('<div class="modal-table-container"><table class="detail-table"><thead><tr>',
@@ -731,7 +737,7 @@ function buildDenseRemediationDetailsModalSections(remediationData, modalCache) 
     const parts = [
         '<br>',
         '<h3>Devices with Inferred Resolutions</h3>',
-        '<p class="modal-summary-text">Large result set detected. Showing a virtualized flat view to keep this modal responsive.</p>'
+        '<p class="modal-summary-text">Use the page controls to review large evidence tables.</p>'
     ];
     const vtRowData = {};
 

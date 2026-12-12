@@ -117,6 +117,60 @@ __CSS_BLOCK__
             <span id="emptyReportMessage"></span>
             <button type="button" class="clear-filters-btn" id="resetEmptyReport">Reset filters to latest activity week</button>
         </div>
+        <details class="review-workflow" id="reviewQueuePanel">
+            <summary>Remediation worklist</summary>
+            <p>Build a worklist from the dashboard filters and findings open on the reporting end date. Known exploited findings come first, followed by available exploits, severity, support status and age. Missing enrichment stays unknown.</p>
+            <form id="reviewQueueForm" class="review-workflow-controls">
+                <label>Exploit signal
+                    <select id="reviewQueueRisk">
+                        <option value="">All findings</option>
+                        <option value="known">Known exploited</option>
+                        <option value="exploit">Exploit available</option>
+                    </select>
+                </label>
+                <label>Minimum observation age (days)
+                    <input id="reviewQueueAge" type="number" min="0" max="36500" value="0">
+                </label>
+                <label><input id="reviewQueueSupport" type="checkbox"> Out of support</label>
+                <button type="submit">Build worklist</button>
+                <button type="button" id="reviewQueueCsv" disabled>Download CSV</button>
+            </form>
+            <p id="reviewQueueStatus" role="status"></p>
+            <div class="review-workflow-controls">
+                <button type="button" id="reviewQueuePrevious" aria-disabled="true">Previous</button>
+                <button type="button" id="reviewQueueNext" aria-disabled="true">Next</button>
+            </div>
+            <div class="review-workflow-table">
+                <table aria-label="Remediation worklist findings">
+                    <thead><tr>
+                        <th scope="col">Device</th><th scope="col">CVE</th><th scope="col">Software</th>
+                        <th scope="col">Severity</th><th scope="col">First observed</th><th scope="col">Priority signals</th><th scope="col">Recommended action</th>
+                    </tr></thead>
+                    <tbody id="reviewQueueRows"></tbody>
+                </table>
+            </div>
+        </details>
+
+        <details class="review-workflow" id="reviewComparisonPanel">
+            <summary>Period comparison</summary>
+            <p>Compare open findings at two dates within the same device, group, platform and severity filters. Inferred resolution requires later device activity. Changes in devices with findings can reflect scope or coverage changes.</p>
+            <form id="reviewComparisonForm" class="review-workflow-controls">
+                <label>Baseline date <input id="reviewComparisonBaseline" type="date" required></label>
+                <label>Comparison date <input id="reviewComparisonDate" type="date" required></label>
+                <button type="submit">Compare dates</button>
+                <button type="button" id="reviewComparisonPdf" disabled>Download review PDF</button>
+            </form>
+            <p id="reviewComparisonStatus" role="status"></p>
+            <p id="reviewComparisonCoverage"></p>
+            <div class="review-workflow-table">
+                <table aria-label="Finding changes and device coverage">
+                    <thead><tr><th scope="col">Change</th><th scope="col">Count</th></tr></thead>
+                    <tbody id="reviewComparisonRows"></tbody>
+                </table>
+            </div>
+            <ul id="reviewComparisonPriorities" aria-label="Unresolved priorities"></ul>
+        </details>
+
         <!-- Active Vulnerabilities Report Section -->
         <div id="active-vulnerabilities-section" class="report-section active">
             <!-- Chart -->
@@ -249,6 +303,7 @@ __CSS_BLOCK__
 __DATA_QUALITY_SECTION__
             </details>
             <div class="dashboard-footer-actions">
+                <label id="viewDatePolicyLabel" hidden>Link dates <select id="viewDatePolicy"><option value="fixed">Fixed dates</option><option value="rolling">Roll with latest snapshot</option></select></label>
                 <button id="copyViewLinkButton" type="button" class="footer-action-button" hidden>Copy View Link</button>
                 <div id="remediationReportToolbar" class="report-mode-toolbar" hidden>
                     <div class="report-mode-group" role="group" aria-labelledby="remediationModeLabel">

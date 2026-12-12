@@ -756,7 +756,8 @@ async function denormalizeWithCaching() {
     let fingerprint = null;
 
     // For compressed data, try cache using a fingerprint of the raw compressed bytes
-    if (hasCompressed) {
+    const summaryRows = dashboardPayloadSummary?.meta?.vulnCount;
+    if (hasCompressed && !(Number.isSafeInteger(summaryRows) && summaryRows >= MAX_IDB_CACHE_ROWS)) {
         compressedFp = await computeCompressedFingerprint(pendingCompressedBytes);
         logDebug('Compressed fingerprint:', compressedFp);
         const cached = await getCachedData(compressedFp);
@@ -783,9 +784,9 @@ async function denormalizeWithCaching() {
         }
     }
 
-    if (!hasCompressed) {
+    const rawCount = hasCompressed ? 0 : getRawVulnCount();
+    if (!hasCompressed && rawCount < MAX_IDB_CACHE_ROWS) {
         fingerprint = await computeDataFingerprint();
-        const rawCount = getRawVulnCount();
         logDebug('Data fingerprint:', fingerprint);
 
         // 1. Try IndexedDB cache
@@ -851,8 +852,7 @@ async function denormalizeWithCaching() {
     logDebug('Loaded lookups:', lookups ? Object.keys(lookups) : 'none');
     logDebug('Loaded', getRawVulnCount(), 'vulnerability records');
 
-    // 3. Cache the result (fire-and-forget) — skip for very large datasets
-    // IndexedDB structured clone fails with out-of-memory for 500K+ records
+    // Cache smaller payloads without blocking dashboard readiness.
     if (vulnerabilityData.length < MAX_IDB_CACHE_ROWS) {
         if (!fingerprint && !compressedFp) {
             fingerprint = await computeDataFingerprint();
@@ -861,6 +861,6 @@ async function denormalizeWithCaching() {
         logDebug('Data fingerprint:', cacheFingerprint);
         setCachedData(cacheFingerprint, vulnerabilityData);
     } else {
-        console.log('[perf] Skipping IndexedDB cache for', vulnerabilityData.length, 'records (too large for structured clone)');
+        console.log('[perf] Skipping IndexedDB cache for', vulnerabilityData.length, 'records (worker preferred for larger payloads)');
     }
 }

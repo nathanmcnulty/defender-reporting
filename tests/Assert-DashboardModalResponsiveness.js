@@ -107,7 +107,7 @@ module.exports = {
     assert.deepStrictEqual(Object.keys(denseResult.vtRowData).sort(), ['det_dense_details', 'det_dense_devices']);
     assert.strictEqual(denseResult.vtRowData.det_dense_devices.items.length, 2600);
     assert.strictEqual(denseResult.vtRowData.det_dense_details.items.length, 2600);
-    assert.ok(denseResult.parts.join('').includes('virtualized flat view'));
+    assert.ok(denseResult.parts.join('').includes('Use the page controls'));
 
     const sampleDeviceRow = denseResult.vtRowData.det_dense_devices.rowBuilder(denseResult.vtRowData.det_dense_devices.items[0]);
     assert.ok(sampleDeviceRow.includes('device-0001.contoso.com'));
@@ -129,7 +129,7 @@ module.exports = {
     assert.deepStrictEqual(Object.keys(denseRemediationResult.vtRowData).sort(), ['rem_dense_details', 'rem_dense_devices']);
     assert.strictEqual(denseRemediationResult.vtRowData.rem_dense_devices.items.length, 2600);
     assert.strictEqual(denseRemediationResult.vtRowData.rem_dense_details.items.length, 2600);
-    assert.ok(denseRemediationResult.parts.join('').includes('virtualized flat view'));
+    assert.ok(denseRemediationResult.parts.join('').includes('Use the page controls'));
 
     const sampleRemediationRow = denseRemediationResult.vtRowData.rem_dense_details.rowBuilder(denseRemediationResult.vtRowData.rem_dense_details.items[0]);
     assert.ok(sampleRemediationRow.includes('device-0001.contoso.com'));

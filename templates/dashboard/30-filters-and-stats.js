@@ -429,6 +429,8 @@ function matchesFilterState(v, state = filterState) {
  * Uses requestAnimationFrame to yield to the browser before rendering.
  */
 function applyFilters() {
+    clearReviewQueue();
+    clearPeriodComparison();
     const _t0 = performance.now();
     const renderRequest = {
         generation: ++filterRenderGeneration,

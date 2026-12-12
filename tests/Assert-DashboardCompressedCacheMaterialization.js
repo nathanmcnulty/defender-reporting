@@ -390,7 +390,19 @@ async function runCacheMiss(useCompressed, failWorker) {
     return { writes, compressedDigests, normalizedDigests, intactBytes: !bytes || bytes.byteLength === 3, firstSeen: vulnerabilityData[0]._environmentFirstSeenDate, lazy: !vulnerabilityData[0]._mat };
 }
 
-module.exports = { runCompressedCacheHit, runCacheMiss };
+async function runLargeCompressed() {
+    dashboardPayloadSummary = { meta: { vulnCount: MAX_IDB_CACHE_ROWS } };
+    pendingCompressedBytes = new Uint8Array([1, 2, 3]);
+    getCachedData = async () => { throw new Error('Larger payloads must skip cache reads.'); };
+    setCachedData = async () => { throw new Error('Larger payloads must skip cache writes.'); };
+    computeCompressedFingerprint = async () => { throw new Error('Larger Hosted payloads must skip cache hashing.'); };
+    denormalizeInWorker = async () => ({ lookups: payload.lookups, rawVulns: payload.vulns });
+    denormalizeAllVulns = async () => { vulnerabilityData = new Array(MAX_IDB_CACHE_ROWS); };
+    await denormalizeWithCaching();
+    return vulnerabilityData.length;
+}
+
+module.exports = { runCompressedCacheHit, runCacheMiss, runLargeCompressed };
 `);
 
     const result = await dashboard.runCompressedCacheHit();
@@ -418,6 +430,7 @@ module.exports = { runCompressedCacheHit, runCacheMiss };
         assert.strictEqual(miss.lazy, true);
         assert.strictEqual(miss.firstSeen, '2026-03-01');
     }
+    assert.strictEqual(await dashboard.runLargeCompressed(), 100000);
     await assertCacheGuards();
     await assertFetchDeadlines();
     await assertWorkerCleanup();

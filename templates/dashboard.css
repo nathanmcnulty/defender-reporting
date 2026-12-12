@@ -659,6 +659,60 @@ body {
 .pdf-exclude {
     display: block;
 }
+.review-workflow {
+    margin: 0.75rem 0;
+    padding: 0.75rem;
+    border: 1px solid #cbd5e1;
+    border-radius: 0.5rem;
+}
+
+.review-workflow summary {
+    cursor: pointer;
+    font-weight: 600;
+}
+
+.review-workflow-controls {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.6rem;
+    align-items: center;
+    margin: 0.6rem 0;
+}
+
+.review-workflow-controls input[type="number"] {
+    width: 5.5rem;
+}
+
+.review-workflow-controls button[aria-disabled="true"] {
+    opacity: 0.65;
+}
+
+.review-workflow-table {
+    overflow: auto;
+}
+
+.evidence-page-controls {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    align-items: center;
+    margin: 0.5rem 0;
+}
+
+.evidence-page-controls input {
+    width: 5rem;
+    font: inherit;
+}
+
+.evidence-page-controls button {
+    min-height: 2rem;
+    padding: 0.2rem 0.6rem;
+}
+
+.evidence-page-controls button[aria-disabled="true"] {
+    opacity: 0.65;
+}
+
 .pdf-export-active .pdf-exclude {
     display: none !important;
 }

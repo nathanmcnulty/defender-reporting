@@ -76,12 +76,32 @@ async function assertSnapshotAndEmptyPdf() {
     document.querySelector = selector => selector === '.container' ? main : null;
     document.createElement = () => createStubElement();
     let pendingCapture;
-    const dashboard = loadDashboardHarness(`module.exports = { exportTableBasedReportToPdf, exportCardBasedReportToPdf };`, {
+    const dashboard = loadDashboardHarness(`
+module.exports = { exportTableBasedReportToPdf, exportCardBasedReportToPdf, setCardData() {
+    const publications = new Map([['CVE-2025-12345', {
+        cveId: 'CVE-2025-12345', publishedDate: '2025-12-20', severityLevel: 'High'
+    }]]);
+    const updates = ['KB000001', 'KB000002'].map(referenceText => ({ referenceText }));
+    devicesByRemediationAllData = [{
+        title: 'Synthetic remediation', osPlatform: 'Windows 11',
+        cveDetails: publications, updateEntries: updates,
+        cveCount: 1, deviceCount: 2, devices: new Map([
+            ['b', { DeviceName: 'Zulu' }], ['a', { DeviceName: 'Alpha' }]
+        ])
+    }];
+    remediationsByDeviceAllData = [{
+        deviceName: 'Synthetic device', ipAddress: '10.0.0.10', rbacGroupName: 'Servers',
+        machineTags: ['Prod'], remediationCount: 1, cveCount: 1,
+        remediations: new Map([['r', { title: 'Synthetic remediation', updateEntries: updates,
+            severities: { High: 1 }, cveCount: 1, mostRecentDate: '2025-12-20' }]])
+    }];
+    return () => { devicesByRemediationAllData = []; remediationsByDeviceAllData = []; };
+} };`, {
         document,
         html2canvas: () => new Promise(resolve => { pendingCapture = resolve; })
     });
     const definitions = [];
-    for (const [report, columns] of [['active-vulnerabilities', 8], ['remediation-activity', 6], ['impact-analysis', 6]]) {
+    for (const [report, columns] of [['active-vulnerabilities', 8], ['remediation-activity', 6], ['impact-analysis', 7]]) {
         const original = tableSection(columns, 'No matching results.', true);
         document.elements.set(`${report}-section`, original);
         const pending = dashboard.exportTableBasedReportToPdf(report, report);
@@ -104,24 +124,20 @@ async function assertSnapshotAndEmptyPdf() {
         definitions.push(result);
     }
     for (const report of ['devices-by-remediation', 'remediations-by-device']) {
-        const metadata = ['Platform: Windows 11', 'Published: 2025-12-20', 'Patch: KB000001', 'Patch: KB000002',
-            'Update: legacy-reference-1', 'Update: legacy-reference-2'];
-        if (report === 'remediations-by-device') metadata.push('IP: 10.0.0.10', 'Group: Servers', 'Tags: Prod');
-        const badges = metadata.map(text => element(text));
-        const card = element('', {
-            '.remediation-card-header h3': element('Synthetic remediation'),
-            '.cve-details': element('', { '.stat-badge': badges })
-        });
-        document.elements.set(`${report}-section`, element('', {
-            '.remediation-cards-container': element('', { '.remediation-card': [card] })
-        }));
+        const clearData = dashboard.setCardData();
         const pending = dashboard.exportCardBasedReportToPdf(report, report);
-        badges.forEach(badge => { badge.textContent = 'Patch: asynchronous replacement'; });
+        clearData();
         pendingCapture({ toDataURL: () => png });
         const result = await pending;
         const text = result.content.filter(item => typeof item.text === 'string').map(item => item.text).join('\n');
-        for (const badge of metadata) assert.ok(text.includes(badge), `${report} dropped visible card metadata: ${badge}`);
-        assert.ok(!text.includes('asynchronous replacement'), 'Card badges must come from the captured report snapshot.');
+        const table = result.content.find(item => item.table).table;
+        if (report === 'devices-by-remediation') {
+            for (const metadata of ['Platform: Windows 11', 'Published: 2025-12-20', 'Patch: KB000001', 'Patch: KB000002']) assert.ok(text.includes(metadata));
+            assert.deepStrictEqual(Array.from(table.body.slice(1), row => row[0].text), ['Alpha', 'Zulu']);
+        } else {
+            for (const metadata of ['IP: 10.0.0.10', 'Group: Servers', 'Tags: Prod']) assert.ok(text.includes(metadata));
+            assert.strictEqual(table.body[1][1].text, 'KB000001, KB000002');
+        }
         definitions.push(result);
     }
     // Pin library hashes in the invocation receipt; CI can supply its existing cache.
@@ -175,7 +191,7 @@ loadPdfLibraries = async () => {
     remediationReportMode = ${JSON.stringify(mode === 'snapshot' ? 'range' : 'snapshot')};
     filterState.startDate = '2099-01-01'; filterState.endDate = '2099-01-02';
 };
-ensurePdfReportDataReady = expandReportForPdf = restoreReportState = () => {};
+ensurePdfReportDataReady = () => {};
 maybeConfirmLargePdfExport = async () => true;
 capturePdfReportSnapshot = () => ({});
 exportCardBasedReportToPdf = exportTableBasedReportToPdf = async () => ({ content: [] });
@@ -282,7 +298,7 @@ module.exports = { exportToPDF, selectReportById, handleClearAllFilters, setDate
             } }
         });
         await dashboard.exportToPDF();
-        assert.ok(boundaryCount >= 5, 'libraries, confirmation, expansion, capture and download are exercised');
+        assert.ok(boundaryCount >= 4, 'confirmation, libraries, capture and download are exercised');
         assert.ok(captured.content.some(item => item.text?.[0]?.text === 'Groups: ' && item.text[1].text === 'Original group'));
         assert.strictEqual(dashboard.locked(), false);
         assert.strictEqual(attributes.has('inert'), false);

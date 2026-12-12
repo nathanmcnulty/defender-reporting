@@ -390,17 +390,15 @@ function renderDevicesByRemediationTablePage() {
     devicesByRemediationLoadedCount = state.loadedCount;
 }
 
-function buildDevicesByRemediationDeviceRow(device) {
-    const tagsDisplay = Array.isArray(device.MachineTags) && device.MachineTags.length > 0
+function getDevicesByRemediationDeviceCells(device) {
+    const tags = Array.isArray(device.MachineTags) && device.MachineTags.length > 0
         ? device.MachineTags.join(', ')
         : '(No Tags)';
+    return [device.DeviceName || 'Unknown', device.IpAddress || '-', device.RbacGroupName || '-', tags];
+}
 
-    return '<tr>' +
-        '<td>' + escapeHtml(device.DeviceName || 'Unknown') + '</td>' +
-        '<td>' + escapeHtml(device.IpAddress || '-') + '</td>' +
-        '<td>' + escapeHtml(device.RbacGroupName || '-') + '</td>' +
-        '<td>' + escapeHtml(tagsDisplay) + '</td>' +
-        '</tr>';
+function buildDevicesByRemediationDeviceRow(device) {
+    return '<tr>' + getDevicesByRemediationDeviceCells(device).map(value => '<td>' + escapeHtml(value) + '</td>').join('') + '</tr>';
 }
 
 function shouldVirtualizeDevicesByRemediationCard(sortedDevices) {
@@ -658,7 +656,7 @@ function getSortedDeviceRemediations(remediationMap) {
             return scoreDelta;
         }
 
-        const cveDelta = b.cves.size - a.cves.size;
+        const cveDelta = b.cveCount - a.cveCount;
         if (cveDelta !== 0) {
             return cveDelta;
         }
@@ -690,7 +688,7 @@ function buildRemediationsByDeviceRowHtml(remediations) {
             })
             .join(' ');
 
-        const cveCount = rem.cves.size;
+        const cveCount = rem.cveCount;
         const publishedDate = rem.mostRecentDate || '';
 
         return `
@@ -705,137 +703,106 @@ function buildRemediationsByDeviceRowHtml(remediations) {
     }).join('');
 }
 
-/**
- * Render the remediations by device table
- */
+function getDeviceCveSeveritySummary(severityByCve) {
+    const counts = { Critical: 0, High: 0, Medium: 0, Low: 0 };
+    const cvesBySeverity = { Critical: [], High: [], Medium: [], Low: [] };
+    severityByCve.forEach((severity, cve) => {
+        if (Object.hasOwn(counts, severity)) {
+            counts[severity]++;
+            cvesBySeverity[severity].push(cve);
+        }
+    });
+    return { counts, cvesBySeverity };
+}
+
+function buildRemediationsByDeviceData(activeRows) {
+    const devices = Object.create(null);
+    const nextRow = new Uint32Array(activeRows.length);
+    // Keep source order for first-observation metadata and advisory tie-breaking.
+    for (let index = 0; index < activeRows.length; index++) {
+        const id = getDeviceIdentityKey(activeRows[index]);
+        const device = devices[id];
+        if (device) {
+            nextRow[device.tail - 1] = index + 1;
+            device.tail = index + 1;
+        } else {
+            devices[id] = { id, head: index + 1, tail: index + 1 };
+        }
+    }
+
+    return Object.values(devices).map(device => {
+        const first = activeRows[device.head - 1];
+        const cves = new Map();
+        const buckets = new Map();
+        // Finalize one device at a time so per-finding maps are short-lived.
+        for (let cursor = device.head; cursor; cursor = nextRow[cursor - 1]) {
+            const row = activeRows[cursor - 1];
+            const descriptor = buildRemediationDescriptor(row);
+            let remediation = buckets.get(descriptor.key);
+            if (!remediation) {
+                remediation = {
+                    remediationDescriptor: descriptor,
+                    descriptorObservationMap: new Map(),
+                    updateEntryMap: new Map(),
+                    severityByCve: new Map(),
+                    mostRecentDate: ''
+                };
+                buckets.set(descriptor.key, remediation);
+            }
+            observeRemediationDescriptor(remediation, descriptor);
+            addRemediationUpdateEntry(remediation.updateEntryMap, descriptor);
+
+            if (!remediation.severityByCve.has(row.CveId)) {
+                remediation.severityByCve.set(row.CveId, row.VulnerabilitySeverityLevel);
+                const date = row.PublishedDate ? formatDateYMD(row.PublishedDate) : '';
+                if (date !== '-' && date > remediation.mostRecentDate) remediation.mostRecentDate = date;
+            }
+            if (!cves.has(row.CveId)) cves.set(row.CveId, row.VulnerabilitySeverityLevel);
+        }
+
+        const remediations = new Map();
+        mergeRemediationMapBuckets(buckets, mergeDeviceRemediationBuckets).forEach((bucket, key) => {
+            const descriptor = getDominantRemediationDescriptor(bucket) || bucket.remediationDescriptor;
+            const updateEntries = finalizeRemediationUpdateEntries(bucket.updateEntryMap);
+            const { counts, cvesBySeverity } = getDeviceCveSeveritySummary(bucket.severityByCve);
+            remediations.set(key, {
+                title: getScopedRemediationDisplayTitle(descriptor),
+                updateName: descriptor.updateName,
+                updateEntries,
+                patchReference: summarizeRemediationUpdateEntries(updateEntries),
+                updateUrl: getSingleRemediationUpdateUrlFromEntries(updateEntries) || descriptor.updateUrl,
+                mostRecentDate: bucket.mostRecentDate,
+                severities: counts,
+                cvesBySeverity,
+                cveCount: bucket.severityByCve.size,
+                score: calculateRemediationScore(counts)
+            });
+        });
+
+        const { counts, cvesBySeverity } = getDeviceCveSeveritySummary(cves);
+        return {
+            deviceId: device.id,
+            deviceName: first.DeviceName,
+            ipAddress: first.MachineInfo?.ip || '',
+            machineTags: first.MachineTags || [],
+            rbacGroupName: normalizeGroupName(first.RbacGroupName),
+            remediations,
+            remediationCount: remediations.size,
+            cveCount: cves.size,
+            deviceSeverities: counts,
+            deviceCvesBySeverity: cvesBySeverity,
+            deviceScore: calculateRemediationScore(counts)
+        };
+    }).sort((a, b) => b.deviceScore - a.deviceScore || b.remediationCount - a.remediationCount);
+}
+
 function renderRemediationsByDeviceTable() {
     clearTooltipCaches();
     const cache = getAggregateCache();
     if (!cache.remediationsByDeviceData) {
-        const deviceByKey = {};
-        const deviceCveDetails = {};
-        const activeRows = getRemediationReportRows();
-
-        activeRows.forEach(v => {
-            const deviceId = getDeviceIdentityKey(v);
-
-            if (!deviceByKey[deviceId]) {
-                deviceByKey[deviceId] = {
-                    deviceId: deviceId,
-                    deviceName: v.DeviceName,
-                    ipAddress: v.MachineInfo?.ip || '',
-                    machineTags: v.MachineTags || [],
-                    rbacGroupName: normalizeGroupName(v.RbacGroupName),
-                    remediations: new Map(),
-                    cves: new Set(),
-                    deviceSeverities: { Critical: 0, High: 0, Medium: 0, Low: 0 }
-                };
-                deviceCveDetails[deviceId] = new Map();
-            }
-
-            const remediation = buildRemediationDescriptor(v);
-            const remKey = remediation.key;
-
-            if (!deviceByKey[deviceId].remediations.has(remKey)) {
-                deviceByKey[deviceId].remediations.set(remKey, {
-                    remediationDescriptor: remediation,
-                    descriptorObservationMap: new Map(),
-                    title: remediation.title,
-                    familyTitle: remediation.familyTitle,
-                    productLabel: remediation.productLabel,
-                    updateName: remediation.updateName,
-                    updateId: remediation.updateId,
-                    osPlatform: remediation.osPlatform,
-                    updateEntryMap: new Map(),
-                    cves: new Set(),
-                    cveDetails: new Map(),
-                    severities: { Critical: 0, High: 0, Medium: 0, Low: 0 },
-                    publishedDates: []
-                });
-            }
-
-            const rem = deviceByKey[deviceId].remediations.get(remKey);
-            observeRemediationDescriptor(rem, remediation);
-            addRemediationUpdateEntry(rem.updateEntryMap, remediation);
-            rem.cves.add(v.CveId);
-
-            if (!rem.cveDetails.has(v.CveId)) {
-                rem.cveDetails.set(v.CveId, {
-                    severityLevel: v.VulnerabilitySeverityLevel,
-                    publishedDate: v.PublishedDate
-                });
-
-                if (v.PublishedDate) {
-                    rem.publishedDates.push(formatDateYMD(v.PublishedDate));
-                }
-            }
-
-            if (!deviceCveDetails[deviceId].has(v.CveId)) {
-                deviceCveDetails[deviceId].set(v.CveId, {
-                    severityLevel: v.VulnerabilitySeverityLevel
-                });
-            }
-
-            deviceByKey[deviceId].cves.add(v.CveId);
-        });
-
-        Object.values(deviceByKey).forEach(device => {
-            device.deviceCvesBySeverity = { Critical: [], High: [], Medium: [], Low: [] };
-            deviceCveDetails[device.deviceId].forEach((cveDetail, cveId) => {
-                if (device.deviceSeverities.hasOwnProperty(cveDetail.severityLevel)) {
-                    device.deviceSeverities[cveDetail.severityLevel]++;
-                    device.deviceCvesBySeverity[cveDetail.severityLevel].push(cveId);
-                }
-            });
-
-            device.remediations = mergeRemediationMapBuckets(device.remediations, mergeDeviceRemediationBuckets);
-
-            device.remediations.forEach(rem => {
-                rem.cvesBySeverity = { Critical: [], High: [], Medium: [], Low: [] };
-                rem.cveDetails.forEach((cveDetail, cveId) => {
-                    if (rem.severities.hasOwnProperty(cveDetail.severityLevel)) {
-                        rem.severities[cveDetail.severityLevel]++;
-                        rem.cvesBySeverity[cveDetail.severityLevel].push(cveId);
-                    }
-                });
-
-                rem.remediationDescriptor = getDominantRemediationDescriptor(rem) || rem.remediationDescriptor;
-                rem.mostRecentDate = getMostRecentYmdDate(rem.publishedDates);
-                rem.updateEntries = finalizeRemediationUpdateEntries(rem.updateEntryMap);
-                rem.patchReference = summarizeRemediationUpdateEntries(rem.updateEntries);
-                rem.updateUrl = getSingleRemediationUpdateUrlFromEntries(rem.updateEntries) || rem.remediationDescriptor.updateUrl;
-                rem.title = getScopedRemediationDisplayTitle(rem.remediationDescriptor);
-                rem.familyTitle = rem.remediationDescriptor.familyTitle;
-                rem.productLabel = rem.remediationDescriptor.productLabel;
-                rem.updateName = rem.remediationDescriptor.updateName;
-                rem.updateId = rem.remediationDescriptor.updateId;
-                rem.score = calculateRemediationScore(rem.severities);
-            });
-        });
-
-        cache.remediationsByDeviceData = Object.values(deviceByKey).map(data => ({
-            deviceId: data.deviceId,
-            deviceName: data.deviceName,
-            ipAddress: data.ipAddress,
-            machineTags: data.machineTags,
-            rbacGroupName: data.rbacGroupName,
-            remediations: data.remediations,
-            remediationCount: data.remediations.size,
-            cveCount: data.cves.size,
-            deviceSeverities: data.deviceSeverities,
-            deviceCvesBySeverity: data.deviceCvesBySeverity,
-            deviceScore: calculateRemediationScore(data.deviceSeverities)
-        })).sort((a, b) => {
-            if (b.deviceScore !== a.deviceScore) {
-                return b.deviceScore - a.deviceScore;
-            }
-            return b.remediationCount - a.remediationCount;
-        });
+        cache.remediationsByDeviceData = buildRemediationsByDeviceData(getRemediationReportRows());
     }
-
     remediationsByDeviceAllData = cache.remediationsByDeviceData.slice();
-
-    // Reset loaded count and render initial batch
     remediationsByDeviceLoadedCount = 0;
     renderRemediationsByDeviceTablePage();
 }

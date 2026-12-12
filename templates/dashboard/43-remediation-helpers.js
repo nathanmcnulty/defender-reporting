@@ -384,9 +384,13 @@ function mergeDevicesByRemediationBuckets(target, source) {
 function mergeDeviceRemediationBuckets(target, source) {
     mergeDescriptorObservationMaps(target.descriptorObservationMap, source.descriptorObservationMap);
     mergeRemediationUpdateEntryMaps(target.updateEntryMap, source.updateEntryMap);
-    source.cves.forEach(cveId => target.cves.add(cveId));
-    mergeRemediationDetailMaps(target.cveDetails, source.cveDetails);
-    target.publishedDates.push(...source.publishedDates);
+    source.severityByCve.forEach((severity, cve) => {
+        const prior = target.severityByCve.get(cve);
+        if (!target.severityByCve.has(cve) || ((prior == null || prior === '') && severity !== undefined)) {
+            target.severityByCve.set(cve, severity);
+        }
+    });
+    if (source.mostRecentDate > target.mostRecentDate) target.mostRecentDate = source.mostRecentDate;
     if (shouldPreferRemediationDescriptor(source.remediationDescriptor, target.remediationDescriptor)) {
         target.remediationDescriptor = source.remediationDescriptor;
     }

@@ -19,6 +19,7 @@
     "dashboard/70-impact-analysis.js",
     "dashboard/80-device-reports.js",
     "dashboard/85-modals.js",
+    "dashboard/87-review-workflows.js",
     "dashboard/90-pdf-export.js",
     "dashboard/99-init.js"
   ]

@@ -36,11 +36,51 @@ async function handleReportChange() {
     }
 
     if (!isCurrent()) return;
+    const previousReport = activeReportId;
     clearDashboardStatus();
     activateReport(selectedReport);
+    if (previousReport !== selectedReport && vulnerabilityData.length >= 500000) releaseInactiveReportData(previousReport);
     syncUrlViewState();
     publishDashboardDiagnostics();
     scheduleVisibleReportRender(selectedReport);
+}
+
+function releaseInactiveReportData(reportId) {
+    const cache = getAggregateCache();
+    switch (reportId) {
+        case 'active-vulnerabilities':
+            cache.remediationTableData = null;
+            chartDataCache = null;
+            chartDataCacheKey = null;
+            remediationAllData = [];
+            renderRemediationTablePage();
+            break;
+        case 'remediation-activity':
+            cache.inferredResolutionRows = null;
+            cache.remediationDetailsData = null;
+            cache.remediationChartData = null;
+            remediationDetailsAllData = [];
+            renderRemediationDetailsTablePage();
+            break;
+        case 'impact-analysis':
+            cache.impactData = null;
+            cache.impactChartData = null;
+            cache.impactAnalysisTableData = null;
+            impactAnalysisAllData = [];
+            renderImpactAnalysisTablePage();
+            break;
+        case 'devices-by-remediation':
+            cache.devicesByRemediationData = null;
+            devicesByRemediationAllData = [];
+            renderDevicesByRemediationTablePage();
+            break;
+        case 'remediations-by-device':
+            cache.remediationsByDeviceData = null;
+            remediationsByDeviceAllData = [];
+            renderRemediationsByDeviceTablePage();
+            break;
+    }
+    dirtyReports.add(reportId);
 }
 
 function activateReport(reportId) {
@@ -1015,6 +1055,8 @@ function handleSortButtonClick(event) {
  * Attach event listeners to filter controls
  */
 function attachEventListeners() {
+    attachReviewQueueEvents();
+    attachPeriodComparisonEvents();
     document.getElementById('reportSelector').addEventListener('change', handleReportChange);
     document.getElementById('reportSelectorButton')?.addEventListener('click', handleReportSelectorButtonClick);
     document.getElementById('reportSelectorPopover')?.addEventListener('click', handleReportSelectorPopoverClick);

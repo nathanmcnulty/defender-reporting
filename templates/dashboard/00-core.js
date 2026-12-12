@@ -667,11 +667,20 @@ function createDefaultFilterState() {
     return finalizeFilterState(assignDatePreset(createEmptyFilterState(), '1w'));
 }
 
-function buildUrlViewStatePayload(state = filterState) {
+let restoredLinkDatePolicy = '';
+let restoredLinkDates = '';
+
+function getLinkDateIdentity(state) {
+    return `${state.datePreset}|${state.startDate}|${state.endDate}`;
+}
+
+function buildUrlViewStatePayload(state = filterState, shareDateMode = '', sourceGeneration = dataQualityMeta.generatedOnUtc) {
     return {
         version: 1,
         report: activeReportId,
         remediationMode: remediationReportMode,
+        ...(shareDateMode ? { datePolicy: shareDateMode, sourceGeneration: sourceGeneration || undefined } : {}),
+        comparison: buildReviewComparisonLink(shareDateMode === 'rolling') || undefined,
         filters: {
             datePreset: state.datePreset,
             startDate: state.startDate,
@@ -704,10 +713,11 @@ function syncUrlViewState() {
     }
 
     const url = new URL(window.location.href);
-    if (isDefaultViewState()) {
+    const datePolicy = restoredLinkDates === getLinkDateIdentity(filterState) ? restoredLinkDatePolicy : '';
+    if (isDefaultViewState() && !reviewComparisonSelection && !datePolicy) {
         url.searchParams.delete(VIEW_STATE_PARAM);
     } else {
-        url.searchParams.set(VIEW_STATE_PARAM, JSON.stringify(buildUrlViewStatePayload()));
+        url.searchParams.set(VIEW_STATE_PARAM, JSON.stringify(buildUrlViewStatePayload(filterState, datePolicy, reviewSharedGeneration)));
     }
 
     const nextUrl = `${url.pathname}${url.search}${url.hash}`;
@@ -734,6 +744,8 @@ function updateViewShareButtonVisibility() {
     }
 
     button.hidden = !canShowViewShareButton();
+    const modeLabel = document.getElementById('viewDatePolicyLabel');
+    if (modeLabel) modeLabel.hidden = button.hidden;
 }
 
 async function copyTextToClipboard(text) {
@@ -754,10 +766,16 @@ async function copyTextToClipboard(text) {
 }
 
 async function handleCopyViewLinkClick() {
-    syncUrlViewState();
+    const rolling = document.getElementById('viewDatePolicy')?.value === 'rolling';
+    if (rolling && !DATE_PRESET_CONFIG[filterState.datePreset] && !reviewComparisonSelection) {
+        setDashboardStatus('Choose a date preset or comparison period for a rolling link.', 'info');
+        return;
+    }
+    const url = new URL(window.location.href);
+    url.searchParams.set(VIEW_STATE_PARAM, JSON.stringify(buildUrlViewStatePayload(filterState, rolling ? 'rolling' : 'fixed')));
 
     try {
-        await copyTextToClipboard(window.location.href);
+        await copyTextToClipboard(url.href);
         setDashboardStatus('View link copied.', 'info');
     } catch (error) {
         console.error('Failed to copy view link:', error);
@@ -778,15 +796,23 @@ function parseUrlViewState() {
     try {
         const parsed = JSON.parse(rawValue);
         const filters = parsed && typeof parsed.filters === 'object' && parsed.filters ? parsed.filters : {};
+        const dateRange = parsed?.datePolicy === 'rolling' && DATE_PRESET_CONFIG[filters.datePreset] && getReportingAnchorDate()
+            ? getDateRangeValues(filters.datePreset)
+            : {
+                startDate: typeof filters.startDate === 'string' ? filters.startDate : '',
+                endDate: typeof filters.endDate === 'string' ? filters.endDate : ''
+            };
         return {
             report: REPORT_IDS.includes(parsed?.report) ? parsed.report : 'active-vulnerabilities',
             remediationMode: parsed?.remediationMode === REMEDIATION_REPORT_MODE_RANGE
                 ? REMEDIATION_REPORT_MODE_RANGE
                 : REMEDIATION_REPORT_MODE_SNAPSHOT,
+            comparison: parseReviewComparisonSelection(parsed?.comparison, parsed?.datePolicy === 'rolling'),
+            datePolicy: parsed?.datePolicy === 'fixed' || parsed?.datePolicy === 'rolling' ? parsed.datePolicy : '',
+            sourceGeneration: typeof parsed?.sourceGeneration === 'string' ? parsed.sourceGeneration : '',
             filterState: finalizeFilterState({
                 datePreset: typeof filters.datePreset === 'string' ? filters.datePreset : '',
-                startDate: typeof filters.startDate === 'string' ? filters.startDate : '',
-                endDate: typeof filters.endDate === 'string' ? filters.endDate : '',
+                ...dateRange,
                 deviceSearch: typeof filters.deviceSearch === 'string' ? filters.deviceSearch : '',
                 deviceNames: normalizeFilterValueArray(filters.deviceNames),
                 rbacGroups: normalizeFilterValueArray(filters.rbacGroups),
@@ -816,11 +842,17 @@ function applyUrlViewState() {
     remediationReportMode = viewState.remediationMode;
     filterState = viewState.filterState;
     activeReportId = viewState.report;
+    reviewComparisonSelection = viewState.comparison;
+    reviewSharedGeneration = viewState.sourceGeneration;
+    restoredLinkDatePolicy = viewState.datePolicy;
+    restoredLinkDates = getLinkDateIdentity(filterState);
 
     const selector = document.getElementById('reportSelector');
     if (selector) {
         selector.value = activeReportId;
     }
+    const linkDateControl = document.getElementById('viewDatePolicy');
+    if (linkDateControl && viewState.datePolicy) linkDateControl.value = viewState.datePolicy;
 
     renderFilterPills(filterState);
     syncReportNavigationUi();

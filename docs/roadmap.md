@@ -81,6 +81,29 @@ Sizes are relative engineering effort. **M** spans several paths or test scenari
 | **Remediation queue and CSV handoff** · M | Scope to a group, prioritize actionable findings using available exploitability, known-exploited, age and support signals, and send stable device, finding and advisory identities to the team doing the work. [Existing enrichment fields](../templates/dashboard/08-data-loading.js#L503) | The queue, evidence view and CSV reconcile under one scope. Test missing enrichment, repeated observations, duplicate device names and spreadsheet-safe values. |
 | **Period comparison and recurring review links** · M–L | Compare two dates, explain newly observed, continuing, inferred resolved and reappearing findings, and share fixed-date or rolling views. [Existing shared-view state](../templates/dashboard/00-core.js#L663) | Movement counts reconcile with observations. Offboarding, missing snapshots and scope changes are visible. Fixed links preserve dates, and rolling links advance predictably. |
 
+## Using the review workflows
+
+The remediation worklist uses the dashboard's device, group, platform, severity
+and date filters. It selects findings open on the selected end date up to the
+latest available vulnerability snapshot. The table, evidence dialog and CSV use
+a device, CVE, software and version identity. The CSV includes the applied scope
+in the first row and preserves missing enrichment explicitly. Worklists above
+4,000 matching findings ask the administrator to narrow the scope.
+
+Period comparison applies the same non-date filters to both dates and compares
+open findings inferred from the retained observation windows. It reports
+inferred resolution only when there is later device activity within the
+comparison period. A finding absent without follow-up has its own category.
+Changes in devices with findings can include changes in observation or device
+coverage. The view and management PDF describe available history, and the view
+flags selected dates without direct in-scope observations. Hosted links can keep
+fixed dates or advance a preset and comparison offsets with the latest
+vulnerability snapshot.
+
+Report PDFs use the report's scoped rows and keep table ordering, chart and
+coverage context. Large scopes are refused before creating PDF content. Dense
+evidence dialogs support paging by number, with a live row-range announcement.
+
 ## Sequencing
 
 Start **remediation evidence and source dates** together. **First-run verification and operating health** can progress in parallel. Apply the browser qualifications once the semantics are stable. A supported core includes the accessible reporting journey, predictable hosting costs and a tested recovery path. The first addition after that is the remediation queue, followed by period comparison.
