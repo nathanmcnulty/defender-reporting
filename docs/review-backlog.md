@@ -18,6 +18,10 @@ The complete regression preflight passed, including real pdfmake generation with
 Isolated live PowerShell 7.6 checks passed for Hosted and SelfContained on Azure Automation and Dual on Flex Consumption. All three final runs matched the two-row reference. Live export publication also preserved the generation on an identical replay, advanced it after an enrichment change, preserved a held reader and rejected a stale writer. The live evidence covers a small seeded workload. The large generator and browser gates remain separate.
 
 
+## Scheduled Azure refresh
+
+The one-time Azure Automation refresh scheduled for December 12 at 18:39 UTC finished at 18:41 UTC. The job downloaded three fresh Defender vulnerability export files, refreshed machines, and wrote a new Advanced Hunting cache. The published dashboard contained 10,888 vulnerability rows for 12 devices and 3,097 CVEs. All 18 export members and 10 dashboard artifacts matched their publication hashes. All nine files in the active Caddy replica matched the Hosted publication at 100% traffic. The one-time schedule and the two temporary Reader assignments were removed. This run exercised the Automation scheduler. The Function App retains its separate daily timer.
+
 ## Follow-up browser measurements
 
 **Reduce the memory used to aggregate Impact Analysis.** Two guarded Linux diagnostics used the same 1,484,239-row Hosted fixture as the Windows qualification. The default report selected 1,193,168 rows. Building the 53,392 intermediate buckets took 9.89–10.04 seconds and added 211–227 MiB of sampled JavaScript heap during that phase. Ranking and retaining results took about 300 ms. The chart and table took another 240–252 ms, and the full switch took about 11.7 seconds. The report retained 25 remediation families and 77,220 vulnerability references. An explicit-GC diagnostic measured a 143 MiB increase in page-wide retained heap after the switch. Both Impact-only runs stayed under the sampled 2 GiB process-family cap. The previously attempted full browser tours still failed that cap.
