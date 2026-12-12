@@ -24,18 +24,6 @@ function Invoke-LocalGenerator {
     return $log
 }
 
-function Initialize-OfflineLibraries {
-    param([string]$Root)
-    # Inert JS in the export-local library cache. Only packaging and payload bytes are tested.
-    $cache = Get-DashboardCacheDirectory -BasePath $Root -ChildPath libraries -Create
-    $libraries = [regex]::Matches((Get-Content $generator -Raw), 'Url = "([^"]+)"\s+Name = "([^"]+)"')
-    Assert-True ($libraries.Count -eq 5) 'Update offline library fixtures for the current generator.'
-    foreach ($library in $libraries) {
-        $hash = [Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($library.Groups[1].Value))).Substring(0,16)
-        Set-Content "$cache/$($library.Groups[2].Value)-$hash.js" 'window.fixture = true;'
-    }
-}
-
 function Test-InventoryRefresh {
     param([string]$WorkPath)
     $root = (New-Item "$WorkPath/inventory" -ItemType Directory).FullName
@@ -107,13 +95,18 @@ try {
             Write-Host "Testing $count templates, $mode"
             $root = "$work/$count-$mode"
             Copy-Item $source $root -Recurse
-            Initialize-OfflineLibraries $root
+            Initialize-RegressionDashboardLibraryCache -BasePath $root
             $cold = Invoke-LocalGenerator $root $mode
             Assert-True ($cold -notmatch 'Reusing cached normalized') 'Expected cold generation.'
             $entry = Get-NormalizedPayloadCacheEntry -BasePath $root -SkipObservedWindowMerge
             Assert-True ($entry.Manifest.VulnCount -eq $count -and $entry.Manifest.CveCount -eq $count -and $entry.Manifest.DeviceCount -eq 1) 'Unexpected manifest counts.'
             $columns = Get-NormalizedVulnColumnCacheEntry -BasePath $root -SkipObservedWindowMerge
             Assert-True (($null -ne $columns) -eq ($count -le 10000)) 'Wrong column cache behavior.'
+            $payload = Read-GzipTextFile $entry.PayloadPath | ConvertFrom-Json
+            $indexes = if ($payload.vulnsFormat -eq 'columns-v1') { $payload.vulns.c } else { foreach ($record in $payload.vulns) { $record[1] } }
+            $ids = foreach ($index in $indexes) { $payload.lookups.cves[$index].id }
+            $expected = foreach ($i in 1..$count) { 'CVE-2026-' + $i.ToString('D5') }
+            Assert-True ((($ids | Sort-Object) -join ',') -ceq ($expected -join ',')) 'Missing, repeated or misreferenced CVE.'
             $hash = Get-FileSha256Hex $entry.PayloadPath
             if ($mode -eq 'NormalizeOnly') {
                 Assert-True ((Get-FileSha256Hex "$root/result.json.gz") -eq $hash) 'Materialized payload differs.'

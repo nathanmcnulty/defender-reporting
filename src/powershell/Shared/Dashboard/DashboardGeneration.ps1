@@ -7190,7 +7190,9 @@ function Add-NormalizedSoftware {
 
     $vendorIdx = Get-OrCreateIndex -value $SoftwareVendor -list $lookups.vendors -indexMap $vendorIndex
 
-    $softwareKey = "$SoftwareVendor|$SoftwareName|$RecommendationReference"
+    $softwareKey = [System.Text.Json.JsonSerializer]::Serialize[string[]](@(
+        [string]$SoftwareVendor, [string]$SoftwareName, [string]$RecommendationReference
+    ))
     if (-not $softwareIndex.ContainsKey($softwareKey)) {
         $softwareIndex[$softwareKey] = $lookups.software.Count
         $lookups.software.Add([PSCustomObject]@{
@@ -7226,14 +7228,14 @@ function Add-NormalizedCve {
     $severityLevelText = [string]$SeverityLevel
     $exploitabilityLevelText = [string]$ExploitabilityLevel
 
-    $cveKey = @(
+    $cveKey = [System.Text.Json.JsonSerializer]::Serialize[string[]](@(
         $cveIdText
         [string]$CvssScore
         $severityLevelText
         $exploitabilityLevelText
         [string]$CveUrl
         [string]$CveBatchTitle
-    ) -join '|'
+    ))
 
     if (-not $cveIndex.ContainsKey($cveKey)) {
         $sevIdx = if ($severityIndexByName.ContainsKey($severityLevelText)) {

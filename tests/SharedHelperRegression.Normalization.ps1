@@ -2499,12 +2499,16 @@ function Test-CompiledBoundedContentNormalizationPipeDelimitedKeyParity {
         Publish-VulnContentStoreUnlocked -BasePath $tempRoot
         $result = Invoke-CompiledVersusInProcessNormalization -DataPath $tempRoot -Label 'pipe' -NewInventory { @{} }
         Assert-True ($null -ne $result.Compiled.CompiledMemoryTelemetry) 'Expected the pipe-key run to use the compiled bounded normalizer.'
-        foreach ($lookupName in @('software', 'cves', 'vendors')) {
-            $legacyCount = @($result.LegacyPayload.lookups.$lookupName).Count
-            $compiledCount = @($result.CompiledPayload.lookups.$lookupName).Count
-            Assert-True ($legacyCount -eq $compiledCount) ("Expected compiled {0} lookup count {1} to match the in-process pipe-joined key count {2}." -f $lookupName, $compiledCount, $legacyCount)
+        foreach ($payload in $result.LegacyPayload,$result.CompiledPayload) {
+            Assert-True ($payload.lookups.software.Count -eq 2 -and $payload.lookups.cves.Count -eq 2) 'Different field tuples must not share software or CVE indexes.'
+            foreach ($row in $payload.vulns) {
+                $expected = if ($payload.lookups.devices[$row[0]].id -eq 'device-001') { $first } else { $second }
+                $software = $payload.lookups.software[$row[2]]
+                $cve = $payload.lookups.cves[$row[1]]
+                Assert-True ($payload.lookups.vendors[$software.v] -ceq $expected.SoftwareVendor -and $software.n -ceq $expected.SoftwareName) 'Vendor or product changed across a pipe boundary.'
+                Assert-True ($cve.u -ceq $expected.CveBatchUrl -and $payload.lookups.batchTitles[$cve.bt] -ceq $expected.CveBatchTitle) 'CVE URL or title changed across a pipe boundary.'
+            }
         }
-        Assert-True (@($result.CompiledPayload.lookups.software).Count -eq 1 -and @($result.CompiledPayload.lookups.cves).Count -eq 1) 'Expected pipe-joined software and CVE keys to collapse exactly like the in-process string keys.'
         # The in-process update index never deduplicates across templates, so expanded parity requires exact per-field update keys.
         Assert-True (@($result.CompiledPayload.lookups.updates).Count -eq 2) 'Expected pipe-containing update fields to keep their exact per-row values.'
         $legacyRows = @($result.LegacyPayload.vulns | ForEach-Object { '{0}|{1}|{2}' -f $_[0], $_[1], $_[2] })
