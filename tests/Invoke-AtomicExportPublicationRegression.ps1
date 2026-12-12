@@ -92,7 +92,7 @@ function Set-BlobContent {
     }
 }
 function Publish-Store([string]$Path, $Snapshot) {
-    Publish-ExportGeneration -AccountName fixture -StorageToken synthetic -ExportsPath $Path -Snapshot $Snapshot
+    $null = Publish-ExportGeneration -AccountName fixture -StorageToken synthetic -ExportsPath $Path -Snapshot $Snapshot
 }
 function Get-Snapshot { Get-ExportPublicationSnapshot -AccountName fixture -StorageToken synthetic }
 function Assert-VisibleStore([string]$ExpectedId, $Snapshot = (Get-Snapshot)) {
@@ -143,6 +143,31 @@ try {
     $oldSnapshot = Get-Snapshot
     $fileCount = @(Get-ExportTransferArtifactNames -BasePath $new).Count
     Assert-True (@(Get-ExportTransferArtifactNames -BasePath $new | Where-Object { $_ -like 'VulnHistory*' }).Count -gt 0) 'Expected real history files in upload boundary coverage.'
+
+    $script:UploadCount = 0
+    $reused = Publish-ExportGeneration -AccountName fixture -StorageToken synthetic -ExportsPath $old -Snapshot $oldSnapshot
+    $memberBytes = ($oldSnapshot.Manifest.Files | Measure-Object Length -Sum).Sum
+    Assert-True ($script:UploadCount -eq 0 -and $reused -ceq $oldSnapshot.Manifest.Generation) 'Identical replay must verify and reuse without any PUT.'
+    Write-Host "Identical replay avoided $($oldSnapshot.Manifest.Files.Count) member PUTs ($memberBytes bytes), plus pointer PUT."
+    Publish-Store $new $oldSnapshot
+    $historySnapshot = Get-Snapshot
+    $historyBaseline = $script:Blobs.Clone()
+    $historyVersion = $script:Version
+    $changed = Join-Path $script:Root changed
+    foreach ($member in @($Script:MachineCurrentFileName, ($historySnapshot.Manifest.Files.Name | Where-Object { $_ -like 'VulnHistory*' } | Select-Object -First 1))) {
+        Copy-Item -LiteralPath $new -Destination $changed -Recurse
+        $path = Join-Path $changed $member
+        $bytes = [IO.File]::ReadAllBytes($path)
+        $bytes[-1] = $bytes[-1] -bxor 1
+        [IO.File]::WriteAllBytes($path, $bytes)
+        Publish-Store $changed $historySnapshot
+        Assert-True ((Get-Snapshot).Manifest.Generation -cne $historySnapshot.Manifest.Generation) "Same-length change to $member must publish."
+        Remove-Item -LiteralPath $changed -Recurse -Force
+        $script:Blobs = $historyBaseline.Clone(); $script:Version = $historyVersion
+    }
+
+    $script:Version++
+    Assert-Failure { Publish-Store $new $historySnapshot } 'A new ETag must invalidate identical replay even for an unchanged manifest.'
 
     # Interruption at every immutable-file and pointer upload boundary leaves
     # the entire old generation readable. Retrying recovers to the new one.
@@ -201,6 +226,7 @@ try {
     $entry = $snapshot.Manifest.Files[0]
     $saved = $script:Blobs[$entry.BlobName]
     $script:Blobs[$entry.BlobName] = [byte[]]@(0, 1, 2)
+    Assert-Failure { Publish-Store $new $snapshot } 'Replay cannot trust corrupt stored members.'
     Assert-Failure { Assert-VisibleStore new } 'Corrupt immutable bytes must fail closed.'
     $script:Blobs.Remove($entry.BlobName)
     Assert-Failure { Assert-VisibleStore new } 'Missing immutable bytes must fail closed.'
@@ -226,7 +252,7 @@ try {
     Set-Content -LiteralPath $plainPath -Value '{"synthetic":"compression-control"}' -Encoding utf8
     foreach ($gzip in @($true, $false)) {
         $script:Blobs = @{}; $script:Version = 0
-        Publish-ExportGeneration -AccountName fixture -StorageToken synthetic -ExportsPath $plain -Snapshot $absent -UseGzip $gzip
+        $null = Publish-ExportGeneration -AccountName fixture -StorageToken synthetic -ExportsPath $plain -Snapshot $absent -UseGzip $gzip
         $snapshot = Get-Snapshot
         $expectedName = if ($gzip) { "$plainName.gz" } else { $plainName }
         Assert-True ($snapshot.Manifest.Files[0].Name -ceq $expectedName) 'Incorrect compressed generation filename.'
@@ -241,10 +267,31 @@ try {
         Assert-True (-not (Test-Path -LiteralPath "$plainPath.gz")) 'Publication must not add compressed files to source exports.'
     }
 
+    $bind = [scriptblock]::Create($ast.ParamBlock.Extent.Text + [Environment]::NewLine + '$Export')
+    foreach ($target in @('SharePoint','StaticWebApp')) {
+        Assert-Failure { & $bind -Export $target } "Unsupported destination $target passed parameter binding."
+    }
+    foreach ($mode in @('SelfContained','Hosted','Dual')) {
+        Assert-True ((& $bind -DashboardDeliveryMode $mode -Export BlobStorage) -eq 'BlobStorage') "BlobStorage rejected $mode."
+    }
+    # Simulate a fresh job directory populated solely by generation transfer.
+    $script:Blobs = $historyBaseline.Clone()
+    $fresh = Join-Path $script:Root fresh
+    Receive-ExportGeneration -AccountName fixture -StorageToken synthetic -Snapshot $historySnapshot -DestinationPath $fresh
+    Assert-True ($null -eq (Get-NormalizedPayloadCacheEntry -BasePath $fresh)) 'Unexpected cache in fresh workspace.'
+    $payload = Join-Path $script:Root payload.gz
+    $noise = [byte[]]::new(1MB)
+    [Random]::new(42).NextBytes($noise)
+    Write-GzipTextFile -Path $payload -Content ([Convert]::ToBase64String($noise))
+    $cache = Publish-NormalizedPayloadCache -BasePath $fresh -PayloadPath $payload -VulnCount 1 -DeviceCount 1 -CveCount 1
+    Assert-True ((Get-FileSha256Hex -Path $cache.PayloadPath) -ceq (Get-FileSha256Hex -Path $payload)) 'Cache probe copy mismatch.'
+    Assert-True (@(Get-ExportTransferArtifactNames -BasePath $fresh | Where-Object { $_ -like '.dashboard-cache/*' }).Count -eq 0) 'Transient payload entered export generation.'
+    Write-Host "Fresh workspace cache miss. Excluded cache copy $((Get-Item $cache.PayloadPath).Length) bytes plus $((Get-Item $cache.ManifestPath).Length) manifest bytes."
+
     # Keep production wiring tied to the initial read snapshot, not a later GET.
     Assert-True ($ast.Extent.Text.Contains('dashboard-pipeline-$Script:PipelineRunId')) 'Concurrent runs must use unique local export workspaces.'
     $calls = @($ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq 'Export-ToBlobStorage' }, $true))
-    Assert-True ($calls.Count -eq 3 -and @($calls | Where-Object { $_.Extent.Text -notlike '*-ExportSnapshot $exportSnapshot*' }).Count -eq 0) 'All production export targets must retain the read snapshot.'
+    Assert-True ($calls.Count -eq 1 -and @($calls | Where-Object { $_.Extent.Text -notlike '*-ExportSnapshot $exportSnapshot*' }).Count -eq 0) 'All production export targets must retain the read snapshot.'
     Write-Host "Atomic export publication passed: $fileCount file boundaries, pointer CAS, retries, response loss, concurrent readers/writers, hash failures and legacy migration."
 }
 finally {

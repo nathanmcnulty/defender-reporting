@@ -16,6 +16,7 @@ Set-StrictMode -Version Latest
 $Script:VulnCurrentFileName = 'VulnExport_current.json.gz'
 $Script:VulnHistoryFileNamePattern = 'VulnHistory_{0}.json.gz'
 $Script:VulnHistoryRowsFileNamePattern = 'VulnHistoryRows_{0}.json.gz'
+$Script:VulnContentProvenanceFileName = 'VulnContentProvenance.json.gz'
 $Script:VulnContentDictionaryFileName = 'VulnContentDictionary.json.gz'
 $Script:VulnCurrentRefsFileName = 'VulnCurrentRefs.json.gz'
 $Script:VulnHistoryRefsFileNamePattern = 'VulnHistoryRefs_{0}.json.gz'
@@ -1355,44 +1356,85 @@ function Test-VulnStoreExistence {
     return $historyFiles.Count -gt 0
 }
 
+function Get-VulnRawFileMap {
+    param([string]$BasePath)
+
+    $raw = @{}
+    foreach ($file in Get-ChildItem -LiteralPath $BasePath -Filter 'Vuln*.json*' -File -ErrorAction Stop) {
+        if ($file.Name -eq $Script:VulnCurrentFileName -or (Test-IsVulnHistoryFileName $file.Name) -or (Test-IsVulnHistoryRowsFileName $file.Name)) {
+            $raw[$file.Name] = $file.FullName
+        }
+        elseif ($file.Name -match '^VulnHistoryRows_(?:\d{4}Q[1-4]|\d{4})\.json$') {
+            # Plain NDJSON predates compressed row streams. Prefer gzip when both exist.
+            if (-not (Test-Path -LiteralPath ($file.FullName + '.gz') -PathType Leaf)) {
+                $raw[$file.Name] = $file.FullName
+            }
+        }
+    }
+    return $raw
+}
+
+function Read-VulnContentProvenance {
+    param([string]$BasePath)
+
+    $path = Join-Path $BasePath $Script:VulnContentProvenanceFileName
+    if (Test-Path -LiteralPath $path -PathType Leaf) {
+        try {
+            $record = Read-GzipTextFile -Path $path | ConvertFrom-Json -AsHashtable -ErrorAction Stop
+            if ($record.version -eq 1 -and $record.files -is [System.Collections.IDictionary]) {
+                return $record.files
+            }
+        }
+        catch { Write-Verbose "Cannot verify vulnerability content provenance. $_" }
+    }
+    return @{}
+}
+
+function Test-VulnHistoryMetadataOnly {
+    param([string]$Path)
+
+    # Legacy row stores use empty placeholders. Synthetic exports also carry
+    # small quarter descriptors even when the only observations are refs.
+    if ((Get-Item -LiteralPath $Path).Length -eq 0) { return $true }
+    $prefix = Read-GzipTextFilePrefix -Path $Path
+    return ([string]::IsNullOrWhiteSpace($prefix) -or $prefix -match '"snapshots"\s*:\s*\[\s*\]\s*\}\s*$')
+}
+
 function Test-VulnContentStoreExistence {
     [CmdletBinding()]
     [OutputType([bool])]
-    param(
-        [Parameter(Mandatory = $true)]
-        [string]$BasePath
-    )
+    param([Parameter(Mandatory = $true)][string]$BasePath)
 
-    $dictionaryPath = Get-VulnContentDictionaryPath -BasePath $BasePath
-    if (-not (Test-Path -LiteralPath $dictionaryPath -PathType Leaf)) {
-        return $false
+    if (Test-Path -LiteralPath (Get-StoreTransactionJournalPath -BasePath $BasePath -StoreName 'vuln')) { return $false }
+    $files = @{}
+    foreach ($name in @($Script:VulnContentDictionaryFileName, $Script:VulnCurrentRefsFileName)) {
+        $path = Join-Path $BasePath $name
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $false }
+        $files[$name] = $path
+    }
+    foreach ($file in Get-ChildItem -LiteralPath $BasePath -Filter 'VulnHistoryRefs_*.json.gz' -File -ErrorAction Stop) {
+        $files[$file.Name] = $file.FullName
     }
 
-    $currentRefsPath = Get-VulnCurrentRefsPath -BasePath $BasePath
-    if (-not (Test-Path -LiteralPath $currentRefsPath -PathType Leaf)) {
-        return $false
-    }
-
-    $historyPeriodKeys = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-    foreach ($historyRowsFile in @(Get-ChildItem -Path $BasePath -Filter 'VulnHistoryRows_*.json.gz' -File -ErrorAction SilentlyContinue | Sort-Object Name)) {
-        $match = [regex]::Match($historyRowsFile.Name, '^VulnHistoryRows_(?<period>\d{4}Q[1-4]|\d{4})\.json\.gz$')
-        if (-not $match.Success) { continue }
-        [void]$historyPeriodKeys.Add($match.Groups['period'].Value)
-    }
-
-    foreach ($historyFile in @(Get-ChildItem -Path $BasePath -Filter 'VulnHistory_*.json.gz' -File -ErrorAction SilentlyContinue | Sort-Object Name)) {
-        $match = [regex]::Match($historyFile.Name, '^VulnHistory_(?<period>\d{4}Q[1-4]|\d{4})\.json\.gz$')
-        if (-not $match.Success) { continue }
-        [void]$historyPeriodKeys.Add($match.Groups['period'].Value)
-    }
-
-    foreach ($periodKey in @($historyPeriodKeys | Sort-Object)) {
-        $historyRefsPath = Get-VulnHistoryRefsPath -BasePath $BasePath -PeriodKey $periodKey
-        if (-not (Test-Path -LiteralPath $historyRefsPath -PathType Leaf)) {
-            return $false
+    $raw = Get-VulnRawFileMap $BasePath
+    if ($raw.Count -eq 0) { return $true }
+    $expected = Read-VulnContentProvenance $BasePath
+    if ($expected.Count -eq 0) {
+        # A legacy content-only replay has no current or historical raw rows.
+        foreach ($name in $raw.Keys) {
+            $period = Get-VulnHistoryPeriodKeyFromFileName -Name $name
+            if (-not $period -or -not $files.ContainsKey(($Script:VulnHistoryRefsFileNamePattern -f $period)) -or
+                -not (Test-VulnHistoryMetadataOnly $raw[$name])) { return $false }
         }
+        return $true
     }
 
+    # Compare the exact member set and compressed bytes, including derived
+    # rows. File names, timestamps and row counts alone cannot establish parity.
+    if ($expected.Count -ne ($raw.Count + $files.Count)) { return $false }
+    foreach ($member in ($raw + $files).GetEnumerator()) {
+        if ($expected[$member.Key] -cne (Get-FileSha256Hex -Path $member.Value)) { return $false }
+    }
     return $true
 }
 
@@ -1754,6 +1796,7 @@ function Test-IsCanonicalExportStoreFileName {
     if ($Name -in @(
         $Script:VulnCurrentFileName,
         $Script:VulnContentDictionaryFileName,
+        $Script:VulnContentProvenanceFileName,
         $Script:VulnCurrentRefsFileName,
         $Script:MachineCurrentFileName,
         $Script:AdvancedHuntingCurrentFileName,
@@ -3154,9 +3197,8 @@ function Write-VulnHistoryRowsFileFromHistoryPath {
         try {
             $writer = [System.IO.StreamWriter]::new($gzipStream, [System.Text.UTF8Encoding]::new($false))
             try {
-                foreach ($row in Read-VulnHistoryRowsFromPath -Path $HistoryPath) {
-                    if ($null -eq $row) { continue }
-                    $writer.WriteLine((Convert-VulnObjectToCompactJson -InputObject $row -Depth 20))
+                Read-VulnHistoryRowsFromPath -Path $HistoryPath | ForEach-Object {
+                    $writer.WriteLine((Convert-VulnObjectToCompactJson -InputObject $_ -Depth 20))
                 }
             }
             finally {
@@ -4149,6 +4191,96 @@ function Read-VulnContentStoreRow {
     Read-VulnContentRefRows -DictionaryPath (Get-VulnContentDictionaryPath -BasePath $BasePath) -RefPaths $refPaths.ToArray()
 }
 
+function Get-VulnContentProjectionSource {
+    param([string]$BasePath, [string]$StageRoot, $FilesToPublish, [hashtable]$Hashes)
+
+    $raw = Get-VulnRawFileMap $BasePath
+    $previous = Read-VulnContentProvenance $BasePath
+    foreach ($name in $raw.Keys) {
+        $Hashes[$name] = Get-FileSha256Hex -Path $raw[$name]
+    }
+
+    # A missing or changed row sidecar must never determine the set of
+    # canonical periods. Stage repairs alongside the refs that consume them.
+    foreach ($name in @($raw.Keys)) {
+        $period = Get-VulnHistoryPeriodKeyFromFileName -Name $name
+        if (-not $period) { continue }
+        $rowsName = $Script:VulnHistoryRowsFileNamePattern -f $period
+        $plainName = $rowsName -replace '\.gz$', ''
+        if ($raw.ContainsKey($plainName)) { $rowsName = $plainName }
+        if ($raw.ContainsKey($rowsName) -and $previous[$name] -ceq $Hashes[$name] -and
+            $previous[$rowsName] -ceq $Hashes[$rowsName]) { continue }
+
+        $historyPath = $raw[$name]
+        if ((Get-Item -LiteralPath $historyPath).Length -eq 0 -or
+            ((Test-IsSyntheticDataset $BasePath) -and (Test-VulnHistoryMetadataOnly $historyPath))) {
+            if (-not $raw.ContainsKey($rowsName)) { throw "Cannot reconstruct rows from history metadata '$historyPath'." }
+            continue
+        }
+        [void](Test-VulnHistoryFileLightweight -Path $historyPath)
+        if ($rowsName -eq $plainName) {
+            $raw.Remove($plainName)
+            $Hashes.Remove($plainName)
+            $rowsName += '.gz'
+        }
+        $stagePath = Join-Path $StageRoot $rowsName
+        Write-VulnHistoryRowsFileFromHistoryPath -HistoryPath $historyPath -OutputPath $stagePath
+        $raw[$rowsName] = $stagePath
+        $FilesToPublish.Add([PSCustomObject]@{ StagePath = $stagePath; TargetPath = Join-Path $BasePath $rowsName })
+    }
+
+    $current = $raw[$Script:VulnCurrentFileName]
+    if (-not $current) {
+        # Do not overwrite observations for which there is no raw source.
+        $currentRefs = Get-VulnCurrentRefsPath $BasePath
+        if ((Test-Path -LiteralPath $currentRefs -PathType Leaf) -and (Read-GzipTextFilePrefix -Path $currentRefs -MaxChars 1)) {
+            throw "Cannot reconstruct current refs without '$Script:VulnCurrentFileName'."
+        }
+        # A history-only raw store still needs an empty current ref stream.
+        $current = Join-Path $StageRoot 'empty.ndjson'
+        [IO.File]::WriteAllText($current, '')
+    }
+    [PSCustomObject]@{
+        SourcePath = $current
+        StagePath = Get-VulnCurrentRefsPath $StageRoot
+        TargetPath = Get-VulnCurrentRefsPath $BasePath
+    }
+    foreach ($name in @($raw.Keys | Sort-Object)) {
+        if ($name -notmatch '^VulnHistoryRows_(\d{4}(?:Q[1-4])?)\.json(?:\.gz)?$') { continue }
+        $period = $Matches[1]
+        [PSCustomObject]@{
+            SourcePath = $raw[$name]
+            StagePath = Get-VulnHistoryRefsPath $StageRoot $period
+            TargetPath = Get-VulnHistoryRefsPath $BasePath $period
+        }
+    }
+}
+
+function Publish-VulnContentProjection {
+    param([string]$BasePath, [string]$StageRoot, $FilesToPublish, [hashtable]$Hashes)
+
+    foreach ($file in $FilesToPublish) {
+        $Hashes[[IO.Path]::GetFileName($file.TargetPath)] = Get-FileSha256Hex -Path $file.StagePath
+    }
+    $path = Join-Path $StageRoot $Script:VulnContentProvenanceFileName
+    $orderedHashes = [ordered]@{}
+    foreach ($name in @($Hashes.Keys | Sort-Object)) { $orderedHashes[$name] = $Hashes[$name] }
+    Write-GzipTextFile -Path $path -Content ([ordered]@{ version = 1; files = $orderedHashes } | ConvertTo-Json -Compress)
+    $FilesToPublish.Add([PSCustomObject]@{
+        StagePath = $path
+        TargetPath = Join-Path $BasePath $Script:VulnContentProvenanceFileName
+    })
+
+    # A content publisher only owns obsolete refs. Raw layout migration has
+    # its own transaction and is the only place to retire history documents.
+    $removePaths = @(
+        foreach ($file in Get-ChildItem -LiteralPath $BasePath -Filter 'VulnHistoryRefs_*.json.gz' -File -ErrorAction Stop) {
+            if (-not $Hashes.ContainsKey($file.Name)) { $file.FullName }
+        }
+    )
+    Publish-StoreFilesTransactional -BasePath $BasePath -StoreName 'vuln' -Files @($FilesToPublish) -RemovePaths $removePaths
+}
+
 function Publish-VulnContentStoreUnlocked {
     [CmdletBinding()]
     param(
@@ -4168,23 +4300,12 @@ function Publish-VulnContentStoreUnlocked {
         $inputPaths = [System.Collections.Generic.List[string]]::new()
         $refStagePaths = [System.Collections.Generic.List[string]]::new()
         $filesToPublish = [System.Collections.Generic.List[object]]::new()
-        $periodKeys = [System.Collections.Generic.List[string]]::new()
-        $currentPath = Get-VulnCurrentPath -BasePath $BasePath
-        if (Test-Path -LiteralPath $currentPath -PathType Leaf) {
-            $currentRefStagePath = Get-VulnCurrentRefsPath -BasePath $stageRoot
-            $inputPaths.Add($currentPath)
-            $refStagePaths.Add($currentRefStagePath)
-            $filesToPublish.Add([PSCustomObject]@{ StagePath = $currentRefStagePath; TargetPath = Get-VulnCurrentRefsPath -BasePath $BasePath })
-        }
-        foreach ($historyRowsFile in @(Get-ChildItem -Path $BasePath -Filter 'VulnHistoryRows_*.json.gz' -File -ErrorAction SilentlyContinue | Sort-Object Name)) {
-            $match = [regex]::Match($historyRowsFile.Name, '^VulnHistoryRows_(?<period>\d{4}Q[1-4]|\d{4})\.json\.gz$')
-            if (-not $match.Success) { continue }
-            $periodKey = [string]$match.Groups['period'].Value
-            $historyRefStagePath = Get-VulnHistoryRefsPath -BasePath $stageRoot -PeriodKey $periodKey
-            $periodKeys.Add($periodKey)
-            $inputPaths.Add($historyRowsFile.FullName)
-            $refStagePaths.Add($historyRefStagePath)
-            $filesToPublish.Add([PSCustomObject]@{ StagePath = $historyRefStagePath; TargetPath = Get-VulnHistoryRefsPath -BasePath $BasePath -PeriodKey $periodKey })
+        $hashes = @{}
+        $sourceFiles = @(Get-VulnContentProjectionSource -BasePath $BasePath -StageRoot $stageRoot -FilesToPublish $filesToPublish -Hashes $hashes)
+        foreach ($source in $sourceFiles) {
+            $inputPaths.Add($source.SourcePath)
+            $refStagePaths.Add($source.StagePath)
+            $filesToPublish.Add($source)
         }
         $dictionaryStagePath = Get-VulnContentDictionaryPath -BasePath $stageRoot
         if (Get-Command -Name Write-MemoryUsage -ErrorAction SilentlyContinue) { Write-MemoryUsage -Label 'ContentStore Compiled Projection Start' | Out-Null }
@@ -4192,16 +4313,7 @@ function Publish-VulnContentStoreUnlocked {
         if (Get-Command -Name Write-MemoryUsage -ErrorAction SilentlyContinue) { Write-MemoryUsage -Label 'ContentStore Compiled Projection End' | Out-Null }
         $filesToPublish.Add([PSCustomObject]@{ StagePath = $dictionaryStagePath; TargetPath = Get-VulnContentDictionaryPath -BasePath $BasePath })
 
-        $publishedNames = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-        [void]$publishedNames.Add($Script:VulnCurrentRefsFileName)
-        [void]$publishedNames.Add($Script:VulnContentDictionaryFileName)
-        foreach ($periodKey in $periodKeys) {
-            [void]$publishedNames.Add([string]::Format($Script:VulnHistoryFileNamePattern, $periodKey))
-            [void]$publishedNames.Add([string]::Format($Script:VulnHistoryRowsFileNamePattern, $periodKey))
-            [void]$publishedNames.Add([string]::Format($Script:VulnHistoryRefsFileNamePattern, $periodKey))
-        }
-        $removePaths = Get-VulnHistoryRemovePaths -BasePath $BasePath -PublishedHistoryNames $publishedNames
-        Publish-StoreFilesTransactional -BasePath $BasePath -StoreName 'vuln' -Files @($filesToPublish) -RemovePaths @($removePaths)
+        Publish-VulnContentProjection -BasePath $BasePath -StageRoot $stageRoot -FilesToPublish $filesToPublish -Hashes $hashes
     }
     finally {
         if (Test-Path -LiteralPath $stageRoot) { Remove-Item -LiteralPath $stageRoot -Recurse -Force -ErrorAction SilentlyContinue }
@@ -4682,7 +4794,8 @@ function Publish-VulnContentStoreUnlocked {
         }
         [void]$publishedHistoryNames.Add($Script:VulnCurrentRefsFileName)
         [void]$publishedHistoryNames.Add($Script:VulnContentDictionaryFileName)
-        $removePaths = Get-VulnHistoryRemovePaths -BasePath $BasePath -PublishedHistoryNames $publishedHistoryNames
+        $removePaths = @(Get-ChildItem -LiteralPath $BasePath -Filter 'VulnHistoryRefs_*.json.gz' -File |
+            Where-Object { -not $publishedHistoryNames.Contains($_.Name) } | ForEach-Object { $_.FullName })
         if ((Test-Path -LiteralPath (Get-VulnCurrentRefsPath -BasePath $BasePath) -PathType Leaf) -and -not (Test-Path -LiteralPath $currentPath -PathType Leaf)) {
             $removePaths = @($removePaths) + (Get-VulnCurrentRefsPath -BasePath $BasePath)
         }
@@ -4751,29 +4864,9 @@ function Publish-VulnContentStorePartitioned {
     $contentWriters = [System.IO.StreamWriter[]]::new($partitionCount)
     $refStreams = [System.Collections.Generic.List[object]]::new()
     $filesToPublish = [System.Collections.Generic.List[object]]::new()
-    $sourceFiles = [System.Collections.Generic.List[object]]::new()
     try {
-        $currentPath = Get-VulnCurrentPath -BasePath $BasePath
-        if (Test-Path -LiteralPath $currentPath -PathType Leaf) {
-            $sourceFiles.Add([PSCustomObject]@{
-                SourcePath = $currentPath
-                StagePath = Get-VulnCurrentRefsPath -BasePath $stageRoot
-                TargetPath = Get-VulnCurrentRefsPath -BasePath $BasePath
-                PeriodKey = $null
-            })
-        }
-
-        foreach ($historyRowsFile in @(Get-ChildItem -Path $BasePath -Filter 'VulnHistoryRows_*.json.gz' -File -ErrorAction SilentlyContinue | Sort-Object Name)) {
-            $match = [regex]::Match($historyRowsFile.Name, '^VulnHistoryRows_(?<period>\d{4}Q[1-4]|\d{4})\.json\.gz$')
-            if (-not $match.Success) { continue }
-            $periodKey = [string]$match.Groups['period'].Value
-            $sourceFiles.Add([PSCustomObject]@{
-                SourcePath = $historyRowsFile.FullName
-                StagePath = Get-VulnHistoryRefsPath -BasePath $stageRoot -PeriodKey $periodKey
-                TargetPath = Get-VulnHistoryRefsPath -BasePath $BasePath -PeriodKey $periodKey
-                PeriodKey = $periodKey
-            })
-        }
+        $hashes = @{}
+        $sourceFiles = @(Get-VulnContentProjectionSource -BasePath $BasePath -StageRoot $stageRoot -FilesToPublish $filesToPublish -Hashes $hashes)
 
         if (Get-Command -Name Write-MemoryUsage -ErrorAction SilentlyContinue) {
             Write-MemoryUsage -Label 'ContentStore Scatter Start' | Out-Null
@@ -4937,17 +5030,7 @@ function Publish-VulnContentStorePartitioned {
         finally { $dictionaryFileStream.Dispose() }
         $filesToPublish.Add([PSCustomObject]@{ StagePath = $dictionaryPath; TargetPath = Get-VulnContentDictionaryPath -BasePath $BasePath })
 
-        $publishedNames = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-        foreach ($source in $sourceFiles) {
-            [void]$publishedNames.Add((Split-Path -Leaf ([string]$source.TargetPath)))
-            if (-not [string]::IsNullOrWhiteSpace([string]$source.PeriodKey)) {
-                [void]$publishedNames.Add([string]::Format($Script:VulnHistoryFileNamePattern, [string]$source.PeriodKey))
-                [void]$publishedNames.Add([string]::Format($Script:VulnHistoryRowsFileNamePattern, [string]$source.PeriodKey))
-            }
-        }
-        [void]$publishedNames.Add($Script:VulnContentDictionaryFileName)
-        $removePaths = Get-VulnHistoryRemovePaths -BasePath $BasePath -PublishedHistoryNames $publishedNames
-        Publish-StoreFilesTransactional -BasePath $BasePath -StoreName 'vuln' -Files @($filesToPublish) -RemovePaths @($removePaths)
+        Publish-VulnContentProjection -BasePath $BasePath -StageRoot $stageRoot -FilesToPublish $filesToPublish -Hashes $hashes
         if (Get-Command -Name Write-MemoryUsage -ErrorAction SilentlyContinue) {
             Write-MemoryUsage -Label 'ContentStore Publish End' | Out-Null
         }

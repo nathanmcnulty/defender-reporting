@@ -56,7 +56,10 @@ const reportNavigationMode = 'popover';
 // Lookup tables and raw vulnerability array (loaded from embedded data)
 let lookups = null;
 let rawVulns = null;
-let dataQualityMeta = { firstLastSwapped: 0, generatedOnUtc: null };
+let dataQualityMeta = {
+    firstLastSwapped: 0, generatedOnUtc: null, vulnerabilitySnapshotDate: '',
+    collection: '', advancedHuntingRefresh: ''
+};
 let dataQualitySummary = createEmptyDataQualitySummary();
 
 // Denormalized vulnerability data (expanded from normalized format)
@@ -67,6 +70,8 @@ let filteredData = [];
 
 // Latest dataset boundary used by time-series charts
 let mostRecentLastSeenDate = '';
+let latestVulnerabilityObservationDate = '';
+let latestMachineActivityDate = '';
 
 // Chart instances (for cleanup on re-render)
 let chartInstance = null;
@@ -93,6 +98,8 @@ const NO_TAGS_ARRAY = [NO_TAGS_VALUE];
 // Constant for devices without an RBAC group
 const NO_GROUP_VALUE = '(none)';
 const DEVICE_INACTIVITY_WINDOW_DAYS = 30;
+const INFERRED_RESOLUTION_NOTE = 'Resolution is inferred when a device was active after the finding was last observed. The report uses the last vulnerable observation date. A finding without later device activity ages out after '
+    + DEVICE_INACTIVITY_WINDOW_DAYS + ' days and is excluded from inferred resolutions.';
 const VIEW_STATE_PARAM = 'view';
 
 const CASCADING_FILTER_IDS = ['filterRbacGroup', 'filterDeviceTags', 'filterDeviceName'];
@@ -152,6 +159,7 @@ let sortImpactAnalysisDirection = {};
 
 // Render and filter state
 const TABLE_PAGE_SIZE = 100;
+const LARGE_REPORT_ROW_THRESHOLD = 500000;
 const CARD_PAGE_SIZE = 20;
 const CARD_RENDER_BATCH_SIZE = 50;
 const DEVICE_CARD_VIRTUALIZATION_THRESHOLD = 250;
@@ -660,11 +668,20 @@ function createDefaultFilterState() {
     return finalizeFilterState(assignDatePreset(createEmptyFilterState(), '1w'));
 }
 
-function buildUrlViewStatePayload(state = filterState) {
+let restoredLinkDatePolicy = '';
+let restoredLinkDates = '';
+
+function getLinkDateIdentity(state) {
+    return `${state.datePreset}|${state.startDate}|${state.endDate}`;
+}
+
+function buildUrlViewStatePayload(state = filterState, shareDateMode = '', sourceGeneration = dataQualityMeta.generatedOnUtc) {
     return {
         version: 1,
         report: activeReportId,
         remediationMode: remediationReportMode,
+        ...(shareDateMode ? { datePolicy: shareDateMode, sourceGeneration: sourceGeneration || undefined } : {}),
+        comparison: buildReviewComparisonLink(shareDateMode === 'rolling') || undefined,
         filters: {
             datePreset: state.datePreset,
             startDate: state.startDate,
@@ -697,10 +714,11 @@ function syncUrlViewState() {
     }
 
     const url = new URL(window.location.href);
-    if (isDefaultViewState()) {
+    const datePolicy = restoredLinkDates === getLinkDateIdentity(filterState) ? restoredLinkDatePolicy : '';
+    if (isDefaultViewState() && !reviewComparisonSelection && !datePolicy) {
         url.searchParams.delete(VIEW_STATE_PARAM);
     } else {
-        url.searchParams.set(VIEW_STATE_PARAM, JSON.stringify(buildUrlViewStatePayload()));
+        url.searchParams.set(VIEW_STATE_PARAM, JSON.stringify(buildUrlViewStatePayload(filterState, datePolicy, reviewSharedGeneration)));
     }
 
     const nextUrl = `${url.pathname}${url.search}${url.hash}`;
@@ -727,6 +745,8 @@ function updateViewShareButtonVisibility() {
     }
 
     button.hidden = !canShowViewShareButton();
+    const modeLabel = document.getElementById('viewDatePolicyLabel');
+    if (modeLabel) modeLabel.hidden = button.hidden;
 }
 
 async function copyTextToClipboard(text) {
@@ -747,10 +767,16 @@ async function copyTextToClipboard(text) {
 }
 
 async function handleCopyViewLinkClick() {
-    syncUrlViewState();
+    const rolling = document.getElementById('viewDatePolicy')?.value === 'rolling';
+    if (rolling && !DATE_PRESET_CONFIG[filterState.datePreset] && !reviewComparisonSelection) {
+        setDashboardStatus('Choose a date preset or comparison period for a rolling link.', 'info');
+        return;
+    }
+    const url = new URL(window.location.href);
+    url.searchParams.set(VIEW_STATE_PARAM, JSON.stringify(buildUrlViewStatePayload(filterState, rolling ? 'rolling' : 'fixed')));
 
     try {
-        await copyTextToClipboard(window.location.href);
+        await copyTextToClipboard(url.href);
         setDashboardStatus('View link copied.', 'info');
     } catch (error) {
         console.error('Failed to copy view link:', error);
@@ -771,15 +797,23 @@ function parseUrlViewState() {
     try {
         const parsed = JSON.parse(rawValue);
         const filters = parsed && typeof parsed.filters === 'object' && parsed.filters ? parsed.filters : {};
+        const dateRange = parsed?.datePolicy === 'rolling' && DATE_PRESET_CONFIG[filters.datePreset] && getReportingAnchorDate()
+            ? getDateRangeValues(filters.datePreset)
+            : {
+                startDate: typeof filters.startDate === 'string' ? filters.startDate : '',
+                endDate: typeof filters.endDate === 'string' ? filters.endDate : ''
+            };
         return {
             report: REPORT_IDS.includes(parsed?.report) ? parsed.report : 'active-vulnerabilities',
             remediationMode: parsed?.remediationMode === REMEDIATION_REPORT_MODE_RANGE
                 ? REMEDIATION_REPORT_MODE_RANGE
                 : REMEDIATION_REPORT_MODE_SNAPSHOT,
+            comparison: parseReviewComparisonSelection(parsed?.comparison, parsed?.datePolicy === 'rolling'),
+            datePolicy: parsed?.datePolicy === 'fixed' || parsed?.datePolicy === 'rolling' ? parsed.datePolicy : '',
+            sourceGeneration: typeof parsed?.sourceGeneration === 'string' ? parsed.sourceGeneration : '',
             filterState: finalizeFilterState({
                 datePreset: typeof filters.datePreset === 'string' ? filters.datePreset : '',
-                startDate: typeof filters.startDate === 'string' ? filters.startDate : '',
-                endDate: typeof filters.endDate === 'string' ? filters.endDate : '',
+                ...dateRange,
                 deviceSearch: typeof filters.deviceSearch === 'string' ? filters.deviceSearch : '',
                 deviceNames: normalizeFilterValueArray(filters.deviceNames),
                 rbacGroups: normalizeFilterValueArray(filters.rbacGroups),
@@ -809,45 +843,52 @@ function applyUrlViewState() {
     remediationReportMode = viewState.remediationMode;
     filterState = viewState.filterState;
     activeReportId = viewState.report;
+    reviewComparisonSelection = viewState.comparison;
+    reviewSharedGeneration = viewState.sourceGeneration;
+    restoredLinkDatePolicy = viewState.datePolicy;
+    restoredLinkDates = getLinkDateIdentity(filterState);
 
     const selector = document.getElementById('reportSelector');
     if (selector) {
         selector.value = activeReportId;
     }
+    const linkDateControl = document.getElementById('viewDatePolicy');
+    if (linkDateControl && viewState.datePolicy) linkDateControl.value = viewState.datePolicy;
 
     renderFilterPills(filterState);
     syncReportNavigationUi();
     return true;
 }
 
-function getDateRangeValues(range) {
-    const endDate = new Date();
-    const startDate = new Date();
+function isReportingDate(value) {
+    if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+    const parsed = parseYmdDateAsUtc(value);
+    return Number.isFinite(parsed.getTime()) && formatUtcDateAsYmd(parsed) === value;
+}
 
-    switch (range) {
-        case '1w':
-            startDate.setDate(startDate.getDate() - 7);
-            break;
-        case '1m':
-            startDate.setMonth(startDate.getMonth() - 1);
-            break;
-        case '3m':
-            startDate.setMonth(startDate.getMonth() - 3);
-            break;
-        case '6m':
-            startDate.setMonth(startDate.getMonth() - 6);
-            break;
-        case '12m':
-            startDate.setFullYear(startDate.getFullYear() - 1);
-            break;
-        default:
-            break;
+function getReportingAnchorDate() {
+    return dataQualityMeta.vulnerabilitySnapshotDate || latestVulnerabilityObservationDate;
+}
+
+function getDateRangeValues(range, anchor = getReportingAnchorDate()) {
+    if (!anchor) return { startDate: '', endDate: '' };
+    const endDate = parseYmdDateAsUtc(anchor);
+    const startDate = new Date(endDate);
+    const months = { '1m': 1, '3m': 3, '6m': 6, '12m': 12 }[range];
+
+    if (range === '1w') {
+        startDate.setUTCDate(startDate.getUTCDate() - 6);
+    } else if (months) {
+        // Exclude the previous period's end date. Clamp that date to the end
+        // of its month before advancing a day for an inclusive range.
+        const day = endDate.getUTCDate();
+        startDate.setUTCDate(1);
+        startDate.setUTCMonth(startDate.getUTCMonth() - months);
+        const lastDay = new Date(Date.UTC(startDate.getUTCFullYear(), startDate.getUTCMonth() + 1, 0)).getUTCDate();
+        startDate.setUTCDate(Math.min(day, lastDay) + 1);
     }
 
-    return {
-        startDate: startDate.toISOString().split('T')[0],
-        endDate: endDate.toISOString().split('T')[0]
-    };
+    return { startDate: formatUtcDateAsYmd(startDate), endDate: anchor };
 }
 
 function assignDatePreset(state, range) {
@@ -882,18 +923,21 @@ function resetFilterInState(state, filterKey) {
 }
 
 function formatDateLabel(state = filterState) {
-    if (state.datePreset && DATE_PRESET_CONFIG[state.datePreset]) {
+    if (state.startDate && state.endDate && DATE_PRESET_CONFIG[state.datePreset]) {
         return DATE_PRESET_CONFIG[state.datePreset];
     }
-    return 'Custom';
+    return formatDateBounds(state);
+}
+
+function formatDateBounds({ startDate, endDate }) {
+    if (startDate && endDate) return `${startDate} to ${endDate}`;
+    if (startDate) return `From ${startDate} onward`;
+    if (endDate) return `Through ${endDate}`;
+    return 'No date limits';
 }
 
 function isDateFilterDefault(state = filterState) {
     return state.datePreset === '1w';
-}
-
-function getDeviceSelectionLabelCount(state = filterState) {
-    return state.deviceNames.length;
 }
 
 function formatFilterSelectionProgress(selectedCount, totalCount) {
@@ -901,29 +945,30 @@ function formatFilterSelectionProgress(selectedCount, totalCount) {
 }
 
 function getScopedFilterOptionCount(filterKey, state = filterState) {
-    return getScopedFilterOptions(filterKey, state).length;
+    return filterKey === 'filterDeviceName'
+        ? getScopedDeviceKeys(state).size
+        : getScopedFilterOptions(filterKey, state).length;
 }
 
-function getFilterSelectionCount(filterKey, state = filterState, totalCount = null) {
-    const config = FILTER_POPOVER_CONFIG[filterKey];
-    if (!config || !config.stateKey || filterKey === 'date') {
-        return 0;
-    }
+function formatDevicePill(state) {
+    const values = state.deviceNames;
+    const search = state.deviceSearch ? `Search “${state.deviceSearch}”` : '';
+    if (!values.length && search && state.hasDeviceNames) return search;
+    if (!state.hasDeviceNames) return search ? `None · ${search}` : 'None';
 
-    if (!state[config.hasAnyKey]) {
-        return 0;
-    }
+    // When opening the picker its sorted records already describe this scope.
+    const pickerOpen = activeFilterPopoverKey === 'filterDeviceName' && state === filterState;
+    const keys = pickerOpen ? null : getScopedDeviceKeys(state);
+    const total = pickerOpen ? activeFilterPopoverOptions.length : keys.size;
+    if (!values.length) return `All (${total.toLocaleString()})`;
 
-    const values = state[config.stateKey] || [];
-    if (values.length > 0) {
-        return values.length;
-    }
-
-    if (typeof totalCount === 'number') {
-        return totalCount;
-    }
-
-    return getScopedFilterOptionCount(filterKey, state);
+    const visible = pickerOpen
+        ? activeFilterPopoverOptions.reduce((n, option) => n + Number(state.deviceNameSet.has(option.value)), 0)
+        : values.reduce((n, value) => n + Number(keys.has(value)), 0);
+    const hidden = values.length - visible;
+    const selection = values.length === 1 ? getFilterOptionLabel('filterDeviceName', values[0])
+        : `${values.length.toLocaleString()} selected`;
+    return [selection, hidden ? `${hidden} outside scope` : '', search].filter(Boolean).join(' · ');
 }
 
 function getFilterPillValue(filterKey, state = filterState) {
@@ -931,15 +976,7 @@ function getFilterPillValue(filterKey, state = filterState) {
         return formatDateLabel(state);
     }
 
-    if (filterKey === 'filterDeviceName') {
-        const totalCount = getScopedFilterOptionCount(filterKey, state);
-        const selectedCount = getFilterSelectionCount(filterKey, state, totalCount);
-        if (selectedCount === totalCount && totalCount > 0) {
-            return `All (${totalCount.toLocaleString()})`;
-        }
-
-        return formatFilterSelectionProgress(selectedCount, totalCount);
-    }
+    if (filterKey === 'filterDeviceName') return formatDevicePill(state);
 
     const config = FILTER_POPOVER_CONFIG[filterKey];
     const values = config && config.stateKey ? state[config.stateKey] : [];
@@ -956,6 +993,7 @@ function getFilterPillValue(filterKey, state = filterState) {
 }
 
 function isFilterActive(filterKey, state = filterState) {
+    if (filterKey === 'filterDeviceName' && state.deviceSearch) return true;
     if (filterKey === 'date') {
         return !isDateFilterDefault(state);
     }
@@ -993,6 +1031,7 @@ function createEmptyDataQualitySummary() {
         totalRecords: 0,
         uniqueDevices: 0,
         uniqueCves: 0,
+        rowsWithMachineActivity: 0,
         missingPublished: 0,
         nonYmdPublished: 0,
         invertedRanges: 0
@@ -1027,8 +1066,8 @@ function createEmptyAggregateCache() {
         remediationReportRowsKey: null,
         selectionSeverityCounts: null,
         selectionSeverityCountsKey: null,
-        provenRemediationRows: null,
-        provenRemediationRowsKey: null,
+        inferredResolutionRows: null,
+        inferredResolutionRowsKey: null,
         remediationChartData: null,
         remediationChartDataKey: null,
         remediationTableData: null,
@@ -1301,12 +1340,15 @@ function getRemediationReportModeSummaryText(state = filterState) {
     }
 
     if (remediationReportMode === REMEDIATION_REPORT_MODE_SNAPSHOT) {
-        return `Showing only vulnerabilities still open on ${snapshotDate}. Resolved items from earlier in the range are excluded.`;
+        return `Showing only vulnerabilities still open on ${snapshotDate}. Findings no longer treated as open on that date are excluded.`;
     }
 
+    if (!state.startDate || !state.endDate) {
+        return `Including vulnerabilities observed in the selected window, including findings no longer treated as open. ${formatDateBounds(state)}.`;
+    }
     const rangeStart = formatDateYMD(state.startDate) || snapshotDate;
     const rangeEnd = formatDateYMD(state.endDate) || snapshotDate;
-    return `Including vulnerabilities observed from ${rangeStart} through ${rangeEnd}, even if they were resolved before ${snapshotDate}.`;
+    return `Including vulnerabilities observed from ${rangeStart} through ${rangeEnd}, even if they were no longer treated as open on ${snapshotDate}.`;
 }
 
 function updateRemediationReportModeUi(reportId = activeReportId) {
@@ -1656,6 +1698,10 @@ function ensureChartJsLoaded() {
         .catch(error => {
             if (chartJsMode === 'external') {
                 unloadExternalScript(dashboardConfig.chartJsUrl);
+            } else {
+                // An injected script can finish without registering Chart.
+                const source = document.getElementById('chartJsLib');
+                if (source) delete source.dataset.loaded;
             }
             chartJsLoadPromise = null;
             throw error;

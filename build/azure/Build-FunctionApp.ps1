@@ -69,7 +69,7 @@ $functionAppHeader = @'
         DASHBOARD_DELIVERY_MODE     - SelfContained (default), Hosted, or Dual
         INCLUDE_ADVANCED_HUNTING    - true (default) or false
         USE_EXISTING_EXPORTS_ONLY   - true or false (default)
-        EXPORT_TARGET               - BlobStorage (default), SharePoint, or StaticWebApp
+        EXPORT_TARGET               - BlobStorage only (default)
     Note: UseDirectMergeDeviceLookup is always false, and UseCompiledNormalization and
     UseBoundedPublicationMetadataReader are always true, for Function App runs (not configurable via env var).
         PIPELINE_FILE_TRACE_ENABLED - true to mirror pipeline output into tmp/FunctionsData
@@ -91,6 +91,7 @@ $UseDirectMergeDeviceLookup = $false
 $UseBoundedPublicationMetadataReader = $true
 $UseCompiledNormalization = $true
 $Export = if ($env:EXPORT_TARGET) { $env:EXPORT_TARGET } else { 'BlobStorage' }
+if ($Export -ne 'BlobStorage') { throw 'EXPORT_TARGET must be BlobStorage.' }
 
 $script:PipelineFileTraceEnabled = ($env:PIPELINE_FILE_TRACE_ENABLED -eq 'true')
 $script:PipelineFileTracePath = $null

@@ -4,8 +4,8 @@ const { createDocumentStub, loadDashboardHarness } = require('./helpers/dashboar
 function assertDerivedDateParity() {
     const dashboard = loadDashboardHarness(`module.exports = {
         formatDateYMD, applyDerivedVulnerabilityFields, getFirstSeenDate, getLastSeenDate,
-        getMachineLastSeenDate, getRowLatestActivityDate, hasKnownPatchEvidence,
-        getEffectiveOpenEndDate, getRemediationDate, buildRemediationString,
+        getMachineLastSeenDate, getRowLatestActivityDate, hasInferredResolution,
+        getEffectiveOpenEndDate, getInferredResolutionObservationDate, buildRemediationString,
         quality: () => dataQualitySummary, latest: () => mostRecentLastSeenDate
     };`);
     for (const [input, expected] of [
@@ -45,8 +45,8 @@ function assertDerivedDateParity() {
         row('cached-date', { _firstSeenDate: '2026-02-15', _lastSeenDate: '2026-02-16', MachineInfo: { lastSeen: '2026-02-17' } })];
     const temporal = rows.map(value => ({
         first: dashboard.getFirstSeenDate(value), machine: dashboard.getMachineLastSeenDate(value),
-        latest: dashboard.getRowLatestActivityDate(value), patch: dashboard.hasKnownPatchEvidence(value),
-        end: dashboard.getEffectiveOpenEndDate(value), remediation: dashboard.getRemediationDate(value),
+        latest: dashboard.getRowLatestActivityDate(value), patch: dashboard.hasInferredResolution(value),
+        end: dashboard.getEffectiveOpenEndDate(value), remediation: dashboard.getInferredResolutionObservationDate(value),
         text: dashboard.buildRemediationString(value)
     }));
     const source = JSON.stringify(rows.map(value => [value.FirstSeenTimestamp, value.LastSeenTimestamp, value.MachineInfo, value.CveId, value.SoftwareVendor, value.SoftwareName, value.SoftwareVersion]));
@@ -390,7 +390,19 @@ async function runCacheMiss(useCompressed, failWorker) {
     return { writes, compressedDigests, normalizedDigests, intactBytes: !bytes || bytes.byteLength === 3, firstSeen: vulnerabilityData[0]._environmentFirstSeenDate, lazy: !vulnerabilityData[0]._mat };
 }
 
-module.exports = { runCompressedCacheHit, runCacheMiss };
+async function runLargeCompressed() {
+    dashboardPayloadSummary = { meta: { vulnCount: MAX_IDB_CACHE_ROWS } };
+    pendingCompressedBytes = new Uint8Array([1, 2, 3]);
+    getCachedData = async () => { throw new Error('Larger payloads must skip cache reads.'); };
+    setCachedData = async () => { throw new Error('Larger payloads must skip cache writes.'); };
+    computeCompressedFingerprint = async () => 'large-hosted-payload';
+    denormalizeInWorker = async () => ({ lookups: payload.lookups, rawVulns: payload.vulns });
+    denormalizeAllVulns = async () => { vulnerabilityData = new Array(MAX_IDB_CACHE_ROWS); };
+    await denormalizeWithCaching();
+    return vulnerabilityData.length;
+}
+
+module.exports = { runCompressedCacheHit, runCacheMiss, runLargeCompressed };
 `);
 
     const result = await dashboard.runCompressedCacheHit();
@@ -418,6 +430,7 @@ module.exports = { runCompressedCacheHit, runCacheMiss };
         assert.strictEqual(miss.lazy, true);
         assert.strictEqual(miss.firstSeen, '2026-03-01');
     }
+    assert.strictEqual(await dashboard.runLargeCompressed(), 100000);
     await assertCacheGuards();
     await assertFetchDeadlines();
     await assertWorkerCleanup();

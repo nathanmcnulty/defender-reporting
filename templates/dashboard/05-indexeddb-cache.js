@@ -5,12 +5,14 @@
 const VULNDB_NAME = 'VulnDashboardCache';
 const VULNDB_VERSION = 2;
 const VULNDB_STORE = 'denormalized';
-const DERIVED_CACHE_SCHEMA = 3;
+const DERIVED_CACHE_SCHEMA = 4;
 const DIGEST_TIMEOUT_MS = 2000;
 const IDB_OPERATION_TIMEOUT_MS = 2000;
 const WORKER_OPERATION_TIMEOUT_MS = 10000;
 const MAX_IDB_CACHE_ENTRIES = 4;
-const MAX_IDB_CACHE_ROWS = 500000;
+// At 118,583 rows, structured cloning missed the write deadline and
+// a seeded cache was slower than worker decoding on Windows and Linux.
+const MAX_IDB_CACHE_ROWS = 100000;
 
 function bytesToHex(bytes) {
     let output = '';

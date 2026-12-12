@@ -55,8 +55,8 @@ async function captureRealDownload(page, trigger, filename, wait, reportLabel) {
     return { ...fileReceipt(filename, 'pdf'), suggestedFilename, exportUtcDayBefore: interval.utcDayBefore, exportUtcDayAfter: interval.utcDayAfter };
 }
 
-// Runs in the actual dashboard context. Capture the exact expanded DOM that the
-// PDF exporter will read, then restore its page expansion before starting export.
+// Runs in the actual dashboard context. Compare PDF output with the expanded
+// report DOM, then restore its page expansion before starting export.
 // Keep visible UI receipts separately: closed overflow details have blank innerText
 // although their textContent is intentionally included in the structured PDF.
 function captureReportScope() {
@@ -74,7 +74,7 @@ function captureReportScope() {
     try {
         const text = section.innerText;
         if (text.length > 500000) throw new Error('Expanded report receipt exceeds its text bound.');
-        const exportSection = capturePdfReportSnapshot(report).section;
+        const exportSection = section;
         const tables = Array.from(exportSection.querySelectorAll('table')).map(table => ({
             headers: Array.from(table.querySelectorAll('thead th')).map(cell => cell.textContent.trim()),
             rows: Array.from(table.querySelectorAll('tbody tr')).map(row => Array.from(row.querySelectorAll('td')).map(cell => cell.textContent.trim()))

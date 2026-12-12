@@ -1113,23 +1113,27 @@ async function measureIteration({ chromium, edge, origin, fileUrl, artifactRoot,
                 } else {
                     run.stage = 'reports';
                     state.guard.stage = `${load}:reports`;
+                    let observedImpactRows = null;
                     for (const report of REPORTS.slice(1).concat(REPORTS[0])) {
                         run.reportSwitches.push(await switchUnfilteredReport({ page: state.page, guard: state.guard, report,
                             readinessWallMs: evidence.limits.readinessWallMs, recordSample, iteration, load, run }));
+                        if (report === 'impact-analysis') {
+                            observedImpactRows = await state.guard.wait(state.page.evaluate(() => impactAnalysisAllData.length));
+                        }
                     }
                     const reports = await state.guard.wait(state.page.evaluate(() => ({
-                        reportIds: Object.keys(getDashboardMetricsSnapshot().reports).sort(), impactRows: impactAnalysisAllData.length,
+                        reportIds: Object.keys(getDashboardMetricsSnapshot().reports).sort(),
                         summaryCards: buildDashboardValidationSnapshot().summaryCards, activeRows: filteredData.length, selectedRows: remediationAllData.length,
                         reportSections: buildDashboardValidationSnapshot().reportSections,
                         phases: window.__issue70.phases, workerMessages: window.__issue70.workerMessages
                     })));
                     run.reportIds = reports.reportIds.filter(report => REPORTS.includes(report));
-                    run.impactRows = reports.impactRows;
+                    run.impactRows = observedImpactRows;
                     run.phaseTrace = reports.phases;
                     run.workerMessages = reports.workerMessages;
                     run.workerReturnFormats = [...new Set(reports.workerMessages.filter(message => message.format !== 'phase').map(message => message.format))];
-                    run.readinessCacheDigest = digest(JSON.stringify({ summaryCards: reports.summaryCards, activeRows: reports.activeRows, impactRows: reports.impactRows, reportIds: run.reportIds, reportSections: reports.reportSections }));
-                    if (positiveControl) run.controlObservation = { filteredSourceRows: reports.activeRows, selectedRows: reports.selectedRows, impactRows: reports.impactRows, cardTotal: Object.values(reports.summaryCards).reduce((total, value) => total + Number(value), 0), dateRange: '2026-01-01/2026-01-02' };
+                    run.readinessCacheDigest = digest(JSON.stringify({ summaryCards: reports.summaryCards, activeRows: reports.activeRows, impactRows: observedImpactRows, reportIds: run.reportIds, reportSections: reports.reportSections }));
+                    if (positiveControl) run.controlObservation = { filteredSourceRows: reports.activeRows, selectedRows: reports.selectedRows, impactRows: observedImpactRows, cardTotal: Object.values(reports.summaryCards).reduce((total, value) => total + Number(value), 0), dateRange: '2026-01-01/2026-01-02' };
                 }
                 run.summaryCardsSha256 = digest(JSON.stringify(run.snapshot.summaryCards));
                 run.stage = 'cache';

@@ -3330,6 +3330,8 @@ function Get-DashboardContainerSyncScript {
 #!/bin/sh
 set -eu
 DATA_ROOT=${DATA_ROOT:-/data}
+SYNC_STATE="${DATA_ROOT%/}.sync-state"
+PREVIOUS_SYNC_STATE="${SYNC_STATE}.previous"
 BLOB_BASE=https://__ACCOUNT__.blob.core.windows.net/dashboards
 ROOT_NAME=__ROOT__
 ASSET_ROOT=__ASSET_ROOT__
@@ -3356,14 +3358,78 @@ download_blob() {
         cmp -s "$dest" "$dest.verify" || return 1
         rm -f "$dest.verify" || return 1
     fi
+    if [ "${3:-}" ]; then
+        awk 'tolower($1)=="etag:" {gsub("\r", "", $2); print $2}' "$dest.headers" > "$3" || return 1
+    fi
     rm -f "$dest.headers" || return 1
+}
+verify_local_dashboard() {
+    [ -s "$SYNC_STATE" ] &&
+        tail -n +2 "$SYNC_STATE" | (cd "$DATA_ROOT" && sha256sum --check --status)
+}
+root_not_modified() {
+    etag=$1
+    if ! printf '%s\n' "$etag" | grep -Eq '^"[A-Za-z0-9._:-]+"$'; then return 1; fi
+    response=$(curl --head --silent --show-error --fail --output /dev/null --write-out '%{http_code}' \
+        --header "Authorization: Bearer $TOKEN" --header 'x-ms-version: 2020-10-02' \
+        --header "If-None-Match: $etag" "$BLOB_BASE/$ROOT_NAME") || return 1
+    [ "$response" = 304 ]
+}
+verified_asset_digest() {
+    [ -s "$SYNC_STATE" ] &&
+        awk -v path="$1" 'NR > 1 && $2 == path {print $1; exit}' "$SYNC_STATE"
+}
+retained_local_generations() {
+    for state in "$SYNC_STATE" "$PREVIOUS_SYNC_STATE"; do
+        [ -s "$state" ] || continue
+        awk -v prefix="$ASSET_ROOT" '
+            FNR > 1 && index($2, prefix)==1 {
+                rest = substr($2, length(prefix)+1)
+                if (split(rest, parts, "/") < 3) next
+                id = parts[2]
+                if (id !~ /^[0-9a-f]+$/) next
+                if ((parts[1] == "generations" && length(id) == 32) ||
+                    (parts[1] == "local-generations" && length(id) == 64)) {
+                    print prefix parts[1] "/" id
+                }
+            }' "$state" || return 1
+    done
+}
+prune_local_generations() {
+    protected=$(retained_local_generations) || return 1
+    # Touch the directories referenced by the current and previous roots to
+    # give readers holding either root a grace period after a later rollover.
+    for name in $protected; do
+        if [ -d "$DATA_ROOT/$name" ]; then touch "$DATA_ROOT/$name" || return 1; fi
+    done
+    for kind in generations local-generations; do
+        parent="$DATA_ROOT/$ASSET_ROOT$kind"
+        [ -d "$parent" ] || continue
+        if [ "$kind" = generations ]; then length=32; else length=64; fi
+        find "$parent" -mindepth 1 -maxdepth 1 -type d -mmin +1440 -print | while IFS= read -r directory; do
+            id=${directory##*/}
+            if printf '%s\n' "$id" | grep -Eq "^[0-9a-f]{$length}$" &&
+                ! printf '%s\n' "$protected" | grep -Fxq "$ASSET_ROOT$kind/$id"; then
+                rm -rf -- "$directory" || exit 1
+            fi
+        done || return 1
+    done
+    return 0
 }
 sync_dashboard() (
     TOKEN=$(get_token) || exit 1
     [ -n "$TOKEN" ] || exit 1
+    verified_local=0
+    if verify_local_dashboard; then
+        verified_local=1
+        if IFS= read -r etag < "$SYNC_STATE" && root_not_modified "$etag"; then
+            prune_local_generations || echo 'Dashboard unchanged; local generation cleanup failed.' >&2
+            exit 0
+        fi
+    fi
     stage=$(mktemp -d "$DATA_ROOT/.sync.XXXXXX") || exit 1
     trap 'rm -rf "$stage" || exit 1' EXIT HUP INT TERM
-    download_blob "$stage/index.html" "$ROOT_NAME" || exit 1
+    download_blob "$stage/index.html" "$ROOT_NAME" "$stage/etag" || exit 1
     jq -Rse 'capture("(?is)<script\\b[^>]*\\bid=\"dashboardConfig\"[^>]*>(?<config>.*?)</script>").config | fromjson' "$stage/index.html" > "$stage/config.json" || exit 1
     jq -Rse 'capture("(?is)<script\\b[^>]*\\bid=\"dataFormat\"[^>]*>(?<format>.*?)</script>").format' "$stage/index.html" > "$stage/format.json" || exit 1
     jq -ne --argjson policy "$POLICY" --slurpfile config "$stage/config.json" --slurpfile format "$stage/format.json" --rawfile html "$stage/index.html" --arg root "$ASSET_ROOT" '
@@ -3379,10 +3445,18 @@ sync_dashboard() (
     jq -r '.[]' "$stage/dependencies.json" > "$stage/names.raw" || exit 1
     if ! tr -d '\r' < "$stage/names.raw" > "$stage/names"; then exit 1; fi
     while IFS= read -r name; do
+        case "$name" in
+            "$ASSET_ROOT"generations/*)
+                if [ "$verified_local" = 1 ] && [ -n "$(verified_asset_digest "$name")" ]; then
+                    continue
+                fi
+                ;;
+        esac
         download_blob "$stage/$name" "$name" || exit 1
     done < "$stage/names" || exit 1
     generation=$(sha256sum "$stage/index.html") || exit 1
     generation=${generation%% *}
+    : > "$stage/dependency-hashes" || exit 1
     while IFS= read -r name; do
         case "$name" in
             "$ASSET_ROOT"generations/*) local_name=$name ;;
@@ -3393,13 +3467,37 @@ sync_dashboard() (
                 ;;
         esac
         mkdir -p "${DATA_ROOT}/${local_name%/*}" || exit 1
-        if [ -e "$DATA_ROOT/$local_name" ]; then
-            cmp -s "$stage/$name" "$DATA_ROOT/$local_name" || exit 1
-        else
-            mv "$stage/$name" "$DATA_ROOT/$local_name" || exit 1
+        if [ -e "$stage/$name" ]; then
+            if [ ! -e "$DATA_ROOT/$local_name" ]; then
+                mv "$stage/$name" "$DATA_ROOT/$local_name" || exit 1
+            elif ! cmp -s "$stage/$name" "$DATA_ROOT/$local_name"; then
+                # Repair a corrupt local file only with bytes matching the
+                # previously verified digest for that immutable name.
+                expected=$(verified_asset_digest "$local_name") || exit 1
+                repaired=$(sha256sum "$stage/$name") || exit 1
+                [ -n "$expected" ] && [ "${repaired%% *}" = "$expected" ] || exit 1
+                mv "$stage/$name" "$DATA_ROOT/$local_name" || exit 1
+            fi
         fi
+        (cd "$DATA_ROOT" && sha256sum "$local_name") >> "$stage/dependency-hashes" || exit 1
     done < "$stage/names" || exit 1
+    local_index_hash=$(sha256sum "$stage/index.html") || exit 1
     mv "$stage/index.html" "$DATA_ROOT/index.html" || exit 1
+    if [ -s "$stage/etag" ]; then
+        if [ -s "$SYNC_STATE" ] && [ "$(verified_asset_digest index.html)" != "${local_index_hash%% *}" ]; then
+            if ! cp "$SYNC_STATE" "$stage/previous-state" || ! mv "$stage/previous-state" "$PREVIOUS_SYNC_STATE"; then
+                echo 'Dashboard synced but previous generation state could not be stored.' >&2
+                exit 0
+            fi
+        fi
+        if (cat "$stage/etag" && printf '%s  index.html\n' "${local_index_hash%% *}" && cat "$stage/dependency-hashes") > "$stage/state" &&
+            mv "$stage/state" "$SYNC_STATE"; then
+            prune_local_generations || echo 'Dashboard synced; local generation cleanup failed.' >&2
+        else
+            echo 'Dashboard synced but verification state could not be stored.' >&2
+        fi
+    fi
+    exit 0
 )
 mkdir -p "$DATA_ROOT" || exit 1
 if [ "${SYNC_ONCE:-0}" = 1 ]; then sync_dashboard; exit $?; fi
@@ -4901,25 +4999,23 @@ function Sync-VulnContentStoreSidecar {
         return $true
     }
 
-    if (-not (Test-VulnStoreExistence -BasePath $BasePath)) {
+    if (-not (Test-VulnStoreExistence -BasePath $BasePath) -and
+        -not (Test-Path -LiteralPath (Get-StoreTransactionJournalPath -BasePath $BasePath -StoreName 'vuln'))) {
         return $false
     }
 
-    try {
-        Invoke-WithStoreLock -BasePath $BasePath -StoreName 'vuln' -ScriptBlock {
-            Restore-StoreTransaction -BasePath $BasePath -StoreName 'vuln'
-
+    # A failed repair cannot fall through to fingerprinting incomplete row files.
+    Invoke-WithStoreLock -BasePath $BasePath -StoreName 'vuln' -ScriptBlock {
+        Restore-StoreTransaction -BasePath $BasePath -StoreName 'vuln'
+        if (-not (Test-VulnContentStoreExistence -BasePath $BasePath)) {
+            Write-Information '  Rebuilding content-store sidecars from raw vulnerability store...' -InformationAction Continue
+            Publish-VulnContentStoreUnlocked -BasePath $BasePath
             if (-not (Test-VulnContentStoreExistence -BasePath $BasePath)) {
-                Write-Information '  Rebuilding content-store sidecars from raw vulnerability store...' -InformationAction Continue
-                Publish-VulnContentStoreUnlocked -BasePath $BasePath
+                throw "Vulnerability sidecars in '$BasePath' could not be verified after repair."
             }
-        } | Out-Null
-    }
-    catch {
-        Write-Verbose "Vulnerability content sidecar rebuild failed; falling back to raw/object normalization. $_"
-    }
-
-    return (Test-VulnContentStoreExistence -BasePath $BasePath)
+        }
+    } | Out-Null
+    return $true
 }
 
 function Get-VulnObservedWindowCacheFingerprint {
@@ -4965,7 +5061,7 @@ function Get-VulnObservedWindowCacheFingerprint {
         return $null
     }
 
-    return (Get-FileSetFingerprint -Version 'observed-window-cache-v2' -Files @($sourceFiles) -MetadataLines @(
+    return (Get-FileSetFingerprint -Version 'observed-window-cache-v3' -Files @($sourceFiles) -MetadataLines @(
             ('AllowedGapDays=' + $AllowedGapDays)
             ('CacheShape=' + $(if ($contentStoreExists) { 'compact-ref-array-v1' } else { 'row-object-v1' }))
         ) -FileIdentityProperty Name)
@@ -5059,6 +5155,23 @@ function Write-MergedVulnContentStoreRefs {
 
     if ($refPaths.Count -eq 0) { return }
 
+    # Validate even references that would be absorbed by a newer observation.
+    $dictionaryPath = Get-VulnContentDictionaryPath -BasePath $BasePath
+    # Tie-breakers must survive dictionary reindexing. Retain only the update ID
+    # and fixed-size digests of the v1 projections, never the expanded records.
+    $deviceDigests = [System.Collections.Generic.List[byte[]]]::new()
+    $templateDigests = [System.Collections.Generic.List[byte[]]]::new()
+    $updateIds = [System.Collections.Generic.List[string]]::new()
+    Read-VulnContentDictionaryArrayEntries -Path $dictionaryPath -PropertyName deviceProfiles | ForEach-Object {
+        $deviceDigests.Add([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($_.ToString([Newtonsoft.Json.Formatting]::None))))
+    }
+    Read-VulnContentDictionaryArrayEntries -Path $dictionaryPath -PropertyName contentTemplates | ForEach-Object {
+        $templateDigests.Add([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($_.ToString([Newtonsoft.Json.Formatting]::None))))
+        $updateIds.Add([string]$_['rid'])
+    }
+    $deviceCount = $deviceDigests.Count
+    $templateCount = $templateDigests.Count
+
     $partitionDir = Join-Path ([System.IO.Path]::GetTempPath()) ('owref-' + [System.Guid]::NewGuid().ToString('N'))
     [void](New-Item -ItemType Directory -Path $partitionDir -Force)
 
@@ -5078,23 +5191,28 @@ function Write-MergedVulnContentStoreRefs {
                 while ($null -ne ($line = $refReader.ReadLine())) {
                     if ([string]::IsNullOrWhiteSpace($line)) { continue }
 
-                # Fast Id extraction: ref lines are JSON arrays ["id",...
-                $firstQuote = $line.IndexOf('"')
-                if ($firstQuote -lt 0) { continue }
-                $secondQuote = $line.IndexOf('"', $firstQuote + 1)
-                if ($secondQuote -lt 0) { continue }
-                $identityKey = $line.Substring($firstQuote + 1, $secondQuote - $firstQuote - 1)
+                    # Avoid parsing ordinary IDs twice. Decode escaped IDs before partitioning.
+                    $start = $line.IndexOf('"') + 1
+                    $end = $line.IndexOf('"', $start)
+                    if ($start -eq 0 -or $end -lt $start) { throw 'Invalid content reference shape.' }
+                    $identityKey = $line.Substring($start, $end - $start)
+                    if ($identityKey.Contains('\')) {
+                        $doc = [System.Text.Json.JsonDocument]::Parse($line)
+                        try { $identityKey = $doc.RootElement[0].GetString() }
+                        finally { $doc.Dispose() }
+                    }
+                    if ([string]::IsNullOrWhiteSpace($identityKey)) { throw 'Invalid content reference identity.' }
 
-                $hash = [uint32]([int64]$identityKey.GetHashCode() -band 0xFFFFFFFFL)
-                $bucket = [int]($hash % [uint32]$PartitionCount)
-
-                if ($null -eq $partitionWriters[$bucket]) {
-                    $partPath = Join-Path $partitionDir "p$bucket.ndjson"
-                    $partitionWriters[$bucket] = [System.IO.StreamWriter]::new(
-                        [System.IO.File]::Create($partPath),
-                        [System.Text.UTF8Encoding]::new($false))
-                }
-                $partitionWriters[$bucket].WriteLine($line)
+                    # Hash decoded identities consistently with the case-insensitive grouping below.
+                    $digest = [Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($identityKey.ToUpperInvariant()))
+                    $bucket = [int]$digest[0] % $PartitionCount
+                    if ($null -eq $partitionWriters[$bucket]) {
+                        $partPath = Join-Path $partitionDir "p$bucket.ndjson"
+                        $partitionWriters[$bucket] = [System.IO.StreamWriter]::new(
+                            [System.IO.File]::Create($partPath),
+                            [System.Text.UTF8Encoding]::new($false))
+                    }
+                    $partitionWriters[$bucket].WriteLine($line)
                 }
             }
             finally {
@@ -5116,13 +5234,16 @@ function Write-MergedVulnContentStoreRefs {
             $partPath = Join-Path $partitionDir "p$bucket.ndjson"
             if (-not (Test-Path -LiteralPath $partPath -PathType Leaf)) { continue }
 
-            $refsByIdentity = @{}
+            $refsByIdentity = [ordered]@{}
             foreach ($line in [System.IO.File]::ReadLines($partPath, [System.Text.UTF8Encoding]::new($false))) {
                 if ([string]::IsNullOrWhiteSpace($line)) { continue }
                 # Parse ref array via System.Text.Json (faster than ConvertFrom-Json)
                 $doc = [System.Text.Json.JsonDocument]::Parse($line)
                 try {
                     $arr = $doc.RootElement
+                    if ($arr.ValueKind -ne 'Array' -or $arr.GetArrayLength() -ne 5 -or [string]::IsNullOrWhiteSpace($arr[0].GetString())) {
+                        throw 'Invalid content reference shape or identity.'
+                    }
                     $ref = @(
                         $arr[0].GetString()         # Id
                         $arr[1].GetInt32()           # DeviceProfileIdx
@@ -5132,21 +5253,28 @@ function Write-MergedVulnContentStoreRefs {
                     )
                 }
                 finally { $doc.Dispose() }
+                if ($ref[1] -lt 0 -or $ref[1] -ge $deviceCount -or $ref[2] -lt 0 -or $ref[2] -ge $templateCount) {
+                    throw 'Content reference index outside dictionary bounds.'
+                }
                 $identityKey = [string]$ref[0]
-                if (-not $refsByIdentity.ContainsKey($identityKey)) {
+                if (-not $refsByIdentity.Contains($identityKey)) {
                     $refsByIdentity[$identityKey] = [System.Collections.Generic.List[object]]::new()
                 }
                 $refsByIdentity[$identityKey].Add($ref)
             }
 
-            foreach ($identityKey in @($refsByIdentity.Keys)) {
-                $items = @($refsByIdentity[$identityKey] | Sort-Object { [string]$_[3] }, { [string]$_[4] })
+            foreach ($identityKey in @($refsByIdentity.psbase.Keys)) {
+                $items = @($refsByIdentity[$identityKey])
                 foreach ($mergedRef in @(Merge-VulnObservedWindowSequence `
                         -Items $items `
                         -AllowedGapDays $AllowedGapDays `
                         -GetWindow {
                             param($item)
                             Get-NormalizedVulnSeenWindow -FirstSeenValue ([string]$item[3]) -LastSeenValue ([string]$item[4])
+                        } `
+                        -GetTieKey {
+                            param($item)
+                            $updateIds[$item[2]] + [char]0 + [Convert]::ToHexString($templateDigests[$item[2]]) + [Convert]::ToHexString($deviceDigests[$item[1]])
                         } `
                         -CreateItem {
                             param($item)
@@ -5158,12 +5286,6 @@ function Write-MergedVulnContentStoreRefs {
                             $merged[3] = $firstSeenTimestamp
                             $merged[4] = $lastSeenTimestamp
                             $merged
-                        } `
-                        -FinalizeItem {
-                            param($item, $window)
-                            $item[3] = $window.FirstSeenTimestamp
-                            $item[4] = $window.LastSeenTimestamp
-                            $item
                         })) {
                     ,$mergedRef
                 }
@@ -5213,6 +5335,7 @@ function Publish-VulnObservedWindowCache {
     $fileStream = $null
     $gzipStream = $null
     $writer = $null
+    $completed = $false
     try {
         Write-Information ("  Building observed-window cache from vulnerability store ({0})..." -f $fingerprint.Substring(0, 12)) -InformationAction Continue
         $fileStream = [System.IO.File]::Create($tempPath)
@@ -5220,26 +5343,11 @@ function Publish-VulnObservedWindowCache {
         $writer = [System.IO.StreamWriter]::new($gzipStream, [System.Text.UTF8Encoding]::new($false))
 
         if (Test-VulnContentStoreExistence -BasePath $BasePath) {
-            # Memory-efficient path: merge returns compact ref arrays. Write
-            # raw JSON lines directly using StringBuilder to avoid 1.5M+
-            # ConvertTo-Json calls.
+            # Serialize compact arrays directly, including JSON escaping for identities.
             Write-MergedVulnContentStoreRefs -BasePath $BasePath -AllowedGapDays $AllowedGapDays | ForEach-Object {
                 $ref = $_
                 if ($null -eq $ref) { return }
-                # Build JSON array string inline — refs are [id, dpIdx, ctIdx, fst, lst]
-                $sb = [System.Text.StringBuilder]::new(128)
-                [void]$sb.Append('["')
-                [void]$sb.Append([string]$ref[0])
-                [void]$sb.Append('",')
-                [void]$sb.Append([string]$ref[1])
-                [void]$sb.Append(',')
-                [void]$sb.Append([string]$ref[2])
-                [void]$sb.Append(',')
-                $fst = $ref[3]; if ($null -eq $fst) { [void]$sb.Append('null') } else { [void]$sb.Append('"'); [void]$sb.Append([string]$fst); [void]$sb.Append('"') }
-                [void]$sb.Append(',')
-                $lst = $ref[4]; if ($null -eq $lst) { [void]$sb.Append('null') } else { [void]$sb.Append('"'); [void]$sb.Append([string]$lst); [void]$sb.Append('"') }
-                [void]$sb.Append(']')
-                $writer.WriteLine($sb.ToString())
+                $writer.WriteLine([System.Text.Json.JsonSerializer]::Serialize[object[]]($ref))
             }
         }
         else {
@@ -5255,11 +5363,13 @@ function Publish-VulnObservedWindowCache {
                 $writer.WriteLine([System.Text.Json.JsonSerializer]::Serialize($dict, $legacyCacheJsonOptions))
             }
         }
+        $completed = $true
     }
     finally {
         if ($writer) { $writer.Dispose() }
         elseif ($gzipStream) { $gzipStream.Dispose() }
         elseif ($fileStream) { $fileStream.Dispose() }
+        if (-not $completed) { Remove-Item -LiteralPath $tempPath -Force -ErrorAction SilentlyContinue }
     }
 
     if (Test-Path -LiteralPath $cachePath -PathType Leaf) {
@@ -5485,6 +5595,10 @@ function Get-VulnerabilityPayloadFingerprintSourceFileSet {
             $observedWindowCachePath = Publish-VulnObservedWindowCache -BasePath $BasePath
             if (-not [string]::IsNullOrWhiteSpace($observedWindowCachePath) -and (Test-Path -LiteralPath $observedWindowCachePath -PathType Leaf)) {
                 $files.Add((Get-Item -LiteralPath $observedWindowCachePath))
+                # Compact refs can be byte-identical after a template-only change.
+                if ($contentStoreExists) {
+                    $files.Add((Get-Item -LiteralPath (Get-VulnContentDictionaryPath -BasePath $BasePath)))
+                }
             }
         }
     }
@@ -5525,7 +5639,7 @@ function Get-NormalizedVulnColumnCacheFingerprint {
             return $null
         }
 
-        return (Get-FileSetFingerprint -Version 'dashboard-vuln-column-cache-v1' -Files @($files) -MetadataLines @(
+        return (Get-FileSetFingerprint -Version 'dashboard-vuln-column-cache-v2' -Files @($files) -MetadataLines @(
                 ('SkipObservedWindowMerge=' + ($SkipObservedWindowMerge -eq $true))
             ))
 }
@@ -5716,7 +5830,7 @@ function Publish-NormalizedVulnColumnCache {
         }
 
         $manifest = [ordered]@{
-            Version = 'dashboard-vuln-column-cache-v1'
+            Version = 'dashboard-vuln-column-cache-v2'
             Fingerprint = $fingerprint
             GeneratedOnUtc = (Get-Date).ToUniversalTime().ToString('o')
             VulnCount = $VulnCount
@@ -5742,7 +5856,7 @@ function Get-DashboardPayloadCacheVersion {
     [OutputType([string])]
     param()
 
-    return 'dashboard-payload-cache-v9'
+    return 'dashboard-payload-cache-v10'
 }
 
 function Get-DashboardPayloadCacheFingerprint {
@@ -6565,16 +6679,22 @@ function Restore-ContentStoreNormalizedLookupsFromColumnCache {
         }
     }
 
+    # The device store may be write-only. Retain just one ID per interned device for the inventory join.
+    $inventoryDeviceIds = [System.Collections.Generic.List[string]]::new()
     Read-VulnContentDictionaryArrayEntries -Path $dictionaryPath -PropertyName 'deviceProfiles' | ForEach-Object {
         $deviceProfile = $_
-        Add-NormalizedDevice `
-            -DeviceId ([string](Get-VulnPropertyValue -InputObject $deviceProfile -Name 'id')) `
+        $deviceId = [string](Get-VulnPropertyValue -InputObject $deviceProfile -Name 'id')
+        $index = Add-NormalizedDevice `
+            -DeviceId $deviceId `
             -DeviceName ([string](Get-VulnPropertyValue -InputObject $deviceProfile -Name 'n')) `
             -GroupName ([string](Get-VulnPropertyValue -InputObject $deviceProfile -Name 'g')) `
             -OsPlatform ([string](Get-VulnPropertyValue -InputObject $deviceProfile -Name 'o')) `
             -OsVersion ([string](Get-VulnPropertyValue -InputObject $deviceProfile -Name 'ov')) `
             -MachineTags @(Get-StringArray -Value (Get-VulnPropertyValue -InputObject $deviceProfile -Name 't')) `
-            -Context $context | Out-Null
+            -Context $context
+        if ($AdvancedHuntingInventoryData.Count -gt 0 -and $index -eq $inventoryDeviceIds.Count) {
+            $inventoryDeviceIds.Add($deviceId)
+        }
     }
 
     Read-VulnContentDictionaryArrayEntries -Path $dictionaryPath -PropertyName 'contentTemplates' | ForEach-Object {
@@ -6615,6 +6735,7 @@ function Restore-ContentStoreNormalizedLookupsFromColumnCache {
         Quality = [PSCustomObject]@{
             FirstLastSwappedCount = 0
         }
+        InventoryDeviceIds = $inventoryDeviceIds
         Context = $context
     }
 }
@@ -6708,12 +6829,8 @@ function Restore-NormalizedVulnColumnPathsFromCache {
             $softwareName = ''
             $softwareVersion = ''
 
-            if ($null -ne $deviceValueState.Value) {
-                $deviceIndex = [int]$deviceValueState.Value
-                if ($deviceIndex -ge 0 -and $deviceIndex -lt $lookups.devices.Count) {
-                    $deviceEntry = $lookups.devices[$deviceIndex]
-                    $deviceId = if ($deviceEntry.PSObject.Properties['id']) { [string]$deviceEntry.id } else { $null }
-                }
+            if ($currentInventoryTupleCount -gt 0 -and $null -ne $deviceValueState.Value) {
+                $deviceId = $RestoredLookupsResult.InventoryDeviceIds[[int]$deviceValueState.Value]
             }
 
             if ($null -ne $softwareValueState.Value) {
@@ -7179,7 +7296,9 @@ function Add-NormalizedSoftware {
 
     $vendorIdx = Get-OrCreateIndex -value $SoftwareVendor -list $lookups.vendors -indexMap $vendorIndex
 
-    $softwareKey = "$SoftwareVendor|$SoftwareName|$RecommendationReference"
+    $softwareKey = [System.Text.Json.JsonSerializer]::Serialize[string[]](@(
+        [string]$SoftwareVendor, [string]$SoftwareName, [string]$RecommendationReference
+    ))
     if (-not $softwareIndex.ContainsKey($softwareKey)) {
         $softwareIndex[$softwareKey] = $lookups.software.Count
         $lookups.software.Add([PSCustomObject]@{
@@ -7215,14 +7334,14 @@ function Add-NormalizedCve {
     $severityLevelText = [string]$SeverityLevel
     $exploitabilityLevelText = [string]$ExploitabilityLevel
 
-    $cveKey = @(
+    $cveKey = [System.Text.Json.JsonSerializer]::Serialize[string[]](@(
         $cveIdText
         [string]$CvssScore
         $severityLevelText
         $exploitabilityLevelText
         [string]$CveUrl
         [string]$CveBatchTitle
-    ) -join '|'
+    ))
 
     if (-not $cveIndex.ContainsKey($cveKey)) {
         $sevIdx = if ($severityIndexByName.ContainsKey($severityLevelText)) {
@@ -8604,7 +8723,14 @@ function Invoke-ContentStoreNormalization {
             $refBuffer = [byte[]]::new(65536)
             $refCarryStream = [System.IO.MemoryStream]::new()
             try {
-                while (($refBytesRead = $refContentStream.Read($refBuffer, 0, $refBuffer.Length)) -gt 0) {
+                while ($true) {
+                    $refBytesRead = $refContentStream.Read($refBuffer, 0, $refBuffer.Length)
+                    if ($refBytesRead -eq 0) {
+                        if ($refCarryStream.Length -eq 0) { break }
+                        # Feed the final unterminated line through the same validation and projection.
+                        $refBuffer[0] = 0x0A
+                        $refBytesRead = 1
+                    }
                     $segmentStart = 0
                     for ($byteIndex = 0; $byteIndex -lt $refBytesRead; $byteIndex++) {
                         if ($refBuffer[$byteIndex] -ne 0x0A) { continue }
@@ -8635,19 +8761,17 @@ function Invoke-ContentStoreNormalization {
                         # --- Inline ref processing (was the scriptblock body) ---
                         try {
                             $root = $document.RootElement
-                            $elements = $root.EnumerateArray()
-                            [void]$elements.MoveNext()
-                            [void]$elements.MoveNext()
-                            $deviceProfileIndexValue = $elements.Current.GetInt32()
-                            [void]$elements.MoveNext()
-                            $contentTemplateIndexValue = $elements.Current.GetInt32()
-                            [void]$elements.MoveNext()
-                            $firstSeenValue = if ($elements.Current.ValueKind -eq [System.Text.Json.JsonValueKind]::Null) { $null } else { $elements.Current.GetString() }
-                            [void]$elements.MoveNext()
-                            $lastSeenValue = if ($elements.Current.ValueKind -eq [System.Text.Json.JsonValueKind]::Null) { $null } else { $elements.Current.GetString() }
-
-                            if (($deviceProfileIndexValue -lt 0) -or ($deviceProfileIndexValue -ge $deviceProfileCount)) { continue }
-                            if (($contentTemplateIndexValue -lt 0) -or ($contentTemplateIndexValue -ge $contentTemplateCount)) { continue }
+                            if ($root.ValueKind -ne 'Array' -or $root.GetArrayLength() -ne 5 -or [string]::IsNullOrWhiteSpace($root[0].GetString())) {
+                                throw 'Invalid content reference shape or identity.'
+                            }
+                            $deviceProfileIndexValue = $root[1].GetInt32()
+                            $contentTemplateIndexValue = $root[2].GetInt32()
+                            if ($deviceProfileIndexValue -lt 0 -or $deviceProfileIndexValue -ge $deviceProfileCount -or
+                                $contentTemplateIndexValue -lt 0 -or $contentTemplateIndexValue -ge $contentTemplateCount) {
+                                throw 'Content reference index outside dictionary bounds.'
+                            }
+                            $firstSeenValue = $root[3].GetString()
+                            $lastSeenValue = $root[4].GetString()
                             if (-not $deviceOnboardedFlags[$deviceProfileIndexValue]) { continue }
 
                             $processedCountRef.Value++
@@ -8764,135 +8888,6 @@ function Invoke-ContentStoreNormalization {
 
                     $remainingLength = $refBytesRead - $segmentStart
                     if ($remainingLength -gt 0) { $refCarryStream.Write($refBuffer, $segmentStart, $remainingLength) }
-                }
-
-                # Process final carry bytes
-                if ($refCarryStream.Length -gt 0) {
-                    $lineBytes = $refCarryStream.ToArray()
-                    $lineLength = $lineBytes.Length
-                    if ($lineLength -gt 0 -and $lineBytes[$lineLength - 1] -eq 0x0D) { $lineLength-- }
-                    if ($lineLength -gt 0 -and (Test-Utf8BufferSegmentHasContent -Buffer $lineBytes -Offset 0 -Count $lineLength)) {
-                        $document = Read-JsonDocumentFromUtf8BufferSegment -Buffer $lineBytes -Offset 0 -Count $lineLength
-                        try {
-                            $root = $document.RootElement
-                            $elements = $root.EnumerateArray()
-                            [void]$elements.MoveNext()
-                            [void]$elements.MoveNext()
-                            $dpv = $elements.Current.GetInt32()
-                            [void]$elements.MoveNext()
-                            $ctv = $elements.Current.GetInt32()
-                            if (($dpv -ge 0) -and ($dpv -lt $deviceProfileCount) -and ($ctv -ge 0) -and ($ctv -lt $contentTemplateCount) -and $deviceOnboardedFlags[$dpv]) {
-                                [void]$elements.MoveNext()
-                                $fv = if ($elements.Current.ValueKind -eq [System.Text.Json.JsonValueKind]::Null) { $null } else { $elements.Current.GetString() }
-                                [void]$elements.MoveNext()
-                                $lv = if ($elements.Current.ValueKind -eq [System.Text.Json.JsonValueKind]::Null) { $null } else { $elements.Current.GetString() }
-                                $processedCountRef.Value++
-
-                                $firstSeen = Get-NormalizationCachedYmdDate -Context $Context -DateValue $fv
-                                $lastSeen = Get-NormalizationCachedYmdDate -Context $Context -DateValue $lv
-
-                                if ($firstSeen -and $lastSeen -and [datetime]$firstSeen -gt [datetime]$lastSeen) {
-                                    $swappedSeenValue = $firstSeen
-                                    $firstSeen = $lastSeen
-                                    $lastSeen = $swappedSeenValue
-                                    $firstLastSwappedCountRef.Value++
-                                }
-
-                                if (-not $firstSeen) { $firstSeen = '' }
-                                if (-not $lastSeen) { $lastSeen = '' }
-
-                                $contentLookup = $contentLookupCache[$ctv]
-                                $usedVendorSet = $Context.UsedVendorMatchKeys
-                                if ($null -ne $usedVendorSet) {
-                                    $vendorMatchKey = [string]($contentLookup[$contentLookupVendorMatchKeyIndex] ?? '')
-                                    if (-not [string]::IsNullOrWhiteSpace($vendorMatchKey)) {
-                                        [void]$usedVendorSet.Add($vendorMatchKey)
-                                    }
-                                }
-                                $compactRecord[0] = $deviceLookupIndices[$dpv]
-                                $compactRecord[1] = $contentLookup[$contentLookupCveIndex]
-                                $compactRecord[2] = $contentLookup[$contentLookupSwIndex]
-                                $compactRecord[3] = $contentLookup[$contentLookupVersionIndex]
-                                $compactRecord[4] = Get-OrCreateIndex -value $firstSeen -list $lookups.dates -indexMap $dateIndex
-                                $compactRecord[5] = Get-OrCreateIndex -value $lastSeen -list $lookups.dates -indexMap $dateIndex
-                                $compactRecord[6] = $contentLookup[$contentLookupUpdateAvailableIndex]
-                                $compactRecord[7] = $contentLookup[$contentLookupUpdateIndex]
-                                $compactRecord[8] = $contentLookup[$contentLookupDiskPathIndex]
-                                $compactRecord[9] = $contentLookup[$contentLookupRegistryPathIndex]
-                                if ($hasInventoryIdentity) {
-                                    $compactRecord[10] = Resolve-NormalizedInventoryLookup `
-                                        -DeviceId ([string]$deviceProfiles[$dpv]) `
-                                        -SoftwareIdentityKey ([string]$contentLookup[$contentLookupSoftwareIdentityKeyIndex]) `
-                                        -Context $Context
-                                }
-                                else {
-                                    $compactRecord[10] = -1
-                                }
-
-                                if ($columnStates) {
-                                    for ($columnIndex = 0; $columnIndex -lt 11; $columnIndex++) {
-                                        $columnState = $columnStates[$columnIndex]
-                                        $columnValue = $compactRecord[$columnIndex]
-                                        $buffer = $columnState.Buffer
-
-                                        if ($columnState.HasValue) {
-                                            [void]$buffer.Append(',')
-                                        }
-                                        else {
-                                            $columnState.HasValue = $true
-                                        }
-
-                                        if ($null -eq $columnValue) {
-                                            [void]$buffer.Append('null')
-                                        }
-                                        elseif ($columnValue -is [System.Collections.IEnumerable] -and $columnValue -isnot [string]) {
-                                            [void]$buffer.Append('[')
-                                            $isFirstColumnValue = $true
-                                            foreach ($nestedValue in $columnValue) {
-                                                if ($isFirstColumnValue) {
-                                                    $isFirstColumnValue = $false
-                                                }
-                                                else {
-                                                    [void]$buffer.Append(',')
-                                                }
-
-                                                if ($null -eq $nestedValue) {
-                                                    [void]$buffer.Append('null')
-                                                }
-                                                else {
-                                                    [void]$buffer.Append([string]$nestedValue)
-                                                }
-                                            }
-                                            [void]$buffer.Append(']')
-                                        }
-                                        else {
-                                            [void]$buffer.Append([string]$columnValue)
-                                        }
-
-                                        if ($buffer.Length -ge 131072) {
-                                            $columnState.StreamWriter.Write($buffer.ToString())
-                                            [void]$buffer.Clear()
-                                        }
-                                    }
-                                }
-                                else {
-                                    Write-CompactVulnRecordJson -Writer $jsonWriter -Record $compactRecord
-                                }
-
-                                Invoke-NormalizationProgressCallback -State $NormalizationProgressState -Count $processedCountRef.Value -Context $Context -Callback $NormalizationProgressCallback
-
-                                if (($processedCountRef.Value % 50000) -eq 0) {
-                                    Write-Information ("  Processed {0} onboarded vulnerability record(s)..." -f $processedCountRef.Value) -InformationAction Continue
-                                }
-
-                                if (($processedCountRef.Value % 100000) -eq 0) {
-                                    Sync-NormalizedVulnWriter -WriterState $writerState
-                                    Invoke-FullGarbageCollection
-                                }
-                            }
-                        }
-                        finally { $document.Dispose() }
-                    }
                 }
             }
             finally {
@@ -9510,13 +9505,13 @@ function Merge-VulnObservedWindowSequence {
         [scriptblock]$GetWindow,
 
         [Parameter(Mandatory = $true)]
+        [scriptblock]$GetTieKey,
+
+        [Parameter(Mandatory = $true)]
         [scriptblock]$CreateItem,
 
         [Parameter(Mandatory = $true)]
         [scriptblock]$CreateMergedItem,
-
-        [Parameter(Mandatory = $true)]
-        [scriptblock]$FinalizeItem,
 
         [Parameter(Mandatory = $false)]
         [ValidateRange(0, 30)]
@@ -9534,31 +9529,39 @@ function Merge-VulnObservedWindowSequence {
         return @($singleItemList)
     }
 
+    # Sort normalized bounds so reversed timestamps cannot split a connected interval.
+    $observations = @(foreach ($item in $itemArray) {
+        $window = & $GetWindow $item
+        [PSCustomObject]@{ Item = $item; Window = $window }
+    })
+    $observations = @($observations | Sort-Object { $_.Window.FirstSeenTimestamp }, { $_.Window.LastSeenTimestamp })
     $mergedItems = [System.Collections.Generic.List[object]]::new()
-    $current = & $CreateItem $itemArray[0]
-    $currentWindow = & $GetWindow $current
+    $winner = $observations[0]
+    $currentWindow = $winner.Window
 
-    for ($index = 1; $index -lt $itemArray.Count; $index++) {
-        $candidate = $itemArray[$index]
-        $candidateWindow = & $GetWindow $candidate
-
+    for ($index = 1; $index -lt $observations.Count; $index++) {
+        $candidate = $observations[$index]
+        $candidateWindow = $candidate.Window
         if (Test-VulnObservedWindowMergeable -CurrentWindow $currentWindow -CandidateWindow $candidateWindow -AllowedGapDays $AllowedGapDays) {
-            $mergedFirstSeen = Get-MinVulnDate -Primary $currentWindow.FirstSeenTimestamp -Secondary $candidateWindow.FirstSeenTimestamp
-            $mergedLastSeen = Get-MaxVulnDate -Primary $currentWindow.LastSeenTimestamp -Secondary $candidateWindow.LastSeenTimestamp
-            $current = & $CreateMergedItem $candidate $mergedFirstSeen $mergedLastSeen
+            # Rank original evidence by last day, then first day. Exact ties use
+            # ordinal update ID and stable content/device digests, never source order.
+            $rank = [string]::CompareOrdinal($candidateWindow.LastSeenTimestamp, $winner.Window.LastSeenTimestamp)
+            if ($rank -eq 0) { $rank = [string]::CompareOrdinal($candidateWindow.FirstSeenTimestamp, $winner.Window.FirstSeenTimestamp) }
+            if ($rank -eq 0) { $rank = [string]::CompareOrdinal((& $GetTieKey $candidate.Item), (& $GetTieKey $winner.Item)) }
+            if ($rank -gt 0) { $winner = $candidate }
             $currentWindow = [PSCustomObject]@{
-                FirstSeenTimestamp = $mergedFirstSeen
-                LastSeenTimestamp = $mergedLastSeen
+                FirstSeenTimestamp = $currentWindow.FirstSeenTimestamp
+                LastSeenTimestamp = $winner.Window.LastSeenTimestamp
             }
             continue
         }
 
-        $mergedItems.Add((& $FinalizeItem $current $currentWindow))
-        $current = & $CreateItem $candidate
+        $mergedItems.Add((& $CreateMergedItem $winner.Item $currentWindow.FirstSeenTimestamp $currentWindow.LastSeenTimestamp))
+        $winner = $candidate
         $currentWindow = $candidateWindow
     }
 
-    $mergedItems.Add((& $FinalizeItem $current $currentWindow))
+    $mergedItems.Add((& $CreateMergedItem $winner.Item $currentWindow.FirstSeenTimestamp $currentWindow.LastSeenTimestamp))
     return @($mergedItems)
 }
 
@@ -9592,7 +9595,7 @@ function Merge-VulnObservedWindowRows {
 
     $mergedRows = [System.Collections.Generic.List[object]]::new()
     foreach ($identityKey in @($rowsByIdentity.Keys | Sort-Object)) {
-        $items = @($rowsByIdentity[$identityKey] | Sort-Object FirstSeenTimestamp, LastSeenTimestamp)
+        $items = @($rowsByIdentity[$identityKey])
         if ($items.Count -eq 0) { continue }
 
         foreach ($mergedRow in @(Merge-VulnObservedWindowSequence `
@@ -9604,6 +9607,14 @@ function Merge-VulnObservedWindowRows {
                         -FirstSeenValue (Get-VulnPropertyValue -InputObject $item -Name 'FirstSeenTimestamp') `
                         -LastSeenValue (Get-VulnPropertyValue -InputObject $item -Name 'LastSeenTimestamp')
                 } `
+                -GetTieKey {
+                    param($item)
+                    $template = ConvertTo-VulnContentTemplate -Row $item
+                    $device = ConvertTo-VulnDeviceProfileTemplate -Row $item
+                    $templateHash = [Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $template -Compress -Depth 20)))
+                    $deviceHash = [Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $device -Compress -Depth 20)))
+                    $template.rid + [char]0 + [Convert]::ToHexString($templateHash) + [Convert]::ToHexString($deviceHash)
+                } `
                 -CreateItem {
                     param($item)
                     Copy-VulnRecord -Record $item
@@ -9614,10 +9625,6 @@ function Merge-VulnObservedWindowRows {
                     $merged.FirstSeenTimestamp = $firstSeenTimestamp
                     $merged.LastSeenTimestamp = $lastSeenTimestamp
                     $merged
-                } `
-                -FinalizeItem {
-                    param($item)
-                    $item
                 })) {
             $mergedRows.Add($mergedRow)
         }
@@ -9671,8 +9678,8 @@ function Write-MergedVulnObservedWindowRows {
             $sourceRowCount++
 
             $identityKey = Get-VulnObservedWindowIdentityKey -Row $row
-            $hash = [uint32]([int64]$identityKey.GetHashCode() -band 0xFFFFFFFFL)
-            $bucket = [int]($hash % [uint32]$PartitionCount)
+            $digest = [Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($identityKey.ToUpperInvariant()))
+            $bucket = [int]$digest[0] % $PartitionCount
 
             if ($null -eq $partitionWriters[$bucket]) {
                 $partPath = Join-Path $partitionDir "p$bucket.ndjson"
@@ -9698,18 +9705,18 @@ function Write-MergedVulnObservedWindowRows {
             $partPath = Join-Path $partitionDir "p$bucket.ndjson"
             if (-not (Test-Path -LiteralPath $partPath -PathType Leaf)) { continue }
 
-            $rowsByIdentity = @{}
+            $rowsByIdentity = [ordered]@{}
             foreach ($line in [System.IO.File]::ReadLines($partPath, [System.Text.UTF8Encoding]::new($false))) {
                 if ([string]::IsNullOrWhiteSpace($line)) { continue }
                 $row = $line | ConvertFrom-Json
                 $identityKey = Get-VulnObservedWindowIdentityKey -Row $row
-                if (-not $rowsByIdentity.ContainsKey($identityKey)) {
+                if (-not $rowsByIdentity.Contains($identityKey)) {
                     $rowsByIdentity[$identityKey] = [System.Collections.Generic.List[object]]::new()
                 }
                 $rowsByIdentity[$identityKey].Add($row)
             }
 
-            foreach ($identityKey in @($rowsByIdentity.Keys)) {
+            foreach ($identityKey in @($rowsByIdentity.psbase.Keys)) {
                 foreach ($mergedRow in @(Merge-VulnObservedWindowRows -Rows @($rowsByIdentity[$identityKey]) -AllowedGapDays $AllowedGapDays)) {
                     $mergedRowCount++
                     $mergedRow
@@ -9853,6 +9860,10 @@ function ConvertTo-NormalizedData {
         [Parameter(Mandatory = $false)]
         [switch]$DirectMergeDeviceLookup,
 
+        # Local generation caches reusable columns whenever the in-process contract allows them.
+        [Parameter(Mandatory = $false)]
+        [switch]$PreferVulnColumns,
+
         # Opts out of the default compiled normalizer and forces the legacy in-process streaming normalizer when the content cardinality allows it.
         [Parameter(Mandatory = $false)]
         [switch]$DisableCompiledContentNormalization
@@ -9871,7 +9882,11 @@ function ConvertTo-NormalizedData {
         $compiledPayloadSupported = $false
     }
     $executionPlan = Get-NormalizationExecutionPlan -Path $DataPath -CompiledPayloadSupported:$compiledPayloadSupported
-    if ($executionPlan.ContentNormalizationMode -eq 'compiled-bounded-standard-payload') {
+    if ($PreferVulnColumns -and $executionPlan.CompiledPayloadContract -ne 'high-cardinality-compact') {
+        $PayloadOutputPath = $null
+        $ConsumeLookupsOnPayloadClose = $false
+    }
+    elseif ($executionPlan.ContentNormalizationMode -eq 'compiled-bounded-standard-payload') {
         if ([string]::IsNullOrWhiteSpace($PayloadOutputPath) -or -not $ConsumeLookupsOnPayloadClose) { throw 'Compiled bounded content normalization requires direct payload output and lookup consumption.' }
         if ($DirectMergeDeviceLookup) { throw 'Experimental direct-merge device lookup requires in-process normalization; high-cardinality content requires a preloaded machine lookup.' }
         if ($DisableCompiledContentNormalization) { throw 'Compiled content normalization cannot be disabled for high-cardinality content.' }
@@ -9975,7 +9990,18 @@ function ConvertTo-NormalizedData {
         else {
             Write-Information '  Content-store detected; using fast path (no merge).' -InformationAction Continue
         }
-        $rawNormalizationResult = Invoke-ContentStoreNormalization -DataPath $DataPath -VulnOutputPath $VulnOutputPath -VulnColumnDirectoryPath $VulnColumnDirectoryPath -Context $context -Machines $Machines -AdvancedHuntingData $AdvancedHuntingData -AdvancedHuntingDeviceUsers $AdvancedHuntingDeviceUsers -AdvancedHuntingInventoryData $AdvancedHuntingInventoryData -NvdCveData $NvdCveData -MergedRefPaths $mergedRefPaths -NormalizationProgressState $normalizationProgressState -NormalizationProgressCallback $NormalizationProgressCallback -PayloadOutputPath $PayloadOutputPath -ConsumeLookupsOnPayloadClose:$consumeLookups -DirectMergeDeviceLookup:$DirectMergeDeviceLookup
+        # Closing a streaming writer finalizes even a partial payload. Publish only after validation.
+        $pendingPayload = if ($PayloadOutputPath) { "$PayloadOutputPath.$([guid]::NewGuid().ToString('N')).tmp.gz" }
+        try {
+            $rawNormalizationResult = Invoke-ContentStoreNormalization -DataPath $DataPath -VulnOutputPath $VulnOutputPath -VulnColumnDirectoryPath $VulnColumnDirectoryPath -Context $context -Machines $Machines -AdvancedHuntingData $AdvancedHuntingData -AdvancedHuntingDeviceUsers $AdvancedHuntingDeviceUsers -AdvancedHuntingInventoryData $AdvancedHuntingInventoryData -NvdCveData $NvdCveData -MergedRefPaths $mergedRefPaths -NormalizationProgressState $normalizationProgressState -NormalizationProgressCallback $NormalizationProgressCallback -PayloadOutputPath $pendingPayload -ConsumeLookupsOnPayloadClose:$consumeLookups -DirectMergeDeviceLookup:$DirectMergeDeviceLookup
+            if ($pendingPayload) {
+                [IO.File]::Move($pendingPayload, $PayloadOutputPath, $true)
+                $rawNormalizationResult.PayloadPath = $PayloadOutputPath
+            }
+        }
+        finally {
+            if ($pendingPayload) { [IO.File]::Delete($pendingPayload) }
+        }
         $processedCount = [int]$rawNormalizationResult.ProcessedCount
         $firstLastSwappedCount = [int]$rawNormalizationResult.FirstLastSwappedCount
         $hasNoTags = ($rawNormalizationResult.HasNoTags -eq $true)

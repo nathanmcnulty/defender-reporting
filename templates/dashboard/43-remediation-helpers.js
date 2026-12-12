@@ -124,7 +124,7 @@ function getRemediationDescriptorObservationKey(descriptor) {
         || 'Not Specified';
 }
 
-function observeRemediationDescriptor(target, descriptor) {
+function observeRemediationDescriptor(target, descriptor, count = 1) {
     if (!target || !descriptor) {
         return;
     }
@@ -139,12 +139,12 @@ function observeRemediationDescriptor(target, descriptor) {
     if (!existing) {
         target.descriptorObservationMap.set(observationKey, {
             descriptor: descriptor,
-            count: 1
+            count
         });
         return;
     }
 
-    existing.count++;
+    existing.count += count;
     if (shouldPreferRemediationDescriptor(descriptor, existing.descriptor)) {
         existing.descriptor = descriptor;
     }
@@ -365,21 +365,6 @@ function mergeRemediationDetailsBuckets(target, source) {
     }
 }
 
-function mergeImpactRemediationBuckets(target, source) {
-    mergeDescriptorObservationMaps(target.descriptorObservationMap, source.descriptorObservationMap);
-    mergeRemediationUpdateEntryMaps(target.updateEntryMap, source.updateEntryMap);
-    source.devices.forEach(device => target.devices.add(device));
-    if (source.cveIds instanceof Set) {
-        source.cveIds.forEach(cveId => target.cveIds.add(cveId));
-    }
-    if (Array.isArray(source.vulnerabilities) && Array.isArray(target.vulnerabilities)) {
-        target.vulnerabilities.push(...source.vulnerabilities);
-    }
-    if (shouldPreferRemediationDescriptor(source.remediationDescriptor, target.remediationDescriptor)) {
-        target.remediationDescriptor = source.remediationDescriptor;
-    }
-}
-
 function mergeDevicesByRemediationBuckets(target, source) {
     mergeDescriptorObservationMaps(target.descriptorObservationMap, source.descriptorObservationMap);
     mergeRemediationUpdateEntryMaps(target.updateEntryMap, source.updateEntryMap);
@@ -399,9 +384,13 @@ function mergeDevicesByRemediationBuckets(target, source) {
 function mergeDeviceRemediationBuckets(target, source) {
     mergeDescriptorObservationMaps(target.descriptorObservationMap, source.descriptorObservationMap);
     mergeRemediationUpdateEntryMaps(target.updateEntryMap, source.updateEntryMap);
-    source.cves.forEach(cveId => target.cves.add(cveId));
-    mergeRemediationDetailMaps(target.cveDetails, source.cveDetails);
-    target.publishedDates.push(...source.publishedDates);
+    source.severityByCve.forEach((severity, cve) => {
+        const prior = target.severityByCve.get(cve);
+        if (!target.severityByCve.has(cve) || ((prior == null || prior === '') && severity !== undefined)) {
+            target.severityByCve.set(cve, severity);
+        }
+    });
+    if (source.mostRecentDate > target.mostRecentDate) target.mostRecentDate = source.mostRecentDate;
     if (shouldPreferRemediationDescriptor(source.remediationDescriptor, target.remediationDescriptor)) {
         target.remediationDescriptor = source.remediationDescriptor;
     }

@@ -76,12 +76,32 @@ async function assertSnapshotAndEmptyPdf() {
     document.querySelector = selector => selector === '.container' ? main : null;
     document.createElement = () => createStubElement();
     let pendingCapture;
-    const dashboard = loadDashboardHarness(`module.exports = { exportTableBasedReportToPdf, exportCardBasedReportToPdf };`, {
+    const dashboard = loadDashboardHarness(`
+module.exports = { exportTableBasedReportToPdf, exportCardBasedReportToPdf, setCardData() {
+    const publications = new Map([['CVE-2025-12345', {
+        cveId: 'CVE-2025-12345', publishedDate: '2025-12-20', severityLevel: 'High'
+    }]]);
+    const updates = ['KB000001', 'KB000002'].map(referenceText => ({ referenceText }));
+    devicesByRemediationAllData = [{
+        title: 'Synthetic remediation', osPlatform: 'Windows 11',
+        cveDetails: publications, updateEntries: updates,
+        cveCount: 1, deviceCount: 2, devices: new Map([
+            ['b', { DeviceName: 'Zulu' }], ['a', { DeviceName: 'Alpha' }]
+        ])
+    }];
+    remediationsByDeviceAllData = [{
+        deviceName: 'Synthetic device', ipAddress: '10.0.0.10', rbacGroupName: 'Servers',
+        machineTags: ['Prod'], remediationCount: 1, cveCount: 1,
+        remediations: new Map([['r', { title: 'Synthetic remediation', updateEntries: updates,
+            severities: { High: 1 }, cveCount: 1, mostRecentDate: '2025-12-20' }]])
+    }];
+    return () => { devicesByRemediationAllData = []; remediationsByDeviceAllData = []; };
+} };`, {
         document,
         html2canvas: () => new Promise(resolve => { pendingCapture = resolve; })
     });
     const definitions = [];
-    for (const [report, columns] of [['active-vulnerabilities', 8], ['remediation-activity', 6], ['impact-analysis', 6]]) {
+    for (const [report, columns] of [['active-vulnerabilities', 8], ['remediation-activity', 6], ['impact-analysis', 7]]) {
         const original = tableSection(columns, 'No matching results.', true);
         document.elements.set(`${report}-section`, original);
         const pending = dashboard.exportTableBasedReportToPdf(report, report);
@@ -104,24 +124,20 @@ async function assertSnapshotAndEmptyPdf() {
         definitions.push(result);
     }
     for (const report of ['devices-by-remediation', 'remediations-by-device']) {
-        const metadata = ['Platform: Windows 11', 'Published: 2025-12-20', 'Patch: KB000001', 'Patch: KB000002',
-            'Update: legacy-reference-1', 'Update: legacy-reference-2'];
-        if (report === 'remediations-by-device') metadata.push('IP: 10.0.0.10', 'Group: Servers', 'Tags: Prod');
-        const badges = metadata.map(text => element(text));
-        const card = element('', {
-            '.remediation-card-header h3': element('Synthetic remediation'),
-            '.cve-details': element('', { '.stat-badge': badges })
-        });
-        document.elements.set(`${report}-section`, element('', {
-            '.remediation-cards-container': element('', { '.remediation-card': [card] })
-        }));
+        const clearData = dashboard.setCardData();
         const pending = dashboard.exportCardBasedReportToPdf(report, report);
-        badges.forEach(badge => { badge.textContent = 'Patch: asynchronous replacement'; });
+        clearData();
         pendingCapture({ toDataURL: () => png });
         const result = await pending;
         const text = result.content.filter(item => typeof item.text === 'string').map(item => item.text).join('\n');
-        for (const badge of metadata) assert.ok(text.includes(badge), `${report} dropped visible card metadata: ${badge}`);
-        assert.ok(!text.includes('asynchronous replacement'), 'Card badges must come from the captured report snapshot.');
+        const table = result.content.find(item => item.table).table;
+        if (report === 'devices-by-remediation') {
+            for (const metadata of ['Platform: Windows 11', 'Published: 2025-12-20', 'Patch: KB000001', 'Patch: KB000002']) assert.ok(text.includes(metadata));
+            assert.deepStrictEqual(Array.from(table.body.slice(1), row => row[0].text), ['Alpha', 'Zulu']);
+        } else {
+            for (const metadata of ['IP: 10.0.0.10', 'Group: Servers', 'Tags: Prod']) assert.ok(text.includes(metadata));
+            assert.strictEqual(table.body[1][1].text, 'KB000001, KB000002');
+        }
         definitions.push(result);
     }
     // Pin library hashes in the invocation receipt; CI can supply its existing cache.
@@ -129,10 +145,16 @@ async function assertSnapshotAndEmptyPdf() {
     const fonts = process.env.PDFMAKE_TEST_FONTS;
     assert.strictEqual(Boolean(library), Boolean(fonts), 'supply both real pdfmake and font paths');
     if (library) {
-        assert.strictEqual(crypto.createHash('sha256').update(fs.readFileSync(library)).digest('hex'),
-            '2cbaf08351e7fdbcd657e3a81f11430d7a89357ba8f02da6dd0b54a0c29b785f', 'expected pinned pdfmake 0.2.7');
-        assert.strictEqual(crypto.createHash('sha256').update(fs.readFileSync(fonts)).digest('hex'),
-            '845bef69547f3aabfa0441ab2547f20c04efd82188bd794ebdf74157467e4315', 'expected pinned pdfmake fonts');
+        const librarySha256 = crypto.createHash('sha256').update(fs.readFileSync(library)).digest('hex');
+        const fontsSha256 = crypto.createHash('sha256').update(fs.readFileSync(fonts)).digest('hex');
+        const pinnedFontSha256ByLibrary = new Map([
+            // Previously captured fixture bytes.
+            ['2cbaf08351e7fdbcd657e3a81f11430d7a89357ba8f02da6dd0b54a0c29b785f', '845bef69547f3aabfa0441ab2547f20c04efd82188bd794ebdf74157467e4315'],
+            // The pdfmake.min.js and vfs_fonts.min.js 0.2.7 CDN pair used by the dashboard generator.
+            ['21af5bb8ba1561f9f99d4125aa6d3cd08fa6d2351eaf4ec8d1097e69ecc00828', '013e0685371286f9d55a5c5e732c20e263736e999efd1a555bcbe451814941bc']
+        ]);
+        assert.ok(pinnedFontSha256ByLibrary.has(librarySha256), 'expected pinned pdfmake 0.2.7');
+        assert.strictEqual(fontsSha256, pinnedFontSha256ByLibrary.get(librarySha256), 'expected the corresponding pinned pdfmake fonts');
         const pdfmake = require(require('path').resolve(library));
         pdfmake.vfs = require(require('path').resolve(fonts)).pdfMake.vfs;
         for (const definition of definitions) {
@@ -146,7 +168,7 @@ async function assertSnapshotAndEmptyPdf() {
 }
 
 async function assertCapturedRemediationMode() {
-    for (const report of ['devices-by-remediation', 'remediations-by-device', 'active-vulnerabilities']) {
+    for (const report of ['devices-by-remediation', 'remediations-by-device', 'active-vulnerabilities', 'remediation-activity']) {
         for (const mode of ['snapshot', 'range']) for (const hasWindow of [true, false]) {
             const document = createDocumentStub();
             const button = createStubElement();
@@ -169,7 +191,7 @@ loadPdfLibraries = async () => {
     remediationReportMode = ${JSON.stringify(mode === 'snapshot' ? 'range' : 'snapshot')};
     filterState.startDate = '2099-01-01'; filterState.endDate = '2099-01-02';
 };
-ensurePdfReportDataReady = expandReportForPdf = restoreReportState = () => {};
+ensurePdfReportDataReady = () => {};
 maybeConfirmLargePdfExport = async () => true;
 capturePdfReportSnapshot = () => ({});
 exportCardBasedReportToPdf = exportTableBasedReportToPdf = async () => ({ content: [] });
@@ -186,8 +208,16 @@ module.exports = { exportToPDF, originalSummary };
             });
             await dashboard.exportToPDF();
             assert.ok(definition, 'Mode disclosure export must reach document generation.');
-            const modeLine = definition.content.find(item => item.text?.[0]?.text === 'Include resolved vulnerabilities: ');
-            if (report === 'active-vulnerabilities') {
+            const modeLine = definition.content.find(item => item.text?.[0]?.text === 'Include historical findings: ');
+            const evidenceNote = definition.content.find(item => typeof item.text === 'string'
+                && item.text.startsWith('Resolution is inferred'));
+            if (report === 'remediation-activity') {
+                assert.match(evidenceNote.text, /last vulnerable observation date/);
+                assert.match(evidenceNote.text, /30 days and is excluded from inferred resolutions/);
+            } else {
+                assert.strictEqual(evidenceNote, undefined);
+            }
+            if (report === 'active-vulnerabilities' || report === 'remediation-activity') {
                 assert.strictEqual(modeLine, undefined, 'A device-report mode must not be attached to unrelated reports.');
                 continue;
             }
@@ -195,7 +225,7 @@ module.exports = { exportToPDF, originalSummary };
             assert.ok(definition.content.some(item => item.text === dashboard.originalSummary), 'PDF must reuse the captured UI scope explanation.');
             assert.ok(!JSON.stringify(definition).includes('2099'), 'Asynchronous mode/date mutation must not change the scope labels.');
             if (!hasWindow) assert.ok(dashboard.originalSummary.includes('No date range is selected') && dashboard.originalSummary.includes('2026-01-02'));
-            else if (mode === 'snapshot') assert.ok(dashboard.originalSummary.includes('Resolved items from earlier in the range are excluded'));
+            else if (mode === 'snapshot') assert.ok(dashboard.originalSummary.includes('Findings no longer treated as open on that date are excluded'));
             else assert.ok(dashboard.originalSummary.includes('Including vulnerabilities observed from 2026-01-01 through 2026-01-02'));
         }
     }
@@ -268,7 +298,7 @@ module.exports = { exportToPDF, selectReportById, handleClearAllFilters, setDate
             } }
         });
         await dashboard.exportToPDF();
-        assert.ok(boundaryCount >= 5, 'libraries, confirmation, expansion, capture and download are exercised');
+        assert.ok(boundaryCount >= 4, 'confirmation, libraries, capture and download are exercised');
         assert.ok(captured.content.some(item => item.text?.[0]?.text === 'Groups: ' && item.text[1].text === 'Original group'));
         assert.strictEqual(dashboard.locked(), false);
         assert.strictEqual(attributes.has('inert'), false);
@@ -315,9 +345,18 @@ module.exports = { handleReportChange, handleExportPdfClick, exportToPDF, lockDa
     document.elements.set('active-vulnerabilities-section', element('', { '.chart-container canvas': chartCanvas }));
     // Canvas clone is irrelevant to the copied chart image; emulate DOM cloneNode.
     chartCanvas.cloneNode = () => element();
-    const snapshotHarness = loadDashboardHarness('module.exports = { capturePdfReportSnapshot };', {
+    const snapshotHarness = loadDashboardHarness(`
+        module.exports = { capturePdfReportSnapshot, dates(startDate, endDate) {
+            filterState = finalizeFilterState({startDate, endDate});
+        } };`, {
         document, Chart: { getChart: () => ({ stop() { events.push('stop'); }, update(mode) { events.push(mode); } }) }
     });
+    for (const bounds of [['', ''], ['2026-09-15', ''], ['', '2026-09-17']]) {
+        snapshotHarness.dates(...bounds);
+        assert.strictEqual(snapshotHarness.capturePdfReportSnapshot('active-vulnerabilities').chartImage, null);
+    }
+    assert.deepStrictEqual(events, [], 'Incomplete ranges never touch the previous chart');
+    snapshotHarness.dates('2026-09-15', '2026-09-17');
     const snapshot = snapshotHarness.capturePdfReportSnapshot('active-vulnerabilities');
     assert.strictEqual(snapshot.chartImage, png);
     assert.deepStrictEqual(events, ['stop', 'none', 'image'], 'chart final data must paint before snapshot');

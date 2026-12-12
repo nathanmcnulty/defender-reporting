@@ -147,7 +147,11 @@ async function loadData() {
             const parsedMeta = JSON.parse(metaElement.textContent);
             dataQualityMeta = {
                 firstLastSwapped: Number(parsedMeta.firstLastSwapped || 0),
-                generatedOnUtc: parsedMeta.generatedOnUtc || null
+                generatedOnUtc: typeof parsedMeta.generatedOnUtc === 'string' ? parsedMeta.generatedOnUtc : null,
+                vulnerabilitySnapshotDate: isReportingDate(parsedMeta.vulnerabilitySnapshotDate)
+                    ? parsedMeta.vulnerabilitySnapshotDate : '',
+                collection: typeof parsedMeta.collection === 'string' ? parsedMeta.collection : '',
+                advancedHuntingRefresh: typeof parsedMeta.advancedHuntingRefresh === 'string' ? parsedMeta.advancedHuntingRefresh : ''
             };
         }
     } catch (err) {
@@ -436,6 +440,8 @@ async function denormalizeAllVulns(options = {}) {
     const qualityDeviceKeys = new Set();
     const qualityCveIds = new Set();
     let _maxLatestActivity = '';
+    let maxVulnerabilityDate = '';
+    let maxMachineDate = '';
 
     for (let i = 0; i < rawCount; i++) {
         let devIdx, cveIdx, swIdx, verIdx, fsIdx, lsIdx, updIdx, invIdx;
@@ -469,8 +475,11 @@ async function denormalizeAllVulns(options = {}) {
         const latestActivity = (!machineLastSeen) ? lastSeen
             : (!lastSeen) ? machineLastSeen
             : (machineLastSeen > lastSeen ? machineLastSeen : lastSeen);
-        const hasPatchEvidence = !!(lastSeen && latestActivity && latestActivity > lastSeen);
+        const inferredResolution = !!(lastSeen && latestActivity && latestActivity > lastSeen);
         if (latestActivity > _maxLatestActivity) _maxLatestActivity = latestActivity;
+        if (lastSeen > maxVulnerabilityDate && isReportingDate(lastSeen)) maxVulnerabilityDate = lastSeen;
+        if (machineLastSeen > maxMachineDate && isReportingDate(machineLastSeen)) maxMachineDate = machineLastSeen;
+        if (machineLastSeen) qualitySummary.rowsWithMachineActivity++;
         let effectiveOpenEndDate = '';
         if (lastSeen) {
             if (latestActivity > lastSeen) {
@@ -529,9 +538,9 @@ async function denormalizeAllVulns(options = {}) {
             // Derived fields (inlined, using pre-computed device values)
             _machineLastSeenDate: machineLastSeen,
             _latestActivityDate: latestActivity,
-            _hasPatchEvidence: hasPatchEvidence,
+            _hasPatchEvidence: inferredResolution, // Legacy expanded-cache field name.
             _effectiveOpenEndDate: effectiveOpenEndDate,
-            _remediationDate: hasPatchEvidence ? lastSeen : '',
+            _remediationDate: inferredResolution ? lastSeen : '',
             _remediationString: getRemediationStrCached(updIdx, cve.bt),
             _deviceFilterKey: device._deviceFilterKey,
             _deviceSearchText: device._deviceSearchText,
@@ -587,6 +596,8 @@ async function denormalizeAllVulns(options = {}) {
     qualitySummary.uniqueCves = qualityCveIds.size;
     dataQualitySummary = qualitySummary;
     mostRecentLastSeenDate = _maxLatestActivity;
+    latestVulnerabilityObservationDate = maxVulnerabilityDate;
+    latestMachineActivityDate = maxMachineDate;
     if (skippedInvalidRows > 0) {
         console.warn('Skipped', skippedInvalidRows, 'vulnerability records with missing lookup references during denormalization.');
     }
@@ -599,14 +610,7 @@ async function denormalizeAllVulns(options = {}) {
     logDebug('Denormalization complete in', elapsed, 'ms');
 }
 
-/**
- * Lazily resolve deferred detail properties on a vulnerability row.
- * Properties like DiskPaths, RegistryPaths, CveBatchUrl, etc. are only
- * needed for table/card/modal detail views (not for filtering or charts).
- * This avoids 1.5M array allocations during denormalization.
- * @param {Object} v - Vulnerability row object
- * @returns {Object} The same object, enriched with deferred properties
- */
+// Resolve descriptor fields without expanding per-row evidence.
 function materializeAggregateRow(v) {
     if (v._aggregateMat || v._mat || !rawVulns || !lookups || v._index == null) return v;
     const rec = getRawVulnRecord(v._index);
@@ -625,6 +629,32 @@ function materializeAggregateRow(v) {
     v.RecommendationReference = software.r;
     v._aggregateMat = true;
     return v;
+}
+
+// Card tooltips need CVE metadata once per bucket. Expanded worker/cache
+// rows already carry it and may have no corresponding compact record.
+function getDeferredCardCve(v) {
+    if (v._mat || !rawVulns || !lookups || v._index == null) return null;
+    const index = Array.isArray(rawVulns) ? rawVulns[v._index]?.[1] : rawVulns.c?.[v._index];
+    return getLookupRecord(lookups.cves, index);
+}
+
+// Decide modal layout before virtual rows render. Ignore unresolved indices
+// just as materializeRow does, without allocating arrays for offscreen rows.
+function hasDeferredEvidence(v) {
+    if (v._mat || !rawVulns || !lookups || v._index == null) return false;
+    const record = Array.isArray(rawVulns) ? rawVulns[v._index] : null;
+    const disk = record ? record[8] : rawVulns.dp?.[v._index];
+    const registry = record ? record[9] : rawVulns.rp?.[v._index];
+    return hasResolvedPath(disk, lookups.diskPaths) || hasResolvedPath(registry, lookups.regPaths);
+}
+
+function hasResolvedPath(indices, paths) {
+    if (!indices) return false;
+    for (let i = 0; i < indices.length; i++) {
+        if (getLookupValue(paths, indices[i]) != null) return true;
+    }
+    return false;
 }
 
 function materializeRow(v) {
@@ -726,10 +756,12 @@ async function denormalizeWithCaching() {
     let fingerprint = null;
 
     // For compressed data, try cache using a fingerprint of the raw compressed bytes
+    const summaryRows = dashboardPayloadSummary?.meta?.vulnCount;
     if (hasCompressed) {
         compressedFp = await computeCompressedFingerprint(pendingCompressedBytes);
         logDebug('Compressed fingerprint:', compressedFp);
-        const cached = await getCachedData(compressedFp);
+        const cacheEligible = !Number.isSafeInteger(summaryRows) || summaryRows < MAX_IDB_CACHE_ROWS;
+        const cached = cacheEligible ? await getCachedData(compressedFp) : null;
         if (cached && cached.data && cached.data.length > 0) {
             dashboardMetrics.counts.compressedCacheHits = (dashboardMetrics.counts.compressedCacheHits || 0) + 1;
             logDebug('Loaded', cached.data.length, 'records from IndexedDB cache (compressed fingerprint)');
@@ -753,9 +785,9 @@ async function denormalizeWithCaching() {
         }
     }
 
-    if (!hasCompressed) {
+    const rawCount = hasCompressed ? 0 : getRawVulnCount();
+    if (!hasCompressed && rawCount < MAX_IDB_CACHE_ROWS) {
         fingerprint = await computeDataFingerprint();
-        const rawCount = getRawVulnCount();
         logDebug('Data fingerprint:', fingerprint);
 
         // 1. Try IndexedDB cache
@@ -821,8 +853,7 @@ async function denormalizeWithCaching() {
     logDebug('Loaded lookups:', lookups ? Object.keys(lookups) : 'none');
     logDebug('Loaded', getRawVulnCount(), 'vulnerability records');
 
-    // 3. Cache the result (fire-and-forget) — skip for very large datasets
-    // IndexedDB structured clone fails with out-of-memory for 500K+ records
+    // Cache smaller payloads without blocking dashboard readiness.
     if (vulnerabilityData.length < MAX_IDB_CACHE_ROWS) {
         if (!fingerprint && !compressedFp) {
             fingerprint = await computeDataFingerprint();
@@ -831,6 +862,6 @@ async function denormalizeWithCaching() {
         logDebug('Data fingerprint:', cacheFingerprint);
         setCachedData(cacheFingerprint, vulnerabilityData);
     } else {
-        console.log('[perf] Skipping IndexedDB cache for', vulnerabilityData.length, 'records (too large for structured clone)');
+        console.log('[perf] Skipping IndexedDB cache for', vulnerabilityData.length, 'records (worker preferred for larger payloads)');
     }
 }

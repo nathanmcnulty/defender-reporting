@@ -87,6 +87,7 @@ $sharedHelperRegressionTests = @(
     @{ Name = 'Test-PublishVulnerabilityHistoryStoreAllowsExplicitDownloadedLegacyFilesAfterCutoff'; SuccessMessage = 'Explicit vulnerability snapshot import cutoff checks passed.' }
     @{ Name = 'Test-BulkSnapshotImportSmoke'; SuccessMessage = 'Bulk snapshot import smoke checks passed.' }
     @{ Name = 'Test-BulkSnapshotImportSingleSnapshot'; SuccessMessage = 'Single-snapshot vulnerability import checks passed.' }
+    @{ Name = 'Test-BulkSnapshotSelectedCleanup'; SuccessMessage = 'Selected multipart snapshot cleanup and retry checks passed.' }
     @{ Name = 'Test-BulkSnapshotImportMultipartSnapshot'; SuccessMessage = 'Multipart vulnerability import checks passed.' }
     @{ Name = 'Test-BulkSnapshotImportMergesIntoExistingCanonicalStore'; SuccessMessage = 'Existing-store vulnerability merge checks passed.' }
     @{ Name = 'Test-HttpRetryDelayHelperBehavior'; SuccessMessage = 'Retry delay helper checks passed.' }
@@ -124,6 +125,7 @@ $sharedHelperRegressionTests = @(
     @{ Name = 'Test-ConvertToNormalizedDataCanConsumeLookupsOnPayloadClose'; SuccessMessage = 'Consuming payload-close lookup checks passed.' }
     @{ Name = 'Test-ConvertToNormalizedDataContentStorePathDoesNotUseLegacyDictionaryReader'; SuccessMessage = 'Content-store streaming normalization checks passed.' }
     @{ Name = 'Test-RunbookBenchmarkOptimizationDefault'; SuccessMessage = 'Runbook benchmark optimization defaults, opt-outs and trial flag forwarding checks passed.' }
+    @{ Name = 'Test-RunbookBenchmarkJobOwnership'; SuccessMessage = 'Benchmark job correlation and termination checks passed.' }
     @{ Name = 'Test-BenchmarkPortableMemoryCountersRefresh'; SuccessMessage = 'Portable process memory refresh checks passed.' }
     @{ Name = 'Test-RunbookCompiledNormalizationDefaultAndOptOut'; SuccessMessage = 'Runbook compiled normalization default, opt-out and shared cache checks passed.' }
     @{ Name = 'Test-CompiledBoundedContentNormalizationRejectsIncompatibleMode'; SuccessMessage = 'Compiled normalization incompatible-mode guards passed.' }
@@ -150,6 +152,8 @@ $sharedHelperRegressionTests = @(
     @{ Name = 'Test-GetDashboardEmbeddedPayloadInspectionStreamsSelfContainedPayload'; SuccessMessage = 'Embedded payload inspection checks passed.' }
     @{ Name = 'Test-VulnDeviceProfileProjectionParity'; SuccessMessage = 'Complete collision-safe device profile projection checks passed.' }
     @{ Name = 'Test-LiveDashboardTenantBinding'; SuccessMessage = 'Offline owner demo tenant binding and private/local fallback checks passed.' }
+    @{ Name = 'Test-VulnContentRepairIntegrity'; SuccessMessage = 'Canonical history and sidecar repair integrity checks passed.' }
+    @{ Name = 'Test-VulnContentPublicationRetry'; SuccessMessage = 'Raw and content publication failure and retry checks passed.' }
     @{ Name = 'Test-VulnContentStoreRoundTrip'; SuccessMessage = 'Vulnerability content store round-trip checks passed.' }
     @{ Name = 'Test-ProceduralSyntheticDatasetGeneration'; SuccessMessage = 'Procedural synthetic generation and immutable overlay checks passed.' }
     @{ Name = 'Test-BulkSnapshotFreshImportProfilerParityAndGuards'; SuccessMessage = 'Fresh import profiler store parity, attribution, restoration and source guards passed.' }
@@ -201,6 +205,8 @@ $sharedHelperRegressionTests = @(
     @{ Name = 'Test-CompiledBoundedContentNormalizationDeduplicatesDeviceProfile'; SuccessMessage = 'Compiled bounded duplicate device-profile parity checks passed.' }
     @{ Name = 'Test-CompiledBoundedContentNormalizationKeyComparerParity'; SuccessMessage = 'Compiled bounded severity and inventory comparer parity checks passed.' }
     @{ Name = 'Test-CompiledBoundedContentNormalizationCveEnrichmentComparerParity'; SuccessMessage = 'Compiled CVE enrichment comparer parity checks passed.' }
+    @{ Name = 'Test-NormalizationNewestWindowEvidence'; SuccessMessage = 'Merged observation evidence checks passed.' }
+    @{ Name = 'Test-NormalizationRejectsInvalidContentReference'; SuccessMessage = 'Content reference validation passed.' }
     @{ Name = 'Test-CompiledBoundedContentNormalizationPipeDelimitedKeyParity'; SuccessMessage = 'Compiled pipe-delimited lookup key parity checks passed.' }
     @{ Name = 'Test-CompiledBoundedContentNormalizationRequiresStagedFragment'; SuccessMessage = 'Compiled required staged fragment checks passed.' }
     @{ Name = 'Test-CompiledBoundedContentNormalizationRawPayloadParity'; SuccessMessage = 'Compiled bounded raw payload parity checks passed.' }

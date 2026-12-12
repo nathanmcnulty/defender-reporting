@@ -150,6 +150,12 @@ body {
     color: var(--color-critical);
 }
 
+.scope-summary, .chart-summary, #emptyReport {
+    color: var(--color-text-secondary);
+    margin: var(--spacing-md) 0;
+    overflow-wrap: anywhere;
+}
+
 /* Stats Summary */
 .stats-summary {
     display: grid;
@@ -653,6 +659,60 @@ body {
 .pdf-exclude {
     display: block;
 }
+.review-workflow {
+    margin: 0.75rem 0;
+    padding: 0.75rem;
+    border: 1px solid #cbd5e1;
+    border-radius: 0.5rem;
+}
+
+.review-workflow summary {
+    cursor: pointer;
+    font-weight: 600;
+}
+
+.review-workflow-controls {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.6rem;
+    align-items: center;
+    margin: 0.6rem 0;
+}
+
+.review-workflow-controls input[type="number"] {
+    width: 5.5rem;
+}
+
+.review-workflow-controls button[aria-disabled="true"] {
+    opacity: 0.65;
+}
+
+.review-workflow-table {
+    overflow: auto;
+}
+
+.evidence-page-controls {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    align-items: center;
+    margin: 0.5rem 0;
+}
+
+.evidence-page-controls input {
+    width: 5rem;
+    font: inherit;
+}
+
+.evidence-page-controls button {
+    min-height: 2rem;
+    padding: 0.2rem 0.6rem;
+}
+
+.evidence-page-controls button[aria-disabled="true"] {
+    opacity: 0.65;
+}
+
 .pdf-export-active .pdf-exclude {
     display: none !important;
 }
@@ -927,6 +987,9 @@ body {
     overflow: hidden;
 }
 
+.report-mode-toolbar[hidden],
+#copyViewLinkButton[hidden],
+#resetEmptyReport[hidden],
 .report-selector-popover[hidden] {
     display: none;
 }
@@ -1162,6 +1225,25 @@ tbody tr:hover {
     font-style: italic;
 }
 
+.detail-button {
+    font: inherit;
+    color: var(--color-primary-dark);
+    background: transparent;
+    border: 0;
+    text-decoration: underline;
+    cursor: pointer;
+}
+
+.detail-button, .evidence-indicator {
+    min-width: 44px;
+    min-height: 32px;
+}
+
+button:focus-visible, input:focus-visible, .evidence-tooltip:focus-visible {
+    outline: 3px solid var(--color-primary-dark);
+    outline-offset: 2px;
+}
+
 /* Evidence Tooltip */
 .evidence-cell {
     position: relative;
@@ -1200,9 +1282,10 @@ tbody tr:hover {
     padding: var(--spacing-lg);
     box-shadow: var(--shadow-modal);
     z-index: 2000;
-    min-width: 300px;
-    max-width: var(--tooltip-max-width);
-    max-height: var(--tooltip-max-height);
+    min-width: min(300px, calc(100vw - 20px));
+    max-width: min(var(--tooltip-max-width), calc(100vw - 20px));
+    max-height: min(var(--tooltip-max-height), 40vh);
+    white-space: normal;
     overflow-y: auto;
     pointer-events: none;
     font-family: var(--font-family);
@@ -1893,12 +1976,10 @@ td.update-details-column .remediation-link {
 
 /* Device tooltip — dynamic sizing for machine info */
 .device-tooltip {
-    min-width: 280px;
-    max-width: 450px;
-    max-height: none;
-    overflow: visible;
+    min-width: min(280px, calc(100vw - 20px));
+    max-width: min(450px, calc(100vw - 20px));
+    overflow-wrap: anywhere;
     line-height: 1.6;
-    white-space: nowrap;
 }
 
 .device-tooltip .tooltip-label {

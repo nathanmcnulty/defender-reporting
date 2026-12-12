@@ -8,9 +8,8 @@ async function assertExportLifecycle() {
         [false, true].map(forceFull => ({ expanded, forceFull })));
     for (const report of reports) {
         for (const { expanded, forceFull } of expansionStates) {
-            for (const failure of ['preparation', 'libraries', 'confirmation', 'expansion', 'generation',
-                'filters', 'snapshot', 'createPdf', 'download', 'download-rejection', 'download-timeout', 'restoration', 'cancel', null]) {
-                if (expanded && failure === 'expansion' && report !== 'devices-by-remediation') continue;
+            for (const failure of ['preparation', 'libraries', 'confirmation', 'generation',
+                'filters', 'snapshot', 'createPdf', 'download', 'download-rejection', 'download-timeout', 'oversize', 'cancel', null]) {
                 const document = createDocumentStub();
                 const button = createStubElement({ textContent: 'Original export label' });
                 const progress = createStubElement({ remove() { this.removed = true; } });
@@ -32,7 +31,6 @@ async function assertExportLifecycle() {
                 });
                 const hooks = {
                     failure,
-                    phase: 'expansion',
                     statuses: [],
                     downloads: 0,
                     run(stage) { if (this.failure === stage) throw new Error(`Injected ${stage}`); }
@@ -44,13 +42,8 @@ forceFullDevicesByRemediationRows = ${forceFull};
 loadPdfLibraries = async () => testHooks.run('libraries');
 renderReport = () => testHooks.run('preparation');
 maybeConfirmLargePdfExport = async () => { testHooks.run('confirmation'); return testHooks.failure !== 'cancel'; };
-const originalRestore = restoreReportState;
-restoreReportState = (...args) => {
-    testHooks.phase = 'restoration';
-    originalRestore(...args);
-    testHooks.run('restoration');
-};
-renderRemediationTablePage = renderRemediationDetailsTablePage = renderImpactAnalysisTablePage = renderDevicesByRemediationTablePage = renderRemediationsByDeviceTablePage = () => testHooks.run(testHooks.phase);
+getPdfReportItemCount = () => testHooks.failure === 'oversize' ? PDF_MAX_REPORT_ITEMS + 1 : 0;
+renderRemediationTablePage = renderRemediationDetailsTablePage = renderImpactAnalysisTablePage = renderDevicesByRemediationTablePage = renderRemediationsByDeviceTablePage = () => { throw new Error('Unexpected expansion.'); };
 exportCardBasedReportToPdf = exportTableBasedReportToPdf = async () => { testHooks.run('generation'); return { content: [] }; };
 capturePdfReportSnapshot = () => { testHooks.run('snapshot'); return {}; };
 getExportFilterText = () => { testHooks.run('filters'); return 'All'; };
@@ -103,11 +96,11 @@ module.exports = {
                 assert.strictEqual(listeners.size, 0, 'capture handlers must be removed on every exit');
                 if (failure && failure !== 'cancel') {
                     assert.ok(hooks.statuses.some(status => status.kind === 'error'), `${failure}: failure must be visible.`);
+                    if (failure === 'oversize') assert.ok(hooks.statuses.some(status => status.message.includes('Narrow the date range')));
                 }
                 if (failure === null) assert.strictEqual(hooks.downloads, 1);
                 if (failure === 'cancel') assert.strictEqual(hooks.downloads, 0);
                 hooks.failure = null;
-                hooks.phase = 'expansion';
                 hooks.statuses.length = 0;
                 progress.removed = false;
                 const previousDownloads = hooks.downloads;

@@ -327,7 +327,7 @@ public static class BoundedContentNormalizer
                 {
                     var vendor = Value(item, "sv"); var name = Value(item, "sn"); var reference = Value(item, "rr");
                     var vendorIndex = Intern(vendor, vendors, vendorMap);
-                    var softwareKey = GetHashKey(vendor, name, reference);
+                    var softwareKey = GetFieldHashKey(vendor, name, reference);
                     int softwareIndex;
                     if (!softwareMap.TryGetValue(softwareKey, out softwareIndex)) {
                         softwareIndex = softwareCount++; softwareMap.Add(softwareKey, softwareIndex);
@@ -336,7 +336,7 @@ public static class BoundedContentNormalizer
                     }
 
                     var cveId = Value(item, "c"); var scoreText = inProcessCompatible ? CompatibleScoreKey(item) : Value(item, "sc"); var severity = Value(item, "sev"); var exploit = Value(item, "ex"); var url = ConvertCveUrl(Value(item, "bu")); var batch = Value(item, "bt");
-                    var cveKey = GetHashKey(cveId, scoreText, severity, exploit, url, batch);
+                    var cveKey = GetFieldHashKey(cveId, scoreText, severity, exploit, url, batch);
                     int cveIndex;
                     if (!cveMap.TryGetValue(cveKey, out cveIndex)) {
                         cveIndex = cveCount++; cveMap.Add(cveKey, cveIndex);
@@ -391,10 +391,16 @@ public static class BoundedContentNormalizer
                             using (var refDocument = JsonDocument.Parse(line))
                             {
                                 try {
-                                var values = refDocument.RootElement; if (values.ValueKind != JsonValueKind.Array || values.GetArrayLength() < 5) continue;
+                                var values = refDocument.RootElement;
+                                if (values.ValueKind != JsonValueKind.Array || values.GetArrayLength() != 5 ||
+                                    values[0].ValueKind != JsonValueKind.String || String.IsNullOrWhiteSpace(values[0].GetString()))
+                                    throw new InvalidDataException("Invalid content reference shape or identity.");
                                 var deviceIndex = values[1].GetInt32(); var templateIndex = values[2].GetInt32();
-                                if (deviceIndex < 0 || deviceIndex >= deviceOnboarded.Count || templateIndex < 0 || templateIndex >= templateList.Count || !deviceOnboarded[deviceIndex]) continue;
-                                var first = NormalizeDate(ScalarString(values[3])); var last = NormalizeDate(ScalarString(values[4]));
+                                if (deviceIndex < 0 || deviceIndex >= deviceOnboarded.Count || templateIndex < 0 || templateIndex >= templateList.Count)
+                                    throw new InvalidDataException("Content reference index outside dictionary bounds.");
+                                var firstText = values[3].GetString(); var lastText = values[4].GetString();
+                                if (!deviceOnboarded[deviceIndex]) continue;
+                                var first = NormalizeDate(firstText); var last = NormalizeDate(lastText);
                                 if (!String.IsNullOrEmpty(first) && !String.IsNullOrEmpty(last) && CompareSeenDates(first, last) > 0) { var swap = first; first = last; last = swap; swappedCount++; }
                                 var template = templateList[templateIndex];
                                 if (inProcessCompatible && template.Software >= 0 && template.Software < softwareVendorIndexes.Count) { var usedVendorIndex = softwareVendorIndexes[template.Software]; if (usedVendorIndex >= 0) usedVendorIndexes.Add(usedVendorIndex); }
@@ -479,17 +485,7 @@ public static class BoundedContentNormalizer
 
         private static Dictionary<string, int> Map() { return new Dictionary<string, int>(StringComparer.Ordinal); }
         private static UlongIndexMap HashMap(int expectedCount) { return new UlongIndexMap(expectedCount); }
-        private static HashKey GetHashKey(params string[] values)
-        {
-            const ulong offset1 = 14695981039346656037UL, offset2 = 7809847782465536322UL, prime1 = 1099511628211UL, prime2 = 14029467366897019727UL; var first = offset1; var second = offset2;
-            // Hashes the same character sequence as the in-process "a|b|c" lookup key so pipe-containing fields deduplicate identically.
-            for (var valueIndex = 0; valueIndex < values.Length; valueIndex++) {
-                if (valueIndex > 0) { first ^= '|'; first *= prime1; second ^= (ulong)'|' + 0x9e37UL; second *= prime2; }
-                var value = values[valueIndex]; if (value != null) foreach (var character in value) { first ^= character; first *= prime1; second ^= (ulong)character + 0x9e37UL; second *= prime2; }
-            }
-            return new HashKey(first, second);
-        }
-        // High-cardinality compact contract: update lookups are interned globally by exact per-field values.
+        // Field boundaries participate in both hashes, including when values contain pipes.
         private static HashKey GetFieldHashKey(params string[] values)
         {
             const ulong offset1 = 14695981039346656037UL, offset2 = 7809847782465536322UL, prime1 = 1099511628211UL, prime2 = 14029467366897019727UL; var first = offset1; var second = offset2;

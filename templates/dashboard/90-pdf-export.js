@@ -5,25 +5,154 @@
 // Track whether PDF libraries have been loaded
 let pdfLibrariesLoaded = false;
 
+const PDF_MAX_REPORT_ITEMS = 4000;
+const PDF_MAX_REPORT_TEXT = 250000;
+const PDF_SCOPE_LIMIT_MESSAGE = 'This report is too large to export. Narrow the date range, device groups, or devices and try again.';
+
+function getPdfReportRows(report) {
+    switch (report) {
+        case 'active-vulnerabilities': return remediationAllData;
+        case 'remediation-activity': return remediationDetailsAllData;
+        case 'impact-analysis': return impactAnalysisAllData;
+        case 'devices-by-remediation': return devicesByRemediationAllData;
+        case 'remediations-by-device': return remediationsByDeviceAllData;
+        default: throw new Error('The selected report is unavailable for PDF export.');
+    }
+}
+
+function getPdfReportItemCount(report, rows) {
+    let count = rows.length;
+    if (report === 'devices-by-remediation') {
+        for (const row of rows) {
+            count += row.devices.size + row.cveDetails.size;
+            if (count > PDF_MAX_REPORT_ITEMS) break;
+        }
+    } else if (report === 'remediations-by-device') {
+        for (const row of rows) {
+            count += row.remediationCount;
+            if (count > PDF_MAX_REPORT_ITEMS) break;
+        }
+    }
+    return count;
+}
+
+function getPdfUpdateReferences(entries, fallback = '') {
+    return (entries || []).map(entry => entry?.referenceText).filter(Boolean).join(', ') || fallback || '-';
+}
+
+function buildPdfReportData(report, reportSection) {
+    const items = getPdfReportRows(report);
+    if (getPdfReportItemCount(report, items) > PDF_MAX_REPORT_ITEMS) throw new RangeError(PDF_SCOPE_LIMIT_MESSAGE);
+    let textLength = 0;
+    const addText = value => {
+        const text = String(value ?? '').trim();
+        textLength += text.length;
+        if (textLength > PDF_MAX_REPORT_TEXT) throw new RangeError(PDF_SCOPE_LIMIT_MESSAGE);
+        return text;
+    };
+    const textRow = values => values.map(addText);
+
+    if (report === 'devices-by-remediation') {
+        return {
+            headers: ['Name', 'IP Address', 'Device Group', 'Tags'],
+            widths: [180, 85, 160, '*'],
+            cards: items.map(item => {
+                const metadata = [];
+                if (item.osPlatform && item.osPlatform !== 'Unknown') metadata.push(`Platform: ${item.osPlatform}`);
+                let published = '';
+                const cves = [];
+                for (const details of item.cveDetails.values()) {
+                    if (details.publishedDate) {
+                        const date = formatDateYMD(details.publishedDate);
+                        if (date !== '-' && date > published) published = date;
+                    }
+                    if (details.cveId) cves.push(details);
+                }
+                if (published) metadata.push(`Published: ${published}`);
+                for (const entry of item.updateEntries || []) {
+                    if (entry?.referenceText) metadata.push(`Patch: ${entry.referenceText}`);
+                }
+                const severityOrder = { Critical: 1, High: 2, Medium: 3, Low: 4 };
+                cves.sort((a, b) => (severityOrder[a.severityLevel] || 5) - (severityOrder[b.severityLevel] || 5) || a.cveId.localeCompare(b.cveId));
+                const devices = Array.from(item.devices.values()).sort((a, b) => a.DeviceName.localeCompare(b.DeviceName));
+                return {
+                    title: addText(item.title),
+                    metadata: textRow(metadata),
+                    counts: textRow([`Devices: ${item.deviceCount}`, `CVEs: ${item.cveCount}`]),
+                    cves: textRow(cves.map(entry => formatCveDisplayId(entry.cveId))),
+                    rows: devices.map(device => textRow(getDevicesByRemediationDeviceCells(device)))
+                };
+            })
+        };
+    }
+
+    if (report === 'remediations-by-device') {
+        return {
+            headers: ['Remediation', 'Update Details', 'Severities', 'CVEs', 'Published'],
+            widths: ['*', 140, 200, 50, 80],
+            cards: items.map((summary, index) => {
+                const item = getDeviceRemediationDisplay(summary);
+                return {
+                    title: addText(`${index + 1}. ${item.deviceName}`),
+                    metadata: textRow([`IP: ${item.ipAddress}`, `Group: ${item.rbacGroupName}`, `Tags: ${item.machineTags.join(', ') || '(No Tags)'}`]),
+                    counts: textRow([`Remediations: ${item.remediationCount}`, `CVEs: ${item.cveCount}`]),
+                    cves: [],
+                    rows: getSortedDeviceRemediations(item.remediations).map(rem => {
+                        const fallback = rem.patchReference || (rem.updateName !== 'Unknown' ? rem.updateName : '');
+                        const severities = ['Critical', 'High', 'Medium', 'Low']
+                            .filter(severity => rem.severities[severity] > 0)
+                            .map(severity => `${severity}: ${rem.severities[severity]}`).join(', ');
+                        return textRow([rem.title, getPdfUpdateReferences(rem.updateEntries, fallback), severities, rem.cveCount, rem.mostRecentDate]);
+                    })
+                };
+            })
+        };
+    }
+
+    const headers = Array.from(reportSection.querySelector('table')?.querySelectorAll('thead th') || [], element => element.textContent.trim());
+    const rows = items.map(item => {
+        const update = item.updateValue ? getPdfUpdateReferences(item.updateEntries, item.updateValue) : '-';
+        switch (report) {
+            case 'active-vulnerabilities':
+                return textRow([item.vendor || 'Details', item.software, item.remediation, update, item.devices.size,
+                    item.vulnerabilities.size, item.exploits.size, item.kits.size]);
+            case 'remediation-activity':
+                return textRow([item.date, item.remediation, update, item.devices.size, item.vulnerabilities.size, item.details.length]);
+            case 'impact-analysis':
+                return textRow([item.rank, item.name, update, item.devices, item.cveIds, item.impact, item.findings]);
+        }
+    });
+    if (rows.length && rows[0].length !== headers.length) throw new Error('The report has an inconsistent number of columns.');
+    return { headers, rows };
+}
+
 function capturePdfReportSnapshot(selectedReport) {
     const section = document.getElementById(selectedReport + '-section');
     if (!section) throw new Error('The selected report is unavailable.');
     const stats = document.querySelector('.container').querySelector('.stats-summary');
-    const canvas = section.querySelector('.chart-container canvas');
-    if (canvas && typeof Chart !== 'undefined' && typeof Chart.getChart === 'function') {
-        const chart = Chart.getChart(canvas);
-        if (chart) {
-            // Finish the selected chart at its current data, including a first
-            // render whose animation has not reached its final frame yet.
-            chart.stop();
-            chart.update('none');
-        }
+    const canvas = filterState.startDate && filterState.endDate ? section.querySelector('.chart-container canvas') : null;
+    const chart = canvas && typeof Chart !== 'undefined' && Chart.getChart?.(canvas);
+    if (chart) {
+        // Finish the selected chart at its current data, even on the first frame.
+        chart.stop();
+        chart.update('none');
     }
     return {
-        section: section.cloneNode(true),
+        data: buildPdfReportData(selectedReport, section),
         stats: stats.cloneNode(true),
-        chartImage: canvas ? canvas.toDataURL('image/png') : null
+        scope: document.getElementById('scopeSummary')?.textContent,
+        chartImage: chart ? canvas.toDataURL('image/png') : null
     };
+}
+
+function appendPdfStats(headerDiv, snapshot) {
+    const statsClone = snapshot.stats;
+    if (snapshot.scope) {
+        const scope = document.createElement('p');
+        scope.textContent = snapshot.scope;
+        headerDiv.appendChild(scope);
+    }
+    headerDiv.appendChild(statsClone);
 }
 
 async function capturePdfHeaderImage(headerDiv) {
@@ -42,21 +171,6 @@ async function capturePdfHeaderImage(headerDiv) {
     } finally {
         document.body.removeChild(headerDiv);
     }
-}
-
-function extractPdfTableRow(cells, columnCount, makeCell) {
-    const row = [];
-    cells.forEach(cell => {
-        const span = Math.max(1, Number(cell.colSpan) || 1);
-        const value = makeCell(cell);
-        if (span > 1) value.colSpan = span;
-        row.push(value);
-        for (let index = 1; index < span; index++) row.push({});
-    });
-    if (row.length && row.length !== columnCount) {
-        throw new Error('The report table has an inconsistent number of columns.');
-    }
-    return row;
 }
 
 function hasPdfLibrariesAvailable() {
@@ -253,7 +367,6 @@ function restoreReportState(selectedReport, previousState) {
  * @returns {Object} PDF document definition
  */
 async function exportCardBasedReportToPdf(selectedReport, reportName, snapshot = capturePdfReportSnapshot(selectedReport)) {
-    const activeSection = snapshot.section;
     
     // Capture title and stats as image
     const headerDiv = document.createElement('div');
@@ -269,15 +382,11 @@ async function exportCardBasedReportToPdf(selectedReport, reportName, snapshot =
     title.style.marginBottom = '20px';
     headerDiv.appendChild(title);
     
-    const statsClone = snapshot.stats;
-    headerDiv.appendChild(statsClone);
+    appendPdfStats(headerDiv, snapshot);
     
     const headerImg = await capturePdfHeaderImage(headerDiv);
     
-    // Extract data from cards instead of capturing as images
-    const cardsContainer = activeSection.querySelector('.remediation-cards-container');
-    const cards = cardsContainer ? cardsContainer.querySelectorAll('.remediation-card') : [];
-    
+    const { cards, headers, widths } = snapshot.data;
     const docContent = [
         {
             image: headerImg,
@@ -286,105 +395,16 @@ async function exportCardBasedReportToPdf(selectedReport, reportName, snapshot =
         }
     ];
     
-    // Extract and render each card as structured PDF content
+    // Render each scoped card as structured PDF content
     const isDevicesByRemediation = selectedReport === 'devices-by-remediation';
     
     for (let i = 0; i < cards.length; i++) {
         const card = cards[i];
         
-        // Extract card header
-        const cardHeader = card.querySelector('.remediation-card-header h3');
-        const headerText = cardHeader ? cardHeader.textContent.trim() : '';
-        
-        // Extract CVE details or device info
-        const cveDetails = card.querySelector('.cve-details');
-        let deviceInfo = {};
-        const metadataParts = [];
-        
-        if (cveDetails) {
-            const statBadges = cveDetails.querySelectorAll('.stat-badge');
-            statBadges.forEach(badge => {
-                const text = badge.textContent.trim();
-                if (['Platform:', 'Published:', 'Patch:', 'Update:'].some(prefix => text.startsWith(prefix))) {
-                    // Preserve every visible patch/reference badge, including
-                    // older Update labels and cards with multiple references.
-                    metadataParts.push(text);
-                } else if (text.startsWith('IP:')) {
-                    deviceInfo.ip = text.replace('IP:', '').trim();
-                } else if (text.startsWith('Group:')) {
-                    deviceInfo.group = text.replace('Group:', '').trim();
-                } else if (text.startsWith('Tags:')) {
-                    deviceInfo.tags = text.replace('Tags:', '').trim();
-                }
-            });
-        }
-        
-        // Extract severity badges
-        const severityBadges = card.querySelectorAll('.severity-badge');
-        const severityText = Array.from(severityBadges)
-            .map(badge => badge.textContent.trim())
-            .join(', ');
-        
-        // Extract CVE count and device/remediation count
-        const statBadges = card.querySelectorAll('.remediation-stats .stat-badge');
-        let countInfo = {};
-        statBadges.forEach(badge => {
-            const text = badge.textContent.trim();
-            if (text.startsWith('Devices:')) countInfo.devices = text;
-            if (text.startsWith('Remediations:')) countInfo.remediations = text;
-            if (text.startsWith('CVEs:')) countInfo.cves = text;
-        });
-        
-        // Extract CVE badges (only for devices-by-remediation)
-        const cveBadges = card.querySelectorAll('.cve-severity-badge');
-        const cveList = Array.from(cveBadges).map(badge => badge.textContent.trim());
-        
-        // Extract table
-        const tables = card.querySelectorAll('.devices-table');
-        let tableBody = [];
-        let tableHeaders = [];
-        let tableWidths = [];
-        
-        if (tables.length > 0) {
-            const headerCells = tables[0].querySelectorAll('thead th');
-            tableHeaders = Array.from(headerCells).map(th => ({
-                text: th.textContent.trim(),
-                fontSize: 9,
-                bold: true,
-                fillColor: '#f0f0f0'
-            }));
-            
-            // Set column widths based on report type
-            if (isDevicesByRemediation) {
-                // Devices by Remediation: Name, IP, Group, Tags
-                tableWidths = [180, 85, 160, '*'];
-            } else {
-                // Remediations by Device: Remediation, Update, Severities, CVEs, Published
-                tableWidths = ['*', 140, 200, 50, 80];
-            }
-            
-            tables.forEach(table => {
-                const rows = table.querySelectorAll('tbody tr');
-                rows.forEach(row => {
-                    const cells = row.querySelectorAll('td');
-                    const rowData = extractPdfTableRow(cells, tableHeaders.length, cell => {
-                        // For severity cells, extract just text, not HTML
-                        const severityBadges = cell.querySelectorAll('.severity-badge');
-                        let cellText;
-                        if (severityBadges.length > 0) {
-                            cellText = Array.from(severityBadges).map(b => b.textContent.trim()).join(', ');
-                        } else {
-                            cellText = cell.textContent.trim();
-                        }
-                        return { text: cellText, fontSize: 9 };
-                    });
-                    if (rowData.length > 0) {
-                        tableBody.push(rowData);
-                    }
-                });
-            });
-        }
-        
+        const { title: headerText, metadata: detailsParts, counts: statsLine, cves: cveList } = card;
+        const tableHeaders = headers.map(text => ({ text, fontSize: 9, bold: true, fillColor: '#f0f0f0' }));
+        const tableBody = card.rows.map(row => row.map(text => ({ text, fontSize: 9 })));
+
         // Build PDF content for this card
         const cardContent = [];
         
@@ -397,12 +417,6 @@ async function exportCardBasedReportToPdf(selectedReport, reportName, snapshot =
             margin: [0, i > 0 ? 12 : 0, 0, 4]
         });
         
-        // Keep metadata for either card family, including device cards that
-        // also expose platform or patch/reference badges.
-        const detailsParts = metadataParts.slice();
-        if (deviceInfo.ip) detailsParts.push(`IP: ${deviceInfo.ip}`);
-        if (deviceInfo.group) detailsParts.push(`Group: ${deviceInfo.group}`);
-        if (deviceInfo.tags) detailsParts.push(`Tags: ${deviceInfo.tags}`);
         if (detailsParts.length > 0) {
             cardContent.push({
                 text: detailsParts.join('  |  '),
@@ -412,12 +426,6 @@ async function exportCardBasedReportToPdf(selectedReport, reportName, snapshot =
             });
         }
         
-        // Stats line - ONLY show counts, no severities
-        const statsLine = [];
-        if (countInfo.devices) statsLine.push(countInfo.devices);
-        if (countInfo.remediations) statsLine.push(countInfo.remediations);
-        if (countInfo.cves) statsLine.push(countInfo.cves);
-        
         if (statsLine.length > 0) {
             cardContent.push({
                 text: statsLine.join('  |  '),
@@ -426,31 +434,21 @@ async function exportCardBasedReportToPdf(selectedReport, reportName, snapshot =
             });
         }
         
-        // CVE list (only for devices by remediation)
         if (isDevicesByRemediation && cveList.length > 0) {
-            if (cveList.length <= 15) {
-                cardContent.push({
-                    text: 'CVEs: ' + cveList.join(', '),
-                    fontSize: 8,
-                    color: '#333333',
-                    margin: [0, 0, 0, 4]
-                });
-            } else {
-                cardContent.push({
-                    text: `CVEs: ${cveList.length} CVEs (too many to list)`,
-                    fontSize: 8,
-                    color: '#333333',
-                    margin: [0, 0, 0, 4]
-                });
-            }
+            cardContent.push({
+                text: 'CVEs: ' + cveList.join(', '),
+                fontSize: 8,
+                color: '#333333',
+                margin: [0, 0, 0, 4]
+            });
         }
-        
+
         // Table
         if (tableBody.length > 0 && tableHeaders.length > 0) {
             cardContent.push({
                 table: {
                     headerRows: 1,
-                    widths: tableWidths,
+                    widths,
                     body: [tableHeaders, ...tableBody]
                 },
                 layout: {
@@ -481,13 +479,12 @@ async function exportCardBasedReportToPdf(selectedReport, reportName, snapshot =
 }
 
 /**
- * Export table-based report layouts using structured data extraction
+ * Export the scoped rows using the report table layout
  * @param {string} selectedReport - The report type
  * @param {string} reportName - Display name for the report
  * @returns {Object} PDF document definition
  */
 async function exportTableBasedReportToPdf(selectedReport, reportName, snapshot = capturePdfReportSnapshot(selectedReport)) {
-    const activeSection = snapshot.section;
     
     // Capture title and stats as image
     const headerDiv = document.createElement('div');
@@ -503,45 +500,25 @@ async function exportTableBasedReportToPdf(selectedReport, reportName, snapshot 
     title.style.marginBottom = '20px';
     headerDiv.appendChild(title);
     
-    const statsClone = snapshot.stats;
-    headerDiv.appendChild(statsClone);
+    appendPdfStats(headerDiv, snapshot);
     
     const headerImg = await capturePdfHeaderImage(headerDiv);
     
     // Capture chart as image
     const chartImg = snapshot.chartImage;
     
-    // Extract table data
-    const table = activeSection.querySelector('table');
-    let tableBody = [];
-    let tableHeaders = [];
-    
-    if (table) {
-        const headers = table.querySelectorAll('thead th');
-        headers.forEach(th => {
-            tableHeaders.push({
-                text: th.textContent.trim(),
-                style: 'tableHeader',
-                fillColor: '#0078d4',
-                color: '#ffffff'
-            });
-        });
-        
-        const rows = table.querySelectorAll('tbody tr');
-        rows.forEach((row, idx) => {
-            const cells = row.querySelectorAll('td');
-            const rowData = extractPdfTableRow(cells, tableHeaders.length, td => {
-                return {
-                    text: td.textContent.trim(),
-                    fillColor: idx % 2 === 0 ? '#f9f9f9' : '#ffffff'
-                };
-            });
-            if (rowData.length > 0 && rowData[0].text !== 'Loading data...') {
-                tableBody.push(rowData);
-            }
-        });
+    const { headers, rows } = snapshot.data;
+    const tableHeaders = headers.map(text => ({
+        text, style: 'tableHeader', fillColor: '#0078d4', color: '#ffffff'
+    }));
+    const tableBody = rows.map((row, index) => row.map(text => ({
+        text, fillColor: index % 2 === 0 ? '#f9f9f9' : '#ffffff'
+    })));
+    if (tableBody.length === 0 && tableHeaders.length > 0) {
+        const columns = tableHeaders.length;
+        tableBody.push([{ text: 'No matching results.', colSpan: columns }, ...Array.from({ length: columns - 1 }, () => ({}))]);
     }
-    
+
     const docDefinition = {
         pageSize: 'A4',
         pageOrientation: 'portrait',
@@ -595,7 +572,7 @@ async function exportTableBasedReportToPdf(selectedReport, reportName, snapshot 
                 columnWidths = [55, '*', 92, 60, 69, 69];
                 break;
             case 'impact-analysis':
-                columnWidths = [36, '*', 92, 40, 40, 66];
+                columnWidths = [31, '*', 86, 39, 39, 57, 45];
                 break;
             default:
                 columnWidths = Array(tableHeaders.length).fill('*');
@@ -839,8 +816,6 @@ async function exportToPDF() {
     const originalButtonText = button.textContent;
     let progressDiv;
     let selectedReport;
-    let previousState;
-    let expansionStarted = false;
     let unlockDashboard;
 
     const updateProgress = (percent, text) => {
@@ -871,9 +846,9 @@ async function exportToPDF() {
         updateProgress(5, 'Loading libraries...');
         button.textContent = '📄 Loading libraries...';
         setDashboardStatus('Preparing PDF export...');
-        const startDate = filterState.startDate;
-        const endDate = filterState.endDate;
-        const dateRangeText = formatDateLabel(filterState);
+        const dateRangeText = formatDateBounds(filterState);
+        const dataHealthText = getDashboardDataHealthText();
+        const coverageText = getDashboardCoverageText();
         const deviceGroupsText = getExportFilterText('filterRbacGroup', 'All Groups');
         const deviceTagsText = getExportFilterText('filterDeviceTags', 'All Tags');
         const deviceNamesText = getExportFilterText('filterDeviceName', 'All Devices');
@@ -882,26 +857,19 @@ async function exportToPDF() {
         const capturedRemediationMode = remediationReportMode;
         const remediationModeSummary = isRemediationScopeReport(selectedReport)
             ? getRemediationReportModeSummaryText(filterState) : null;
-        await loadPdfLibraries();
-        updateProgress(20, 'Libraries loaded.');
-
-        previousState = getReportExpansionState(selectedReport);
-    
-        updateProgress(25, 'Checking export size...');
-        button.textContent = '📄 Checking size...';
         ensurePdfReportDataReady(selectedReport);
+        if (getPdfReportItemCount(selectedReport, getPdfReportRows(selectedReport)) > PDF_MAX_REPORT_ITEMS) {
+            throw new RangeError(PDF_SCOPE_LIMIT_MESSAGE);
+        }
         const shouldContinuePreflight = await maybeConfirmLargePdfExport(selectedReport, reportName);
         if (!shouldContinuePreflight) {
             setDashboardStatus('PDF export canceled.', 'info');
             return;
         }
 
-        updateProgress(30, 'Expanding data...');
-        button.textContent = '📄 Expanding data...';
-        expansionStarted = true;
-        expandReportForPdf(selectedReport);
         const snapshot = capturePdfReportSnapshot(selectedReport);
-        await new Promise(resolve => setTimeout(resolve, 100));
+        await loadPdfLibraries();
+        updateProgress(20, 'Libraries loaded.');
         updateProgress(35, 'Generating PDF...');
         button.textContent = '📄 Generating PDF...';
         document.body.classList.add('pdf-export-active');
@@ -929,30 +897,19 @@ async function exportToPDF() {
             margin: [0, 10, 0, 5]
         });
         
-        if (startDate && endDate) {
-            filterContent.push({
-                text: [
-                    { text: 'Date Range: ', bold: true },
-                    { text: `${startDate} to ${endDate}` }
-                ],
-                margin: [0, 2, 0, 2],
-                fontSize: 10
-            });
-        } else {
-            filterContent.push({
-                text: [
-                    { text: 'Date Range: ', bold: true },
-                    { text: dateRangeText }
-                ],
-                margin: [0, 2, 0, 2],
-                fontSize: 10
-            });
-        }
-        
+        filterContent.push({
+            text: [
+                { text: 'Date Range: ', bold: true },
+                { text: dateRangeText }
+            ],
+            margin: [0, 2, 0, 2],
+            fontSize: 10
+        });
+
         if (remediationModeSummary !== null) {
             filterContent.push({
                 text: [
-                    { text: 'Include resolved vulnerabilities: ', bold: true },
+                    { text: 'Include historical findings: ', bold: true },
                     { text: capturedRemediationMode === REMEDIATION_REPORT_MODE_RANGE ? 'Yes' : 'No' }
                 ],
                 margin: [0, 2, 0, 2],
@@ -1009,6 +966,24 @@ async function exportToPDF() {
             fontSize: 10
         });
         
+        filterContent.push(
+            { text: dataHealthText, margin: [0, 4, 0, 2], fontSize: 10 },
+            { text: coverageText, margin: [0, 2, 0, 2], fontSize: 10 }
+        );
+        if (selectedReport === 'remediation-activity') {
+            filterContent.push({
+                text: INFERRED_RESOLUTION_NOTE,
+                margin: [0, 4, 0, 2],
+                fontSize: 10
+            });
+        }
+        if (selectedReport === 'impact-analysis') {
+            filterContent.push({
+                text: 'Impact score is distinct devices multiplied by distinct CVEs. Finding rows count matching observations.',
+                margin: [0, 4, 0, 2],
+                fontSize: 10
+            });
+        }
         docDefinition.content.push(...filterContent);
 
         updateProgress(80, 'Creating PDF...');
@@ -1019,20 +994,13 @@ async function exportToPDF() {
         updateProgress(100, 'Complete!');
         clearDashboardStatus();
     } catch (err) {
-        console.error('PDF generation failed:', err);
-        setDashboardStatus('Failed to generate PDF: ' + err.message, 'error');
+        if (err.message !== PDF_SCOPE_LIMIT_MESSAGE) console.error('PDF generation failed:', err);
+        setDashboardStatus(err.message === PDF_SCOPE_LIMIT_MESSAGE ? err.message : 'Failed to generate PDF: ' + err.message, 'error');
     } finally {
-        try {
-            if (expansionStarted) restoreReportState(selectedReport, previousState);
-        } catch (error) {
-            console.error('PDF report restoration failed:', error);
-            setDashboardStatus('Failed to restore report after PDF export: ' + error.message, 'error');
-        } finally {
-            if (unlockDashboard) unlockDashboard();
-            document.body.classList.remove('pdf-export-active');
-            button.disabled = false;
-            button.textContent = originalButtonText;
-            if (progressDiv) progressDiv.remove();
-        }
+        if (unlockDashboard) unlockDashboard();
+        document.body.classList.remove('pdf-export-active');
+        button.disabled = false;
+        button.textContent = originalButtonText;
+        if (progressDiv) progressDiv.remove();
     }
 }

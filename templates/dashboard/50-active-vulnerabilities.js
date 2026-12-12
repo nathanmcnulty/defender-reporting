@@ -9,14 +9,13 @@ function renderChart() {
     const canvas = document.getElementById('vulnerabilityChart');
     if (!canvas) return;
     
-    const context = canvas.getContext('2d');
-    
     const { startDate, endDate } = filterState;
-    
-    if (!startDate || !endDate) {
-        logDebug('No date range selected');
+    if (!prepareReportChart(canvas, chartInstance)) {
+        chartInstance = null;
         return;
     }
+    const context = canvas.getContext('2d');
+
 
     // Check chart data cache — reuse sweep-line result when filter state is unchanged
     const cacheKey = filterState.key + '|' + mostRecentLastSeenDate;
@@ -36,6 +35,7 @@ function renderChart() {
         deviceCounts = chartDataCache.deviceCounts;
     }
 
+    describeReportChart(canvas, `Active findings started at ${totalCounts[0]} and ended at ${totalCounts.at(-1)} across ${deviceCounts.at(-1)} devices on the final day.`);
     const cutoffIndex = sortedDates.findIndex(date => date > mostRecentLastSeenDate);
     const dataArrays = [severityCounts.Critical, severityCounts.High, severityCounts.Medium, severityCounts.Low, totalCounts, deviceCounts];
     const tooltipFooter = tooltipItems => {
@@ -316,7 +316,7 @@ function getRemediationDetailsData() {
     if (cache.remediationDetailsData) return cache.remediationDetailsData;
 
     const remediationByDate = {};
-    const remediationRows = getProvenRemediationRows();
+    const remediationRows = getInferredResolutionRows();
 
     remediationRows.forEach(v => {
         const lastSeenDate = v._remediationDate;
@@ -383,7 +383,7 @@ function getRemediationChartData() {
     const deviceCounts = [];
     const remediationIndex = new Map();
 
-    getProvenRemediationRows().forEach(v => {
+    getInferredResolutionRows().forEach(v => {
         const lastSeenDate = v._remediationDate;
         if (!remediationIndex.has(lastSeenDate)) remediationIndex.set(lastSeenDate, []);
         remediationIndex.get(lastSeenDate).push(v);
@@ -442,132 +442,165 @@ function getRemediationChartData() {
     return cache.remediationChartData;
 }
 
+function countImpactGroupIdentities(activeRows, variants, variantIds, groupCount, identityKey, pairs) {
+    const identities = new Map();
+    const stride = activeRows.length + 1;
+    for (let index = 0; index < activeRows.length; index++) {
+        const key = identityKey(activeRows[index]);
+        let id = identities.get(key);
+        if (id === undefined) {
+            id = identities.size;
+            identities.set(key, id);
+        }
+        pairs[index] = variants[variantIds[index]].bucket.group.id * stride + id;
+    }
+    // Numeric pairs preserve exact distinct counts without keeping two Sets
+    // per bucket or duplicating their contents when advisory families merge.
+    pairs.sort();
+    const counts = new Uint32Array(groupCount);
+    let previous = -1;
+    for (const pair of pairs) {
+        if (pair !== previous) {
+            counts[Math.floor(pair / stride)]++;
+            previous = pair;
+        }
+    }
+    return counts;
+}
+
 function getImpactAnalysisData() {
     const cache = getAggregateCache();
     if (cache.impactData) return cache.impactData;
 
-    const remediationMap = {};
     const activeRows = getActiveRowsForCurrentSelection();
-    const remediationDescriptors = new Array(activeRows.length);
-    const remediationBaseKeys = new Array(activeRows.length);
-    const remediationFormattedSoftware = new Array(activeRows.length);
-    const remediationCanSplitByOsVersion = new Array(activeRows.length);
-    const remediationRawKeys = new Array(activeRows.length);
-    const versionBucketsByBaseKey = new Map();
-    const rawKeyToMergedKey = new Map();
+    const descriptorContexts = new Map();
+    const versionsByBaseKey = new Map();
+    const variants = [];
+    const variantIds = new Uint32Array(activeRows.length);
 
-    for (let i = 0, len = activeRows.length; i < len; i++) {
-        const v = activeRows[i];
-        const remediation = buildRemediationDescriptor(v);
-        const formattedSoftware = formatSoftwarePart(v.SoftwareName);
-        const baseKey = remediation.key;
-        const canSplitByOsVersion = shouldSplitRemediationByOsVersion(formattedSoftware, v.OSPlatform);
-
-        remediationDescriptors[i] = remediation;
-        remediationBaseKeys[i] = baseKey;
-        remediationFormattedSoftware[i] = formattedSoftware;
-        remediationCanSplitByOsVersion[i] = canSplitByOsVersion;
-
-        if (!canSplitByOsVersion) {
-            continue;
+    for (let index = 0; index < activeRows.length; index++) {
+        const row = activeRows[index];
+        const descriptor = buildRemediationDescriptor(row);
+        let context = descriptorContexts.get(descriptor);
+        if (!context) {
+            const software = formatSoftwarePart(row.SoftwareName);
+            context = {
+                software,
+                split: shouldSplitRemediationByOsVersion(software, row.OSPlatform),
+                baseName: getScopedRemediationDisplayTitle(descriptor),
+                versions: new Map()
+            };
+            descriptorContexts.set(descriptor, context);
         }
-
-        const versionBucket = normalizeOsVersionGroupingLabel(v.OSPlatform, v.OSVersion);
-        if (!versionBucket) {
-            continue;
+        const version = context.split ? row.OSVersion : null;
+        let variant = context.versions.get(version);
+        if (!variant) {
+            variant = {
+                id: variants.length, count: 0, descriptor, context,
+                platform: row.OSPlatform, version
+            };
+            context.versions.set(version, variant);
+            variants.push(variant);
+            if (context.split) {
+                const label = normalizeOsVersionGroupingLabel(row.OSPlatform, version);
+                if (label) {
+                    let labels = versionsByBaseKey.get(descriptor.key);
+                    if (!labels) {
+                        labels = new Set();
+                        versionsByBaseKey.set(descriptor.key, labels);
+                    }
+                    labels.add(label);
+                }
+            }
         }
-
-        let versionBuckets = versionBucketsByBaseKey.get(baseKey);
-        if (!versionBuckets) {
-            versionBuckets = new Set();
-            versionBucketsByBaseKey.set(baseKey, versionBuckets);
-        }
-
-        versionBuckets.add(versionBucket);
+        variant.count++;
+        variantIds[index] = variant.id;
     }
 
-    activeRows.forEach((v, index) => {
-        const remediation = remediationDescriptors[index];
-        const formattedSoftware = remediationFormattedSoftware[index];
-        const baseKey = remediationBaseKeys[index];
-        const splitByVersion = (versionBucketsByBaseKey.get(baseKey)?.size || 0) > 1;
-        const baseImpactName = getScopedRemediationDisplayTitle(remediation);
-        const impactName = getVersionAwareImpactDisplayName(remediation, formattedSoftware, v.OSPlatform, v.OSVersion, splitByVersion);
-        const key = impactName !== baseImpactName ? `${baseKey}|${impactName}` : baseKey;
-        remediationRawKeys[index] = key;
-
-        if (!remediationMap[key]) {
-            remediationMap[key] = {
-                remediationDescriptor: remediation,
-                descriptorObservationMap: new Map(),
-                name: impactName,
-                updateEntryMap: new Map(),
-                devices: new Set(),
-                cveIds: new Set()
-            };
+    const buckets = new Map();
+    for (const variant of variants) {
+        const { descriptor, context, platform, version, count } = variant;
+        const split = (versionsByBaseKey.get(descriptor.key)?.size || 0) > 1;
+        const name = getVersionAwareImpactDisplayName(descriptor, context.software, platform, version, split);
+        const rawKey = name === context.baseName ? descriptor.key : `${descriptor.key}|${name}`;
+        let bucket = buckets.get(rawKey);
+        if (!bucket) {
+            bucket = { name, remediationDescriptor: descriptor, variants: [] };
+            buckets.set(rawKey, bucket);
         }
+        observeRemediationDescriptor(bucket, descriptor, count);
+        bucket.variants.push(variant);
+        variant.bucket = bucket;
+    }
 
-        observeRemediationDescriptor(remediationMap[key], remediation);
-        addRemediationUpdateEntry(remediationMap[key].updateEntryMap, remediation);
-        remediationMap[key].devices.add(getDeviceIdentityKey(v));
-        remediationMap[key].cveIds.add(v.CveId);
-    });
+    const groups = new Map();
+    for (const [key, bucket] of buckets) {
+        const mergedKey = getRemediationAdvisoryFamilyMergeKey(bucket, key);
+        let group = groups.get(mergedKey);
+        if (!group) {
+            group = { id: groups.size, key: mergedKey, buckets: [] };
+            groups.set(mergedKey, group);
+        }
+        group.buckets.push(bucket);
+        bucket.group = group;
+    }
 
-    Object.entries(remediationMap).forEach(([key, bucket]) => {
-        rawKeyToMergedKey.set(key, getRemediationAdvisoryFamilyMergeKey(bucket, key));
-    });
+    if (groups.size * (activeRows.length + 1) > Number.MAX_SAFE_INTEGER) {
+        throw new RangeError('Impact Analysis has too many active findings to rank in this browser.');
+    }
+    // Reuse the numeric pair buffer for the second count.
+    const pairs = new Float64Array(activeRows.length);
+    const deviceCounts = countImpactGroupIdentities(activeRows, variants, variantIds, groups.size, getDeviceIdentityKey, pairs);
+    const cveCounts = countImpactGroupIdentities(activeRows, variants, variantIds, groups.size, row => row.CveId, pairs);
+    const score = group => deviceCounts[group.id] * cveCounts[group.id];
+    const winners = Array.from(groups.values()).sort((a, b) => score(b) - score(a)).slice(0, 25);
 
-    const mergedRemediationMap = mergeRemediationObjectBuckets(remediationMap, mergeImpactRemediationBuckets);
-
-    const top25 = Object.entries(mergedRemediationMap)
-        .map(([key, data]) => ({
-            key,
-            remediationDescriptor: getDominantRemediationDescriptor(data) || data.remediationDescriptor,
-            name: data.name,
-            updateEntries: finalizeRemediationUpdateEntries(data.updateEntryMap),
-            impact: data.devices.size * data.cveIds.size,
+    const top25 = winners.map(group => {
+        const first = group.buckets[0];
+        const descriptor = {
+            remediationDescriptor: first.remediationDescriptor,
+            descriptorObservationMap: new Map()
+        };
+        const updateEntryMap = new Map();
+        for (const bucket of group.buckets) {
+            mergeDescriptorObservationMaps(descriptor.descriptorObservationMap, bucket.descriptorObservationMap);
+            if (shouldPreferRemediationDescriptor(bucket.remediationDescriptor, descriptor.remediationDescriptor)) {
+                descriptor.remediationDescriptor = bucket.remediationDescriptor;
+            }
+            const bucketUpdates = new Map();
+            for (const variant of bucket.variants) addRemediationUpdateEntry(bucketUpdates, variant.descriptor);
+            mergeRemediationUpdateEntryMaps(updateEntryMap, bucketUpdates);
+        }
+        const dominant = getDominantRemediationDescriptor(descriptor) || descriptor.remediationDescriptor;
+        const name = first.name || getScopedRemediationDisplayTitle(dominant);
+        const updates = finalizeRemediationUpdateEntries(updateEntryMap);
+        const updateDisplay = buildSeparatedRemediationUpdateDisplay(name, dominant, updates);
+        const result = {
+            key: group.key,
+            name,
+            nameHtml: buildRemediationTitleCellHtml(name),
+            updateEntries: updates,
+            updateValue: updateDisplay.value,
+            updateHtml: updateDisplay.html,
+            impact: score(group),
+            deviceCount: deviceCounts[group.id],
+            cveCount: cveCounts[group.id],
             vulnerabilities: []
-        }))
-        .map(data => {
-            const name = data.name || getScopedRemediationDisplayTitle(data.remediationDescriptor);
-            const updateDisplay = buildSeparatedRemediationUpdateDisplay(name, data.remediationDescriptor, data.updateEntries);
-            return {
-                key: data.key,
-                name: name,
-                nameHtml: buildRemediationTitleCellHtml(name),
-                updateEntries: data.updateEntries,
-                updateValue: updateDisplay.value,
-                updateHtml: updateDisplay.html,
-                impact: data.impact,
-                vulnerabilities: data.vulnerabilities
-            };
-        })
-        .sort((a, b) => b.impact - a.impact)
-        .slice(0, 25);
-
-    const top25ByKey = new Map(top25.map(item => [item.key, item]));
-    for (let index = 0, len = activeRows.length; index < len; index++) {
-        const v = activeRows[index];
-        const rawKey = remediationRawKeys[index];
-        const mergedKey = rawKeyToMergedKey.get(rawKey) || rawKey;
-        const top25Entry = top25ByKey.get(mergedKey);
-        if (top25Entry) {
-            top25Entry.vulnerabilities.push(v);
-        }
-    }
+        };
+        group.winner = result;
+        return result;
+    });
 
     const top25VulnIds = new Set();
-    top25.forEach(rem => {
-        rem.vulnerabilities.forEach(v => {
-            top25VulnIds.add(v._index);
-        });
-    });
-
-    cache.impactData = {
-        top25,
-        top25VulnIds
-    };
-
+    for (let index = 0; index < activeRows.length; index++) {
+        const item = variants[variantIds[index]].bucket.group.winner;
+        if (item) {
+            const row = activeRows[index];
+            item.vulnerabilities.push(row);
+            top25VulnIds.add(row._index);
+        }
+    }
+    cache.impactData = { top25, top25VulnIds };
     return cache.impactData;
 }
 
@@ -577,17 +610,16 @@ function getImpactAnalysisTableData() {
 
     const { top25 } = getImpactAnalysisData();
     cache.impactAnalysisTableData = top25.map((item, index) => {
-        const cveIds = new Set(item.vulnerabilities.map(v => v.CveId));
-        const devices = new Set(item.vulnerabilities.map(v => getDeviceIdentityKey(v)));
         return {
             rank: index + 1,
             name: item.name,
             nameHtml: item.nameHtml || escapeHtml(item.name),
             updateValue: item.updateValue || '',
             updateHtml: item.updateHtml || '-',
-            devices: devices.size,
-            cveIds: cveIds.size,
+            devices: item.deviceCount,
+            cveIds: item.cveCount,
             impact: item.impact,
+            findings: item.vulnerabilities.length,
             details: item
         };
     });
@@ -641,6 +673,7 @@ function getRemediationTablePager() {
             containerId: 'remediationTableBody',
             scrollInfoId: 'remediationScrollInfo',
             pageSize: TABLE_PAGE_SIZE,
+            emptyStateHtml: '<tr><td colspan="8">No matching results.</td></tr>',
             allItemsLabel: 'rows',
             appendRange: appendRemediationRows
         });
@@ -673,7 +706,7 @@ function createRemediationRow(rem, index) {
     const row = document.createElement('tr');
     row.dataset.rowIndex = String(index);
     row.innerHTML = `
-        <td>${escapeHtml(rem.vendor)}</td>
+        <td><button type="button" class="detail-button" aria-haspopup="dialog" aria-label="Details for ${escapeHtml(rem.vendor || "Details")} · ${escapeHtml(rem.software)} · ${escapeHtml(rem.remediation)}">${escapeHtml(rem.vendor || "Details")}</button></td>
         <td>${escapeHtml(rem.software)}</td>
         <td>${rem.remediationHtml}</td>
         <td class="update-details-column">${rem.updateHtml}</td>

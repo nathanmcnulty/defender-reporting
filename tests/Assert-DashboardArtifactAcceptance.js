@@ -115,10 +115,15 @@ function assertCardScopeCapture() {
     const cell = textContent => ({ innerText: '', textContent });
     const overflowTable = { querySelectorAll: selector => selector === 'thead th' ? [cell('Remediation'), cell('Update Details')]
         : [{ querySelectorAll: () => [cell('Synthetic overflow advisory'), cell('KB000003')] }] };
-    const exportSection = { querySelectorAll: selector => selector === 'table' ? [overflowTable] : [] };
-    const section = { innerText: 'Synthetic visible report excludes closed overflow', querySelectorAll: selector => selector === '.remediation-card' ? [card] : [] };
-    let snapshots = 0;
     let snapshotFailure = false;
+    const section = {
+        innerText: 'Synthetic visible report excludes closed overflow',
+        querySelectorAll(selector) {
+            if (selector === 'table' && snapshotFailure) throw new Error('Synthetic snapshot failure');
+            if (selector === 'table') return [overflowTable];
+            return selector === '.remediation-card' ? [card] : [];
+        }
+    };
     const summary = 'Showing only vulnerabilities still open on 2026-01-02. Resolved items from earlier in the range are excluded.';
     let visibleSummary = summary;
     let restorations = 0;
@@ -127,7 +132,6 @@ function assertCardScopeCapture() {
         activeReportId: 'devices-by-remediation', filterState: { startDate: '2026-01-01', endDate: '2026-01-02' }, remediationReportMode: 'snapshot', REMEDIATION_REPORT_MODE_RANGE: 'range',
         document: { getElementById: id => id.endsWith('-section') ? section : id === 'remediationModeSummary' ? { innerText: visibleSummary } : { selectedOptions: [{ text: 'Devices by Remediation' }] } },
         expandReportForPdf: () => { expansions++; return { wasExpanded: false }; }, restoreReportState: () => { restorations++; },
-        capturePdfReportSnapshot: report => { assert.strictEqual(report, 'devices-by-remediation'); snapshots++; if (snapshotFailure) throw new Error('Synthetic snapshot failure'); return { section: exportSection }; },
         remediationAllData: [], impactAnalysisAllData: [], remediationDetailsAllData: [], devicesByRemediationAllData: [{}], remediationsByDeviceAllData: [],
         cloneFilterState: value => ({ ...value }), filteredData: [{}, {}], buildDashboardValidationSnapshot: () => ({ summaryCards: { high: '2' } }),
         getExportFilterText: () => 'All', isRemediationScopeReport: () => true, getRemediationReportModeSummaryText: () => summary
@@ -138,7 +142,6 @@ function assertCardScopeCapture() {
     assert.deepStrictEqual(Array.from(receipt.cardDetails[0].metadata), metadata);
     assert.deepStrictEqual(Array.from(receipt.cardDetails[0].statBadges), stats);
     assert.strictEqual(receipt.modeSummary, summary); assert.strictEqual(receipt.includeResolvedText, 'No');
-    assert.strictEqual(snapshots, 1);
     assert.strictEqual(receipt.expandedText, section.innerText, 'Visible scope text must remain a real UI receipt.');
     assert.deepStrictEqual(JSON.parse(JSON.stringify(receipt.tables)), [{ headers: ['Remediation', 'Update Details'], rows: [['Synthetic overflow advisory', 'KB000003']] }],
         'The export snapshot must retain collapsed overflow table text rather than blank innerText.');

@@ -343,19 +343,16 @@ function getExportFilterText(filterKey, allLabel) {
         return allLabel;
     }
 
-    if (!filterState[config.hasAnyKey]) {
-        return 'None';
-    }
-
     const values = filterState[config.stateKey];
-    if (!values || values.length === 0) {
-        return allLabel;
-    }
-
     if (filterKey === 'filterDeviceName') {
-        return values.map(value => getFilterOptionLabel(filterKey, value)).join(', ');
+        const selected = !filterState.hasDeviceNames ? 'None'
+            : values.map(value => getFilterOptionLabel(filterKey, value)).join(', ');
+        const search = filterState.deviceSearch ? `Search “${filterState.deviceSearch}”` : '';
+        return [selected, search].filter(Boolean).join(' · ') || allLabel;
     }
 
+    if (!filterState[config.hasAnyKey]) return 'None';
+    if (!values || values.length === 0) return allLabel;
     return values.join(', ');
 }
 
@@ -432,6 +429,8 @@ function matchesFilterState(v, state = filterState) {
  * Uses requestAnimationFrame to yield to the browser before rendering.
  */
 function applyFilters() {
+    clearReviewQueue();
+    clearPeriodComparison();
     const _t0 = performance.now();
     const renderRequest = {
         generation: ++filterRenderGeneration,
@@ -449,7 +448,6 @@ function applyFilters() {
         filteredData = [];
         updateDeviceSearchSummary([]);
         updateFilterSummary(filterState);
-        updateStats();
         updateRemediationReportModeUi(activeReportId);
         markAllReportsDirty();
         dashboardMetrics.counts.applyFilters += 1;
@@ -479,12 +477,8 @@ function applyFilters() {
         if (!matchesFilterStateNonDate(v, fs)) continue;
 
         result.push(v);
-        if (hasDateWindow) {
-            if (selectionSeverityCounts[v.VulnerabilitySeverityLevel] !== undefined) {
-                selectionSeverityCounts[v.VulnerabilitySeverityLevel]++;
-            }
-        } else if (isVulnerabilityActiveOnDate(v, pointInTimeAsOfDate)) {
-            pointInTimeRows.push(v);
+        if (hasDateWindow || isVulnerabilityActiveOnDate(v, pointInTimeAsOfDate)) {
+            if (!hasDateWindow) pointInTimeRows.push(v);
             if (selectionSeverityCounts[v.VulnerabilitySeverityLevel] !== undefined) {
                 selectionSeverityCounts[v.VulnerabilitySeverityLevel]++;
             }
@@ -507,7 +501,6 @@ function applyFilters() {
     }
     cache.selectionSeverityCountsKey = currentSelectionKey;
     cache.selectionSeverityCounts = selectionSeverityCounts;
-    updateStats();
     updateRemediationReportModeUi(activeReportId);
     markAllReportsDirty();
     dashboardMetrics.counts.applyFilters += 1;
@@ -540,14 +533,56 @@ function getStatElements() {
     return _statElements;
 }
 
-function updateStats() {
+function getReportScope(reportId) {
+    if (reportId === 'remediation-activity') {
+        return { rows: getInferredResolutionRows(), label: 'Inferred resolutions', key: 'events' };
+    }
+    const snapshot = !hasSelectedDateWindow()
+        || (isRemediationScopeReport(reportId) && remediationReportMode === REMEDIATION_REPORT_MODE_SNAPSHOT);
+    const asOf = getPointInTimeReferenceDate();
+    return {
+        rows: isRemediationScopeReport(reportId) ? getRemediationReportRows() : getActiveRowsForCurrentSelection(),
+        label: snapshot ? `Open findings on ${asOf || 'unknown date'}` : 'Findings overlapping the window',
+        key: snapshot ? `point:${asOf}` : getCurrentSelectionCacheKey()
+    };
+}
+
+function getDashboardDataHealthText() {
+    const generated = Date.parse(dataQualityMeta.generatedOnUtc || '');
+    const timestamp = Number.isFinite(generated) ? new Date(generated).toISOString() : 'unknown';
+    const snapshotLabel = dataQualityMeta.vulnerabilitySnapshotDate ? 'Vulnerability snapshot' : 'Latest vulnerability observation';
+    return `Generated ${timestamp} · ${snapshotLabel} ${getReportingAnchorDate() || 'unknown'} · Latest device activity ${latestMachineActivityDate || 'unknown'}`;
+}
+
+function getDashboardCoverageText() {
+    const collectionLabels = {
+        'fresh-mde': 'Defender queried for this refresh',
+        'saved-exports': 'Packaged from saved exports',
+        'normalized-payload': 'Packaged from an existing payload'
+    };
+    const huntingLabels = {
+        current: 'refreshed',
+        partial: 'partially refreshed',
+        retained: 'retained from an earlier refresh',
+        unavailable: 'unavailable',
+        disabled: 'collection disabled for this refresh'
+    };
+    const { rowsWithMachineActivity, totalRecords } = dataQualitySummary;
+    const machineCoverage = totalRecords > 0
+        ? `${rowsWithMachineActivity.toLocaleString()} of ${totalRecords.toLocaleString()} findings with a device activity date`
+        : 'device activity coverage unavailable for an empty report';
+    const collection = collectionLabels[dataQualityMeta.collection] || 'Collection method unknown';
+    const hunting = huntingLabels[dataQualityMeta.advancedHuntingRefresh] || 'refresh status unknown';
+    return `${collection} · ${machineCoverage} · Advanced Hunting ${hunting}`;
+}
+
+function updateStats(reportId = activeReportId) {
     const cache = getAggregateCache();
-    const cacheKey = getCurrentSelectionCacheKey();
+    const { rows: statsRows, label, key: cacheKey } = getReportScope(reportId);
     let counts = cache.selectionSeverityCountsKey === cacheKey ? cache.selectionSeverityCounts : null;
 
     if (!counts) {
         counts = createEmptySeverityCounts();
-        const statsRows = getActiveRowsForCurrentSelection();
         for (let i = 0, len = statsRows.length; i < len; i++) {
             switch (statsRows[i].VulnerabilitySeverityLevel) {
                 case 'Critical': counts.Critical++; break;
@@ -565,6 +600,14 @@ function updateStats() {
     els.high.textContent = counts.High;
     els.medium.textContent = counts.Medium;
     els.low.textContent = counts.Low;
+
+    document.getElementById('scopeSummary').textContent =
+        `${getDashboardDataHealthText()} · Window ${formatDateBounds(filterState)} · ${label} (${statsRows.length.toLocaleString()})`;
+    document.getElementById('emptyReport').hidden = statsRows.length !== 0;
+    document.getElementById('resetEmptyReport').hidden = !vulnerabilityData.length;
+    document.getElementById('emptyReportMessage').textContent = vulnerabilityData.length
+        ? 'No results for this scope. Check the date window or reset filters.'
+        : 'The loaded dataset contains no findings.';
     publishDashboardDiagnostics();
 }
 
@@ -572,8 +615,9 @@ function updateStats() {
  * Render data quality summary for the loaded dataset.
  */
 function updateDataQualitySummary() {
+    const coverage = document.getElementById('dataSourceCoverage');
+    if (coverage) coverage.textContent = getDashboardCoverageText();
     if (!document.querySelector('.data-quality-panel')) return;
-    if (!Array.isArray(vulnerabilityData) || vulnerabilityData.length === 0) return;
 
     const setText = (id, value) => {
         const element = document.getElementById(id);

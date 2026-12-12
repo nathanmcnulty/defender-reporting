@@ -6,21 +6,23 @@
  * Render remediation chart with custom styling
  */
 function renderRemediationChart() {
+    const note = document.getElementById('remediationEvidenceNote');
+    if (note) note.textContent = INFERRED_RESOLUTION_NOTE;
     const canvas = document.getElementById('remediationChart');
     if (!canvas) return;
     
-    const context = canvas.getContext('2d');
-    
     const { startDate, endDate } = filterState;
-    
-    if (!startDate || !endDate) {
-        logDebug('No date range selected for remediation chart');
+    if (!prepareReportChart(canvas, remediationChartInstance)) {
+        remediationChartInstance = null;
         return;
     }
+    const context = canvas.getContext('2d');
+
     const chartData = getRemediationChartData();
     const { sortedDates, severityCounts, totalRemediationCounts, deviceCounts } = chartData;
     
     // Find the index where we transition from actual data to projected (dashed) data
+    describeReportChart(canvas, `Inferred resolutions totaled ${totalRemediationCounts.reduce((sum, value) => sum + value, 0)}.`);
     const cutoffIndex = sortedDates.findIndex(date => date > mostRecentLastSeenDate);
     const remDataArrays = [severityCounts.Critical, severityCounts.High, severityCounts.Medium, severityCounts.Low, totalRemediationCounts, deviceCounts];
 
@@ -88,7 +90,7 @@ function renderRemediationChart() {
                         segment: createSegmentStyle(cutoffIndex)
                     },
                     {
-                        label: 'Total Remediations',
+                        label: 'Total Inferred Resolutions',
                         data: totalRemediationCounts,
                         borderColor: '#9c27b0',
                         backgroundColor: 'rgba(156, 39, 176, 0.3)',
@@ -126,7 +128,7 @@ function renderRemediationChart() {
                 plugins: {
                     title: {
                         display: true,
-                        text: 'Remediation Activity Over Time',
+                        text: 'Inferred Resolutions by Last Vulnerable Observation',
                         font: { size: 16 }
                     },
                     legend: {
@@ -143,7 +145,7 @@ function renderRemediationChart() {
                         stacked: false,
                         title: {
                             display: true,
-                            text: 'Remediations'
+                            text: 'Inferred Resolutions'
                         },
                         position: 'left'
                     },
@@ -182,6 +184,7 @@ function getRemediationDetailsPager() {
             containerId: 'remediationDetailsTableBody',
             scrollInfoId: 'remediationDetailsScrollInfo',
             pageSize: TABLE_PAGE_SIZE,
+            emptyStateHtml: '<tr><td colspan="6">No matching results.</td></tr>',
             allItemsLabel: 'rows',
             appendRange: appendRemediationDetailsRows
         });
@@ -210,11 +213,11 @@ function renderRemediationDetailsTablePage() {
  * Append a single row to the remediation details table
  */
 function createRemediationDetailsRow(data, index) {
-    const total = data.devices.size * data.vulnerabilities.size;
+    const total = data.details.length;
     const row = document.createElement('tr');
     row.dataset.rowIndex = String(index);
     row.innerHTML = `
-        <td>${escapeHtml(data.date)}</td>
+        <td><button type="button" class="detail-button" aria-haspopup="dialog" aria-label="Inferred resolution details for ${escapeHtml(data.date)} · ${escapeHtml(data.remediation)}">${escapeHtml(data.date)}</button></td>
         <td>${data.remediationHtml}</td>
         <td class="update-details-column">${data.updateHtml}</td>
         <td>${data.devices.size}</td>
@@ -271,7 +274,7 @@ function sortRemediationDetailsTable(columnIndex) {
             case 2: aValue = a.updateValue || ''; bValue = b.updateValue || ''; break;
             case 3: aValue = a.devices.size; bValue = b.devices.size; break;
             case 4: aValue = a.vulnerabilities.size; bValue = b.vulnerabilities.size; break;
-            case 5: aValue = a.devices.size * a.vulnerabilities.size; bValue = b.devices.size * b.vulnerabilities.size; break;
+            case 5: aValue = a.details.length; bValue = b.details.length; break;
         }
 
         if (aValue < bValue) return ascending ? -1 : 1;

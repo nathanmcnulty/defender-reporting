@@ -854,6 +854,7 @@ RelevantSoftware
         return [PSCustomObject]@{
             Success = $false
             RecordCount = 0
+            NonEmptyQueryCount = 0
             OutputFile = $null
             MigratedLegacy = $false
         }
@@ -909,6 +910,7 @@ RelevantSoftware
             return [PSCustomObject]@{
                 Success = $true
                 RecordCount = ($cveResults.Count + $deviceUserResults.Count + $inventoryResults.Count)
+                NonEmptyQueryCount = @($cveResults.Count, $deviceUserResults.Count, $inventoryResults.Count).Where({ $_ -gt 0 }).Count
                 OutputFile = $store.CurrentPath
                 MigratedLegacy = $store.MigratedLegacy
             }

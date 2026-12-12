@@ -1445,7 +1445,7 @@ function Test-NormalizedPayloadPreservesSingletonLookupArray {
             Assert-True ($cve.as -is [array] -and $cve.as.Count -eq 1) 'Serialized singleton affected-software indices must remain an array.'
             Assert-True ($payload.lookups.affSoftware[$cve.as[0]] -ceq 'Contoso: Legacy Agent') 'Serialized affected software must retain its source content.'
         }
-        Assert-True ((Get-DashboardPayloadCacheVersion) -eq 'dashboard-payload-cache-v9') 'Invalidate normalized payloads after compiled normalization semantic fixes.'
+        Assert-True ((Get-DashboardPayloadCacheVersion) -eq 'dashboard-payload-cache-v10') 'Invalidate normalized payloads after compiled normalization semantic fixes.'
     }
     finally {
         if (Test-Path -LiteralPath $tempRoot) { Remove-Item -LiteralPath $tempRoot -Recurse -Force }
@@ -2136,7 +2136,7 @@ function Test-NormalizedPayloadCacheVersionPreservesSourceData {
 
         $expectedVersion = Get-DashboardPayloadCacheVersion
         $expectedFingerprint = Get-FileSetFingerprint -Version $expectedVersion -Files @(Get-VulnerabilityPayloadFingerprintSourceFileSet -BasePath $tempRoot) -MetadataLines @('SkipObservedWindowMerge=False')
-        Assert-True ($expectedVersion -eq 'dashboard-payload-cache-v9') 'Expected the normalization semantics change to advance the payload cache version.'
+        Assert-True ($expectedVersion -eq 'dashboard-payload-cache-v10') 'Expected the normalization semantics change to advance the payload cache version.'
         Assert-True ($cacheEntry.Manifest.Version -eq $expectedVersion) 'Expected the payload manifest and cache fingerprint to share one version source.'
         Assert-True ($cacheEntry.Fingerprint -eq $expectedFingerprint) 'Expected the payload cache fingerprint to incorporate the current cache version.'
         Assert-True ((Test-Path -LiteralPath $currentPath -PathType Leaf) -and ((Get-FileSha256Hex -Path $currentPath) -eq $sourceSha256Before)) 'Expected replacing a stale payload cache to preserve source export bytes.'
@@ -2499,12 +2499,16 @@ function Test-CompiledBoundedContentNormalizationPipeDelimitedKeyParity {
         Publish-VulnContentStoreUnlocked -BasePath $tempRoot
         $result = Invoke-CompiledVersusInProcessNormalization -DataPath $tempRoot -Label 'pipe' -NewInventory { @{} }
         Assert-True ($null -ne $result.Compiled.CompiledMemoryTelemetry) 'Expected the pipe-key run to use the compiled bounded normalizer.'
-        foreach ($lookupName in @('software', 'cves', 'vendors')) {
-            $legacyCount = @($result.LegacyPayload.lookups.$lookupName).Count
-            $compiledCount = @($result.CompiledPayload.lookups.$lookupName).Count
-            Assert-True ($legacyCount -eq $compiledCount) ("Expected compiled {0} lookup count {1} to match the in-process pipe-joined key count {2}." -f $lookupName, $compiledCount, $legacyCount)
+        foreach ($payload in $result.LegacyPayload,$result.CompiledPayload) {
+            Assert-True ($payload.lookups.software.Count -eq 2 -and $payload.lookups.cves.Count -eq 2) 'Different field tuples must not share software or CVE indexes.'
+            foreach ($row in $payload.vulns) {
+                $expected = if ($payload.lookups.devices[$row[0]].id -eq 'device-001') { $first } else { $second }
+                $software = $payload.lookups.software[$row[2]]
+                $cve = $payload.lookups.cves[$row[1]]
+                Assert-True ($payload.lookups.vendors[$software.v] -ceq $expected.SoftwareVendor -and $software.n -ceq $expected.SoftwareName) 'Vendor or product changed across a pipe boundary.'
+                Assert-True ($cve.u -ceq $expected.CveBatchUrl -and $payload.lookups.batchTitles[$cve.bt] -ceq $expected.CveBatchTitle) 'CVE URL or title changed across a pipe boundary.'
+            }
         }
-        Assert-True (@($result.CompiledPayload.lookups.software).Count -eq 1 -and @($result.CompiledPayload.lookups.cves).Count -eq 1) 'Expected pipe-joined software and CVE keys to collapse exactly like the in-process string keys.'
         # The in-process update index never deduplicates across templates, so expanded parity requires exact per-field update keys.
         Assert-True (@($result.CompiledPayload.lookups.updates).Count -eq 2) 'Expected pipe-containing update fields to keep their exact per-row values.'
         $legacyRows = @($result.LegacyPayload.vulns | ForEach-Object { '{0}|{1}|{2}' -f $_[0], $_[1], $_[2] })
@@ -2700,6 +2704,9 @@ function Test-CompiledBoundedContentNormalizationNonStringPathParity {
         $templates[3]['dp'] = [Newtonsoft.Json.Linq.JArray]::Parse('[null,"","  ","path-standalone-surrogate"]')
         $templates[3]['rp'] = [Newtonsoft.Json.Linq.JValue]::CreateNull()
         $dictionaryJson = $dictionary.ToString([Newtonsoft.Json.Formatting]::None).Replace('"path-high-surrogate"', '"\ud800"').Replace('"path-low-surrogate"', '"\udc00"').Replace('"path-standalone-surrogate"', '"\ud800"')
+        # This case intentionally authors a content-only dictionary. Raw-backed
+        # readers would correctly repair the modified dictionary before use.
+        Remove-Item -LiteralPath (Get-VulnCurrentPath $tempRoot), (Join-Path $tempRoot $Script:VulnContentProvenanceFileName)
         Write-GzipTextFile -Path $dictionaryPath -Content $dictionaryJson
 
         $legacyPath = Join-Path $tempRoot 'legacy.json.gz'
@@ -3169,4 +3176,108 @@ function Test-CompiledBoundedContentNormalizationExpandedParity {
         Assert-True (@($invalidTailSummary.filterCatalog.devices).Count -eq 1) 'Expected lookup-first summary generation to stop before tokenizing vulnerability rows.'
     }
     finally { if (Test-Path -LiteralPath $tempRoot) { Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue } }
+}
+
+function Test-NormalizationRejectsInvalidContentReference {
+    [CmdletBinding()]
+    param()
+    $root = [IO.Directory]::CreateTempSubdirectory().FullName
+    try {
+        $included = Get-TestVulnRow -Id 'valid' -CveId 'CVE-2026-1234' -SnapshotDate '2026-05-01' -Version '1'
+        $excluded = Get-TestVulnRow -Id 'excluded' -CveId 'CVE-2026-1234' -SnapshotDate '2026-05-01' -Version '1'
+        $excluded.DeviceId = 'device-002'
+        $excluded.IsOnboarded = $false
+        Write-NdjsonRecordsFile -Path (Get-VulnCurrentPath $root) -Records @($included,$excluded)
+        Publish-VulnContentStoreUnlocked -BasePath $root
+        # Isolate content-only input so raw-backed repair cannot replace the injected reference.
+        Remove-Item -LiteralPath (Get-VulnCurrentPath $root) -Force
+        $refs = Get-VulnCurrentRefsPath $root
+        $validLines = (Read-GzipTextFile $refs).Trim()
+        Write-GzipTextFile $refs $validLines
+        $parity = Invoke-CompiledVersusInProcessNormalization -DataPath $root -Label valid -NewInventory { @{} }
+        Assert-True ($parity.Compiled.VulnCount -eq 1 -and $parity.Legacy.VulnCount -eq 1) 'Expected only the onboarded reference.'
+        $payload = "$root/invalid.json.gz"
+        $settings = @{
+            DataPath = $root
+            VulnOutputPath = "$root/rows.json"
+            PayloadOutputPath = $payload
+            Machines = @{}
+            AdvancedHuntingData = @{}
+            ConsumeLookupsOnPayloadClose = $true
+            SkipObservedWindowMerge = $true
+        }
+        $cases = @(
+            '{}', '["bad",0,0,null]', '["bad",0,0,null,null,1]', '[null,0,0,null,null]',
+            '["bad",-1,0,null,null]', '["bad",2,0,null,null]', '["bad",0,-1,null,null]',
+            '["bad",1,1,null,null]', '["bad",0,"0",null,null]', '["bad",1,0,{},null]',
+            '["valid",0,1,"2026-05-01","2026-05-01"]'
+        )
+        $i = 0
+        foreach ($bad in $cases) {
+            $ending = if ($i++ % 2) { "`r`n" } else { '' }
+            Write-GzipTextFile $refs "$validLines`n$bad$ending"
+            foreach ($disable in $true,$false) {
+                $failure = $null
+                try { $null = ConvertTo-NormalizedData @settings -DisableCompiledContentNormalization:$disable }
+                catch { $failure = $_.Exception }
+                Assert-True ($null -ne $failure -and !(Test-Path $payload)) "Invalid reference $i published a payload or passed (disable compiled = $disable)."
+            }
+        }
+        # The last malformed reference could otherwise disappear into the first interval.
+        $generator = Join-Path (Split-Path $PSScriptRoot -Parent) 'Generate-VulnerabilityDashboard.ps1'
+        foreach ($skip in $true,$false) {
+            [array]$options = if ($skip) { '-SkipObservedWindowMerge' }
+            $log = & pwsh -NoProfile -File $generator '-ExportMachineData:$false' -DirectoryPath $root -NormalizeOnly -NormalizedPayloadOutputPath $payload @options 2>&1 | Out-String
+            Assert-True ($LASTEXITCODE -ne 0 -and $log -match 'outside dictionary bounds' -and !(Test-Path $payload)) "Expected public rejection. $log"
+            foreach ($name in 'payloads','vuln-columns','observed-windows') {
+                $path = Get-DashboardCacheDirectory -BasePath $root -ChildPath $name -Create
+                Assert-True (@(Get-ChildItem $path -File -Recurse -Force).Count -eq 0) "Invalid reference published $name."
+            }
+        }
+    }
+    finally { Remove-Item $root -Recurse -Force }
+}
+
+function Test-NormalizationNewestWindowEvidence {
+    [CmdletBinding()]
+    param()
+    $rows = foreach ($case in @(
+        @('01','10','NEW'), @('03','06','OLD'),
+        @('14','19','EARLY'), @('17','21','LATER'), @('18','21','TIE-A'), @('18','21','TIE-B'),
+        @('26','27','FINAL-A'), @('26','27','FINAL-B')
+    )) {
+        $row = Get-TestVulnRow -Id 'merged' -CveId 'CVE-2026-1234' -SnapshotDate "2026-05-$($case[0])" -Version '1'
+        $row.LastSeenTimestamp = "2026-05-$($case[1])"
+        $row.RecommendedSecurityUpdate = $case[2]
+        $row.RecommendedSecurityUpdateId = if ($case[2] -like 'FINAL*') { 'same' } else { $case[2] }
+        $row
+    }
+    $expected = $null
+    foreach ($order in @(0..7),@(7..0),@(2,6,0,3,7,1,5,4)) {
+        $orderedRows = $rows[$order]
+        $merged = @(Merge-VulnObservedWindowRows -Rows $orderedRows)
+        $summary = ($merged | ForEach-Object { "$($_.FirstSeenTimestamp)/$($_.LastSeenTimestamp)/$($_.RecommendedSecurityUpdate)" }) -join ','
+        Assert-True ($summary -cmatch '^2026-05-01/2026-05-10/NEW,2026-05-14/2026-05-21/TIE-B,2026-05-26/2026-05-27/FINAL-[AB]$') "Wrong window evidence. $summary"
+        if (!$expected) { $expected = $summary }
+        Assert-True ($summary -ceq $expected) 'Row metadata changed with source order.'
+
+        $root = [IO.Directory]::CreateTempSubdirectory().FullName
+        try {
+            Write-NdjsonRecordsFile -Path (Get-VulnCurrentPath $root) -Records @($orderedRows[0])
+            Write-NdjsonRecordsFile -Path (Get-VulnHistoryRowsPath -BasePath $root -PeriodKey '2026Q2') -Records $orderedRows[1..7]
+            Publish-VulnContentStoreUnlocked -BasePath $root
+            foreach ($disable in $false,$true) {
+                $path = "$root/payload-$disable.json.gz"
+                $result = ConvertTo-NormalizedData -DataPath $root -VulnOutputPath "$root/rows.json" -PayloadOutputPath $path -ConsumeLookupsOnPayloadClose -Machines @{} -AdvancedHuntingData @{} -DisableCompiledContentNormalization:$disable
+                Assert-True ($result.VulnCount -eq 3) 'Expected three disjoint intervals.'
+                if (!$disable) { Assert-True ($null -ne $result.CompiledMemoryTelemetry) 'Expected compiled projection.' }
+                $payload = Read-GzipTextFile $path | ConvertFrom-Json -DateKind String
+                $actual = ($payload.vulns | ForEach-Object {
+                    "$($payload.lookups.dates[$_[4]])/$($payload.lookups.dates[$_[5]])/$($payload.lookups.updates[$_[7]].n)"
+                } | Sort-Object) -join ','
+                Assert-True ($actual -ceq $expected) "Unexpected payload evidence. Expected $expected, got $actual"
+            }
+        }
+        finally { Remove-Item $root -Recurse -Force }
+    }
 }

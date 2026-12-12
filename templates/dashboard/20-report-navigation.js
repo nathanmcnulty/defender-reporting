@@ -2,6 +2,8 @@
 // EVENT HANDLERS
 // =============================================================================
 
+let reportSwitchGeneration = 0;
+
 /**
  * Handle report view change from toolbar report controls.
  */
@@ -13,45 +15,81 @@ async function handleReportChange() {
     }
 
     const selectedReport = selector.value;
+    const generation = ++reportSwitchGeneration;
+    const isCurrent = () => generation === reportSwitchGeneration && selector.value === selectedReport && !pdfExportInProgress;
     if (reportRequiresChartRuntime(selectedReport) && typeof Chart === 'undefined') {
         const loadStatusMessage = `Loading chart runtime for ${REPORT_LABELS[selectedReport] || 'report'}...`;
         setDashboardStatus(loadStatusMessage);
         try {
             await ensureChartJsLoaded();
         } catch (error) {
+            if (!isCurrent()) return;
             console.error('Failed to load chart runtime:', error);
-            setDashboardStatus('Failed to load chart runtime. Please refresh and try again.', 'error');
+            selector.value = activeReportId;
+            syncReportNavigationUi();
+            syncUrlViewState();
+            // A filter may have committed while rendering was blocked by the pending switch.
+            scheduleVisibleReportRender(activeReportId, dirtyReports.has(activeReportId));
+            setDashboardStatus('Chart runtime failed to load. Select the report again to retry.', 'error');
             return;
-        } finally {
-            const status = document.getElementById('dashboardStatus');
-            if (status && status.textContent === loadStatusMessage && status.dataset.statusKind !== 'error') {
-                clearDashboardStatus();
-            }
         }
     }
 
-    if (pdfExportInProgress || selector.value !== selectedReport) {
-        return;
-    }
-
-    activeReportId = selectedReport;
-
-    // Hide all report sections
-    document.querySelectorAll('.report-section').forEach(section => {
-        section.classList.remove('active');
-    });
-
-    // Show selected report section
-    const activeSection = document.getElementById(selectedReport + '-section');
-    if (activeSection) {
-        activeSection.classList.add('active');
-    }
-
-    updateRemediationReportModeUi(selectedReport);
-    syncReportNavigationUi();
+    if (!isCurrent()) return;
+    const previousReport = activeReportId;
+    clearDashboardStatus();
+    activateReport(selectedReport);
+    if (previousReport !== selectedReport && filteredData.length >= LARGE_REPORT_ROW_THRESHOLD) releaseInactiveReportData(previousReport);
     syncUrlViewState();
     publishDashboardDiagnostics();
     scheduleVisibleReportRender(selectedReport);
+}
+
+function releaseInactiveReportData(reportId) {
+    const cache = getAggregateCache();
+    switch (reportId) {
+        case 'active-vulnerabilities':
+            cache.remediationTableData = null;
+            chartDataCache = null;
+            chartDataCacheKey = null;
+            remediationAllData = [];
+            renderRemediationTablePage();
+            break;
+        case 'remediation-activity':
+            cache.inferredResolutionRows = null;
+            cache.remediationDetailsData = null;
+            cache.remediationChartData = null;
+            remediationDetailsAllData = [];
+            renderRemediationDetailsTablePage();
+            break;
+        case 'impact-analysis':
+            cache.impactData = null;
+            cache.impactChartData = null;
+            cache.impactAnalysisTableData = null;
+            impactAnalysisAllData = [];
+            renderImpactAnalysisTablePage();
+            break;
+        case 'devices-by-remediation':
+            cache.devicesByRemediationData = null;
+            devicesByRemediationAllData = [];
+            renderDevicesByRemediationTablePage();
+            break;
+        case 'remediations-by-device':
+            cache.remediationsByDeviceData = null;
+            remediationsByDeviceAllData = [];
+            renderRemediationsByDeviceTablePage();
+            break;
+    }
+    dirtyReports.add(reportId);
+}
+
+function activateReport(reportId) {
+    activeReportId = reportId;
+    document.querySelectorAll('.report-section').forEach(section => {
+        section.classList.toggle('active', section.id === reportId + '-section');
+    });
+    updateRemediationReportModeUi(reportId);
+    syncReportNavigationUi();
 }
 
 function handleReportSelectorButtonClick(event) {
@@ -76,7 +114,7 @@ function handleReportSelectorPopoverClick(event) {
     }
 
     selectReportById(optionButton.dataset.reportId);
-    closeReportSelectorPopover();
+    closeReportSelectorPopover({ restoreFocus: true });
 }
 
 async function handleExportPdfClick(event) {
@@ -117,6 +155,7 @@ async function handleExportPdfClick(event) {
     }
 
     await exportToPDF();
+    button?.focus();
 }
 
 /**
@@ -201,7 +240,7 @@ function handleFilterChipClick(event) {
 function handleClearAllFilters() {
     if (pdfExportInProgress) return;
     closeActiveFilterPopover(false);
-    filterState = finalizeFilterState(assignDatePreset(createEmptyFilterState(), '1w'));
+    filterState = createDefaultFilterState();
     scheduleApplyFilters(true);
 }
 
@@ -272,6 +311,20 @@ function getScopedFilterOptions(filterKey, state = filterState) {
     const options = computeScopedFilterOptions(filterKey, scopedState);
     if (cache && cache.entries.size < FILTER_MULTISELECT_KEYS.length) cache.entries.set(cacheKey, options);
     return options;
+}
+
+function getScopedDeviceKeys(state) {
+    // Match the picker scope without generating labels, search strings or sorted records.
+    const scoped = state.deviceSearchNormalized ? { ...state, deviceSearchNormalized: '' } : state;
+    const keys = new Set();
+    for (let index = 0; index < vulnerabilityData.length; index++) {
+        const row = vulnerabilityData[index];
+        if (!keys.has(row._deviceFilterKey) && matchesFilterStateDate(row, scoped)
+            && matchesFilterStateNonDate(row, scoped, 'filterDeviceName')) {
+            keys.add(row._deviceFilterKey);
+        }
+    }
+    return keys;
 }
 
 function computeScopedFilterOptions(filterKey, scopedState) {
@@ -381,6 +434,7 @@ function getDraftSelectedCount(filterKey) {
 }
 
 function isFilterDefaultState(filterKey, state = filterState) {
+    if (filterKey === 'filterDeviceName' && state.deviceSearch) return false;
     if (filterKey === 'date') {
         return isDateFilterDefault(state);
     }
@@ -401,6 +455,7 @@ function isActiveFilterPopoverDirty() {
             || filterPopoverDraftState.endDate !== filterState.endDate;
     }
 
+    if (activeFilterPopoverKey === 'filterDeviceName' && filterState.deviceSearch !== filterPopoverDraftState.deviceSearch) return true;
     const config = FILTER_POPOVER_CONFIG[activeFilterPopoverKey];
     return filterPopoverDraftState[config.hasAnyKey] !== filterState[config.hasAnyKey]
         || !areStringArraysEqual(filterPopoverDraftState[config.stateKey], filterState[config.stateKey]);
@@ -664,7 +719,11 @@ function updateFilterPopoverSummary() {
     const totalCount = activeFilterPopoverOptions.length;
     const selectedCount = getDraftSelectedCount(activeFilterPopoverKey);
     if (subtitle) {
-        subtitle.textContent = formatFilterSelectionProgress(selectedCount, totalCount);
+        const hidden = filterPopoverDraftState.deviceNames.length - selectedCount;
+        const search = filterPopoverDraftState.deviceSearch;
+        subtitle.textContent = [formatFilterSelectionProgress(selectedCount, totalCount),
+            hidden > 0 ? `${hidden} outside scope` : '',
+            search ? `Saved search “${search}” applies. Reset Filter clears it.` : ''].filter(Boolean).join(' · ');
     }
 
     if (!summary) {
@@ -739,7 +798,12 @@ function renderActiveFilterPopover() {
 
     if (activeFilterPopoverKey === 'date') {
         body.classList.add('filter-popover-body--date');
+        const anchorDate = getReportingAnchorDate();
+        const presetNote = anchorDate
+            ? `Presets end on ${anchorDate}, the reporting date for this dataset.`
+            : 'Presets require a dated vulnerability observation.';
         body.innerHTML = `
+            <p>${escapeHtml(presetNote)}</p>
             <div class="filter-popover-date-presets">
                 ${Object.entries(DATE_PRESET_CONFIG).map(([value, label]) => `
                     <button type="button" class="date-range-option${filterPopoverDraftState.datePreset === value ? ' selected' : ''}" data-date-preset="${value}" aria-pressed="${filterPopoverDraftState.datePreset === value ? 'true' : 'false'}">${label}</button>
@@ -769,7 +833,7 @@ function renderActiveFilterPopover() {
 
     body.classList.add('filter-popover-body--options');
     body.innerHTML = `
-        ${shouldShowSearch ? `<input type="text" id="filterPopoverSearchInput" class="filter-search filter-popover-search" placeholder="${searchPlaceholder}" value="${escapeHtml(activeFilterPopoverSearchTerm)}">` : ''}
+        ${shouldShowSearch ? `<input type="text" id="filterPopoverSearchInput" class="filter-search filter-popover-search" aria-label="${searchPlaceholder}" placeholder="${searchPlaceholder}" value="${escapeHtml(activeFilterPopoverSearchTerm)}">` : ''}
         <div id="filterPopoverSummary" class="filter-popover-summary"></div>
         <div class="filter-popover-options" id="filterPopoverOptions">
             <div class="checkbox-item checkbox-item-all">
@@ -805,6 +869,7 @@ function positionFilterPopover(anchorButton) {
 }
 
 function closeActiveFilterPopover(refreshPills = true) {
+    const trigger = FILTER_POPOVER_CONFIG[activeFilterPopoverKey]?.buttonId;
     const popover = document.getElementById('filterPopover');
     const subtitle = document.getElementById('filterPopoverSubtitle');
     const body = document.getElementById('filterPopoverBody');
@@ -826,6 +891,7 @@ function closeActiveFilterPopover(refreshPills = true) {
     filterPopoverDraftState = null;
     resetActiveFilterPopoverState();
     if (refreshPills) renderFilterPills(filterState);
+    if (trigger) document.getElementById(trigger)?.focus();
 }
 
 function openFilterPopover(filterKey, anchorButton) {
@@ -851,9 +917,9 @@ function openFilterPopover(filterKey, anchorButton) {
 
     positionFilterPopover(anchorButton);
 
-    const autofocusTarget = document.getElementById('filterPopoverSearchInput')
-        || document.querySelector('#filterPopoverBody .date-range-option.selected')
-        || document.getElementById('filterPopoverApplyButton');
+    const autofocusTarget = popover?.querySelector(
+        '#filterPopoverSearchInput, .date-range-option.selected, #filterPopoverAllCheckbox:enabled'
+    ) || popover?.querySelector('#filterPopoverBody input:enabled, #filterPopoverResetButton:enabled, #filterPopoverCancelButton');
     autofocusTarget?.focus();
 }
 
@@ -872,6 +938,8 @@ function handleFilterPopoverClick(event) {
     if (target.id === 'filterPopoverResetButton') {
         filterPopoverDraftState = finalizeFilterState(resetFilterInState(cloneFilterState(filterPopoverDraftState), activeFilterPopoverKey));
         renderActiveFilterPopover();
+        const applyButton = document.getElementById('filterPopoverApplyButton');
+        (applyButton.disabled ? document.getElementById('filterPopoverCancelButton') : applyButton)?.focus();
         return;
     }
 
@@ -888,6 +956,7 @@ function handleFilterPopoverClick(event) {
     if (target.matches('[data-date-preset]')) {
         filterPopoverDraftState = finalizeFilterState(assignDatePreset(cloneFilterState(filterPopoverDraftState), target.dataset.datePreset));
         renderActiveFilterPopover();
+        document.querySelector('#filterPopoverBody .date-range-option.selected')?.focus();
     }
 }
 
@@ -986,6 +1055,8 @@ function handleSortButtonClick(event) {
  * Attach event listeners to filter controls
  */
 function attachEventListeners() {
+    attachReviewQueueEvents();
+    attachPeriodComparisonEvents();
     document.getElementById('reportSelector').addEventListener('change', handleReportChange);
     document.getElementById('reportSelectorButton')?.addEventListener('click', handleReportSelectorButtonClick);
     document.getElementById('reportSelectorPopover')?.addEventListener('click', handleReportSelectorPopoverClick);
@@ -993,6 +1064,12 @@ function attachEventListeners() {
     document.getElementById('copyViewLinkButton')?.addEventListener('click', handleCopyViewLinkClick);
     document.querySelectorAll('.report-mode-button').forEach(button => {
         button.addEventListener('click', handleRemediationReportModeChange);
+    });
+    document.getElementById('resetEmptyReport')?.addEventListener('click', () => {
+        if (pdfExportInProgress) return;
+        filterState = createDefaultFilterState();
+        scheduleApplyFilters(true);
+        document.getElementById('filterPillDate').focus();
     });
     document.getElementById('clearAllFiltersButton')?.addEventListener('click', handleClearAllFilters);
     document.querySelectorAll('.filter-pill').forEach(button => {

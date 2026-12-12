@@ -2,9 +2,8 @@
 // INITIALIZATION
 // =============================================================================
 
-/**
- * Initialize the dashboard on page load
- */
+let dashboardDataLoaded = false;
+
 async function init() {
     const initStart = performance.now();
     console.time('[perf] init total');
@@ -32,23 +31,40 @@ async function init() {
     logDebug('Initializing dashboard with', vulnerabilityData.length, 'vulnerabilities');
     if (!lookups || !dashboardPayloadSummary || !dashboardConfig.payloadSummaryUrl) {
         buildDeviceFilterCatalog();
-        populateFilters();
     }
+    populateFilters();
+    dashboardDataLoaded = true;
     updateDataQualitySummary();
     initializeReportNavigationControls();
     applyUrlViewState();
-    activeReportId = getCurrentReportId();
-    syncReportNavigationUi();
+    activateReport(getCurrentReportId());
     if (reportRequiresChartRuntime(activeReportId)) {
         await ensureChartJsLoaded();
     }
     attachEventListeners();
     setupInfiniteScroll();
     updateViewShareButtonVisibility();
-    updateRemediationReportModeUi(activeReportId);
     initialReportStart = initStart;
     initialPaintOpportunityStart = initStart;
     scheduleApplyFilters(true);
+}
+
+function prepareReportChart(canvas, instance) {
+    const available = Boolean(filterState.startDate && filterState.endDate);
+    if (canvas.parentElement) canvas.parentElement.hidden = !available;
+    if (!available) {
+        instance?.destroy();
+        document.getElementById(canvas.id + 'Summary').textContent =
+            'Choose both a start and end date to display the chart.';
+    }
+    return available;
+}
+
+function describeReportChart(canvas, summary) {
+    const projection = filterState.endDate > mostRecentLastSeenDate && mostRecentLastSeenDate
+        ? ` Latest activity was ${mostRecentLastSeenDate}. Later dates have no observations.` : '';
+    document.getElementById(canvas.id + 'Summary').textContent =
+        `${formatDateBounds(filterState)}. ${summary}${projection}`;
 }
 
 function assertReportChartRendered(canvasId, instance) {
@@ -87,6 +103,7 @@ function renderRemediationsByDeviceReport() {
 }
 
 function renderReport(reportId, force = false) {
+    if (reportId === activeReportId) updateStats(reportId);
     if (!force && !dirtyReports.has(reportId) && initializedReports.has(reportId)) {
         publishDashboardDiagnostics();
         return;

@@ -10,6 +10,7 @@ __CSS_BLOCK__
     <main class="container" id="dashboardMain">
         <div id="dashboardStatus" class="dashboard-status" role="status" aria-live="polite" hidden></div>
 
+        <p id="scopeSummary" class="scope-summary" role="status"></p>
         <!-- Stats Summary -->
         <div class="stats-summary" id="statsSummary" aria-live="polite" aria-label="Vulnerability statistics">
             <div class="stat-card critical">
@@ -112,12 +113,71 @@ __CSS_BLOCK__
             </div>
         </div>
 
+        <div id="emptyReport" role="status" hidden>
+            <span id="emptyReportMessage"></span>
+            <button type="button" class="clear-filters-btn" id="resetEmptyReport">Reset filters to latest activity week</button>
+        </div>
+        <details class="review-workflow" id="reviewQueuePanel">
+            <summary>Remediation worklist</summary>
+            <p>Build a worklist from the dashboard filters and findings open on the reporting end date. Known exploited findings come first, followed by available exploits, severity, support status and age. Missing enrichment stays unknown.</p>
+            <form id="reviewQueueForm" class="review-workflow-controls">
+                <label>Exploit signal
+                    <select id="reviewQueueRisk">
+                        <option value="">All findings</option>
+                        <option value="known">Known exploited</option>
+                        <option value="exploit">Exploit available</option>
+                    </select>
+                </label>
+                <label>Minimum observation age (days)
+                    <input id="reviewQueueAge" type="number" min="0" max="36500" value="0">
+                </label>
+                <label><input id="reviewQueueSupport" type="checkbox"> Out of support</label>
+                <button type="submit">Build worklist</button>
+                <button type="button" id="reviewQueueCsv" disabled>Download CSV</button>
+            </form>
+            <p id="reviewQueueStatus" role="status"></p>
+            <div class="review-workflow-controls">
+                <button type="button" id="reviewQueuePrevious" aria-disabled="true">Previous</button>
+                <button type="button" id="reviewQueueNext" aria-disabled="true">Next</button>
+            </div>
+            <div class="review-workflow-table">
+                <table aria-label="Remediation worklist findings">
+                    <thead><tr>
+                        <th scope="col">Device</th><th scope="col">CVE</th><th scope="col">Software</th>
+                        <th scope="col">Severity</th><th scope="col">First observed</th><th scope="col">Priority signals</th><th scope="col">Recommended action</th>
+                    </tr></thead>
+                    <tbody id="reviewQueueRows"></tbody>
+                </table>
+            </div>
+        </details>
+
+        <details class="review-workflow" id="reviewComparisonPanel">
+            <summary>Period comparison</summary>
+            <p>Compare open findings at two dates within the same device, group, platform and severity filters. Inferred resolution requires later device activity. Changes in devices with findings can reflect scope or coverage changes.</p>
+            <form id="reviewComparisonForm" class="review-workflow-controls">
+                <label>Baseline date <input id="reviewComparisonBaseline" type="date" required></label>
+                <label>Comparison date <input id="reviewComparisonDate" type="date" required></label>
+                <button type="submit">Compare dates</button>
+                <button type="button" id="reviewComparisonPdf" disabled>Download review PDF</button>
+            </form>
+            <p id="reviewComparisonStatus" role="status"></p>
+            <p id="reviewComparisonCoverage"></p>
+            <div class="review-workflow-table">
+                <table aria-label="Finding changes and device coverage">
+                    <thead><tr><th scope="col">Change</th><th scope="col">Count</th></tr></thead>
+                    <tbody id="reviewComparisonRows"></tbody>
+                </table>
+            </div>
+            <ul id="reviewComparisonPriorities" aria-label="Unresolved priorities"></ul>
+        </details>
+
         <!-- Active Vulnerabilities Report Section -->
         <div id="active-vulnerabilities-section" class="report-section active">
             <!-- Chart -->
             <div class="chart-container">
-                <canvas id="vulnerabilityChart"></canvas>
+                <canvas id="vulnerabilityChart" role="img" aria-labelledby="vulnerabilityChartSummary"></canvas>
             </div>
+            <p class="chart-summary" id="vulnerabilityChartSummary"></p>
 
             <!-- Remediation Table -->
             <div class="table-container">
@@ -150,20 +210,23 @@ __CSS_BLOCK__
         <div id="remediation-activity-section" class="report-section">
             <!-- Remediation Chart -->
             <div class="chart-container">
-                <canvas id="remediationChart"></canvas>
+                <canvas id="remediationChart" role="img" aria-labelledby="remediationChartSummary"></canvas>
             </div>
+            <p class="chart-summary" id="remediationChartSummary"></p>
+
+            <p id="remediationEvidenceNote" class="chart-summary"></p>
 
             <!-- Remediation Details Table -->
             <div class="table-container">
                 <table id="remediationDetailsTable">
                     <thead>
                         <tr>
-                            <th scope="col" aria-sort="none"><button type="button" class="sort-button" data-sort-table="remediation-details" data-column-index="0">Date</button></th>
+                            <th scope="col" aria-sort="none"><button type="button" class="sort-button" data-sort-table="remediation-details" data-column-index="0">Last Vulnerable Observation</button></th>
                             <th scope="col" aria-sort="none"><button type="button" class="sort-button" data-sort-table="remediation-details" data-column-index="1">Remediation</button></th>
                             <th scope="col" class="update-details-column" aria-sort="none"><button type="button" class="sort-button" data-sort-table="remediation-details" data-column-index="2">Update Details</button></th>
-                            <th scope="col" aria-sort="none"><button type="button" class="sort-button" data-sort-table="remediation-details" data-column-index="3">Assets Remediated</button></th>
-                            <th scope="col" aria-sort="none"><button type="button" class="sort-button" data-sort-table="remediation-details" data-column-index="4">Vulnerabilities Remediated</button></th>
-                            <th scope="col" aria-sort="none"><button type="button" class="sort-button" data-sort-table="remediation-details" data-column-index="5">Total Vulnerabilities Remediated</button></th>
+                            <th scope="col" aria-sort="none"><button type="button" class="sort-button" data-sort-table="remediation-details" data-column-index="3">Devices with Inferred Resolutions</button></th>
+                            <th scope="col" aria-sort="none"><button type="button" class="sort-button" data-sort-table="remediation-details" data-column-index="4">Distinct CVEs</button></th>
+                            <th scope="col" aria-sort="none"><button type="button" class="sort-button" data-sort-table="remediation-details" data-column-index="5">Inferred Resolutions</button></th>
                         </tr>
                     </thead>
                     <tbody id="remediationDetailsTableBody">
@@ -182,8 +245,10 @@ __CSS_BLOCK__
         <div id="impact-analysis-section" class="report-section">
             <!-- Impact Analysis Chart -->
             <div class="chart-container">
-                <canvas id="impactChart"></canvas>
+                <canvas id="impactChart" role="img" aria-labelledby="impactChartSummary"></canvas>
             </div>
+            <p class="chart-summary" id="impactChartSummary"></p>
+            <p class="chart-summary">Impact score is distinct devices multiplied by distinct CVEs. Finding rows count matching observations.</p>
 
             <!-- Impact Analysis Table -->
             <div class="table-container">
@@ -196,11 +261,12 @@ __CSS_BLOCK__
                             <th scope="col" aria-sort="none"><button type="button" class="sort-button" data-sort-table="impact-analysis" data-column-index="3">Devices</button></th>
                             <th scope="col" aria-sort="none"><button type="button" class="sort-button" data-sort-table="impact-analysis" data-column-index="4">CVE IDs</button></th>
                             <th scope="col" aria-sort="none"><button type="button" class="sort-button" data-sort-table="impact-analysis" data-column-index="5">Impact Score</button></th>
+                            <th scope="col" aria-sort="none"><button type="button" class="sort-button" data-sort-table="impact-analysis" data-column-index="6">Finding Rows</button></th>
                         </tr>
                     </thead>
                     <tbody id="impactAnalysisTableBody">
                         <tr>
-                            <td colspan="6" class="loading">Loading data...</td>
+                            <td colspan="7" class="loading">Loading data...</td>
                         </tr>
                     </tbody>
                 </table>
@@ -233,13 +299,15 @@ __CSS_BLOCK__
         <div class="dashboard-footer-row pdf-exclude">
             <details class="data-quality-footer" aria-label="Data quality diagnostics">
                 <summary>Data Quality Diagnostics</summary>
+                <p id="dataSourceCoverage"></p>
 __DATA_QUALITY_SECTION__
             </details>
             <div class="dashboard-footer-actions">
+                <label id="viewDatePolicyLabel" hidden>Link dates <select id="viewDatePolicy"><option value="fixed">Fixed dates</option><option value="rolling">Roll with latest snapshot</option></select></label>
                 <button id="copyViewLinkButton" type="button" class="footer-action-button" hidden>Copy View Link</button>
                 <div id="remediationReportToolbar" class="report-mode-toolbar" hidden>
                     <div class="report-mode-group" role="group" aria-labelledby="remediationModeLabel">
-                        <span id="remediationModeLabel" class="report-mode-label">Include resolved vulnerabilities</span>
+                        <span id="remediationModeLabel" class="report-mode-label">Include historical findings</span>
                         <div class="report-mode-buttons">
                             <button id="remediationModeRangeButton" type="button" class="report-mode-button" data-remediation-report-mode="range" aria-pressed="false">Yes</button>
                             <button id="remediationModeSnapshotButton" type="button" class="report-mode-button is-active" data-remediation-report-mode="snapshot" aria-pressed="true">No</button>

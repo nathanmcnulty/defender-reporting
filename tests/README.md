@@ -67,6 +67,30 @@ files before running it. Without those files it explicitly reports that real
 PDF generation was not run. Image capture in this Node test is stubbed; browser
 canvas rendering, visual readability and the final user download remain separate.
 
+Run `node tests/Assert-DashboardDeviceScope.js` for deterministic device scope
+and operation counts. Timings are diagnostic. For browser coverage, generate a
+SelfContained dashboard from synthetic input with real cached libraries. With
+Playwright and Chromium installed, run the following command.
+
+```sh
+node tests/Check-DashboardScopeBrowser.js path/to/VulnerabilityDashboard.html
+```
+
+The test intercepts requests locally, substitutes a synthetic compressed payload
+and checks five shared views, failed and delayed switches, keyboard and mobile
+evidence, and real PDF downloads. It checks the captured header, document
+definition and downloaded PDF image counts. It deliberately injects a failed
+chart runtime and a broken payload, which produce expected console errors.
+
+For an optional local timing comparison run
+`node tests/Measure-DashboardDevicePill.js baseline.html candidate.html` on
+SelfContained builds of the January 1-2, 2026 two-row synthetic fixture. It
+repeats one finding across synthetic devices, alternates between two explicit
+device selections and records 30 samples after six warmups. Timings cover
+synchronous filter work, elapsed time through the report render callback, and
+picker click through forced layout. These diagnostics exclude presentation
+time and do not qualify full-scale performance.
+
 See [the generation protocol](../docs/export-generation-publication.md) for
 legacy cutover, failure recovery and retention boundaries. The in-memory storage
 test does not establish actual Azure conditional requests or runtime acceptance.
@@ -482,7 +506,11 @@ Recommended acceptance process for large import changes:
 
 For a final large-data acceptance run, use the guarded validation harness rather than invoking a runbook job manually. It backs up the published runbook and the `exports`/`dashboards` containers, deploys the generated candidate, seeds the selected dataset, downloads the published dashboard, verifies required artifacts and counts, performs source-to-dashboard parity, and restores the previous state in `finally` cleanup. Every Azure CLI operation must target the intended subscription explicitly.
 
-The selected storage account is passed to the Automation job as well as used for seeding and evidence collection. `ContentReplay` includes the machine, Advanced Hunting, and NVD artifacts when present, in addition to the content dictionary and reference files; `RawReplay` includes the same enrichment artifacts alongside raw snapshot exports. Use an isolated account and runbook: restoration verifies file contents, not blob metadata or concurrent writes.
+The selected storage account is passed to the Automation job as well as used for seeding and evidence collection. `ContentReplay` includes the machine, Advanced Hunting, and NVD artifacts when present, in addition to the content dictionary and reference files; `RawReplay` includes the same enrichment artifacts alongside raw snapshot exports. Use a dedicated storage account and runbook with no pending draft. Pause schedules and other writers first. The create-only lock in `dashboards/_validation/Invoke-AzureRunbookValidation.lock.json` coordinates validators sharing that account. Other publishers do not honor it.
+
+The harness needs access to read and restore blob index tags and metadata as well as content. It checks online Hot, Cool and Cold block blobs, including paths, lengths, SHA-256, HTTP content settings, tier, tags and metadata. Service-generated ETags, timestamps, snapshots and version history are outside this comparison. Protect the backup directory as private data.
+
+Only status from the started Automation job ID and its first matching run ID counts toward progress or terminal evidence. The current candidate must report `publicationOutcome` and `exportGeneration` in the existing latest status document. Another job can overwrite this document and leave insufficient evidence. A stop request alone never permits restoration. If termination is uncertain, leave the lock in place and confirm the actual job has finished before recovering from the backup. If restoration fails, check each component against `backup/backup-manifest.json` and verify the lock still belongs to this validation before conditional release.
 
 Candidate deployment and restoration send the file's raw bytes to the ARM runbook draft-content endpoint (`2023-11-01`, `text/powershell`), then publish. This preserves CRLF/LF, UTF-8 BOMs, and trailing newlines that CLI text ingestion can normalize. Restoration downloads the published content and checks its SHA-256 against the backup, along with every export/dashboard file's bytes and hash. `-FailureInjectionPoint AfterDeploy -ExpectedTotalRows 1 -Execute -Confirm:$false` exercises backup, deployment, and restoration without seeding exports or starting a runbook job; the injected error is expected only when restoration evidence also matches.
 

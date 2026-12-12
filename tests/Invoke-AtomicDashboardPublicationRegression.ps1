@@ -41,7 +41,8 @@ if ($LASTEXITCODE -ne 0) { throw 'The configured jq executable could not run.' }
 $parseErrors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($RunbookSourcePath, [ref]$null, [ref]$parseErrors)
 if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
-foreach ($name in @('Export-ToBlobStorage', 'Get-DashboardBlobContentType', 'Compress-GzipFile')) {
+foreach ($name in @('Export-ToBlobStorage', 'Register-DashboardPublicationAttempt', 'Write-DashboardPublicationReceipt', 'Get-DashboardBlobContentType', 'Compress-GzipFile',
+    'Write-PipelineExecutionStatus', 'Get-PipelineMemorySnapshot', 'Add-PipelineMemorySample', 'Get-PipelineMemorySummary', 'Resolve-PipelineExecutionHostDescriptor')) {
     $definition = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $true)
     . ([scriptblock]::Create($definition.Extent.Text))
 }
@@ -70,7 +71,7 @@ foreach ($branch in $readerBranches) {
     if ($branch.Clauses[0].Item2.Extent.Text -notlike '*Get-DashboardReferenceHtmlFromPath -Path*' -or $branch.ElseClause.Extent.Text -notlike '*Get-Content -LiteralPath* -Raw*') { throw 'Metadata reader branch must keep the bounded reader with a legacy whole-HTML opt-out.' }
 }
 $publisherCalls = @($ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq 'Export-ToBlobStorage' }, $true))
-if ($publisherCalls.Count -ne 3 -or @($publisherCalls | Where-Object { $_.Extent.Text -notlike '*-UseBoundedPublicationMetadataReader $UseBoundedPublicationMetadataReader*' }).Count) { throw 'Pipeline export calls must forward the reader flag.' }
+if ($publisherCalls.Count -ne 1 -or @($publisherCalls | Where-Object { $_.Extent.Text -notlike '*-UseBoundedPublicationMetadataReader $UseBoundedPublicationMetadataReader*' }).Count) { throw 'Pipeline export calls must forward the reader flag.' }
 $Script:BlobContainers = @{ Exports = 'exports'; Dashboards = 'dashboards' }
 $Script:BlobAccessTiers = @{ Exports = 'Hot'; Dashboards = 'Hot' }
 $Script:DashboardBlobName = 'VulnerabilityDashboard.html'
@@ -120,6 +121,24 @@ function Publish-ExportGeneration {
     param($AccountName, $StorageToken, $ExportsPath, $Snapshot, $UseGzip)
     Assert-True ([object]::ReferenceEquals($Snapshot, $script:ReadExportSnapshot)) 'Dashboard publication must forward the snapshot captured before export input reads.'
     $script:ExportTransactionCalls++
+    return ('a' * 32)
+}
+$script:ActiveExportGeneration = 'a' * 32
+$script:FailReceipt = $false
+function Get-ExportPublicationSnapshot {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', '', Justification = 'Publication pointer mock.')]
+    param([string]$AccountName, [string]$StorageToken)
+    return [pscustomobject]@{ Manifest = [pscustomobject]@{ Generation = $script:ActiveExportGeneration } }
+}
+function Get-PipelineStatusSnapshot {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', '', Justification = 'In-memory status snapshot.')]
+    param([string]$AccountName, [string]$StorageToken)
+    $bytes = $script:Blobs[$Script:PipelineStatusBlobName]
+    if (-not $bytes) { return @{ ETag = $null; Status = $null } }
+    return @{
+        ETag = Get-BlobHash $bytes
+        Status = [Text.Encoding]::UTF8.GetString($bytes) | ConvertFrom-Json -AsHashtable -DateKind String
+    }
 }
 function Get-BlobList {
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', '', Justification = 'Scoped mock uses the production Blob signature.')]
@@ -139,9 +158,12 @@ function Get-BlobContent {
 function Set-BlobContent {
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'In-memory regression mock.')]
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', '', Justification = 'Scoped mock uses the production Blob signature.')]
-    param($AccountName, $Container, $BlobName, $SourcePath, $StorageToken, $ContentType, $AccessTier, $Conditions)
+    param($AccountName, $Container, $BlobName, $SourcePath, $StorageToken, $ContentType, $AccessTier, $Conditions = @{})
     if ($Container -ne 'dashboards') { return }
     if ($Conditions['If-None-Match'] -eq '*' -and $script:Blobs.ContainsKey($BlobName)) { throw '412 immutable blob exists' }
+    if ($BlobName -like '_publication/dashboard.*.json' -and $Conditions.ContainsKey('If-Match') -and
+        $Conditions['If-Match'] -cne (Get-BlobHash $script:Blobs[$BlobName])) { throw '412 stale publication record ETag' }
+    if ($script:FailReceipt -and $BlobName -eq '_publication/dashboard.receipts.json') { throw 'Injected receipt upload failure' }
     if ($BlobName -in $Script:DashboardTrackedBlobNames) {
         if ($Conditions['x-ms-lease-id'] -ne 'fixture-lease' -or -not $script:LockHeld) { throw '412 stale root lease' }
         if ($Conditions['If-Match'] -ne (Get-BlobHash $script:Blobs[$BlobName])) { throw '412 stale root ETag' }
@@ -175,11 +197,17 @@ function Invoke-ServingFixture {
 out=
 headers=
 url=
+head_request=0
+if_none_match=
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --output) out=$2; shift 2 ;;
         --dump-header) headers=$2; shift 2 ;;
-        --header) shift 2 ;;
+        --head) head_request=1; shift ;;
+        --write-out) shift 2 ;;
+        --header)
+            case "$2" in 'If-None-Match: '*) if_none_match=${2#If-None-Match: } ;; esac
+            shift 2 ;;
         http*) url=$1; shift ;;
         *) shift ;;
     esac
@@ -189,11 +217,18 @@ case "$url" in
     https://fixture.blob.core.windows.net/dashboards/*) name=${url#https://fixture.blob.core.windows.net/dashboards/} ;;
     *) echo 'Unexpected remote URI' >&2; exit 97 ;;
 esac
+if [ "$head_request" = 1 ]; then
+    [ -f "$FIXTURE_REMOTE/$name" ] || exit 22
+    etag=$(printf '"%s"' "$(sha256sum "$FIXTURE_REMOTE/$name" | cut -d' ' -f1)")""
+    if [ "$if_none_match" = "$etag" ]; then printf 304; else printf 200; fi
+    exit 0
+fi
 printf '%s\n' "$name" >> "$FIXTURE_LOG"
 [ "$name" != "${FAIL_BLOB:-}" ] || exit 22
 cp "$FIXTURE_REMOTE/$name" "$out" || exit 22
 if [ -n "$headers" ]; then
-    printf 'x-ms-meta-sha256: %s\r\n' "$(sha256sum "$out" | cut -d' ' -f1)" > "$headers"
+    digest=$(sha256sum "$out" | cut -d' ' -f1)
+    printf 'ETag: "%s"\r\nx-ms-meta-sha256: %s\r\n' "$digest" "$digest" > "$headers"
 fi
 '@
     Write-Utf8File -Path "$FixturePath/bin/curl" -Content ($mockCurl -replace "`r`n", "`n")
@@ -243,11 +278,28 @@ sh "$fixture/startup.sh"
     Assert-True ($LASTEXITCODE -eq 0) 'Generated container shell rejected the complete generation.'
     $oldIndexHash = (Get-FileHash "$FixturePath/data/index.html").Hash
     Assert-True ($oldIndexHash -eq (Get-FileHash "$FirstRoot/$RootName").Hash) 'Fresh sync did not publish the exact candidate HTML.'
+    $downloadCount = @(Get-Content "$FixturePath/requests.txt").Count
+    foreach ($poll in 1..60) {
+        & $bash -c $invoke
+        Assert-True ($LASTEXITCODE -eq 0) 'Conditional polling rejected the unchanged verified dashboard.'
+    }
+    Assert-True (@(Get-Content "$FixturePath/requests.txt").Count -eq $downloadCount) 'Sixty unchanged polls downloaded the root or a dependency body.'
+    if (-not $Embedded) {
+        $repairName = @(Get-DashboardRequiredAssetName -Html (Get-Content "$FirstRoot/$RootName" -Raw) -HtmlBlobName $RootName)[0]
+        Write-Utf8File -Path "$FixturePath/data/$repairName" -Content 'corrupt local dependency'
+        & $bash -c $invoke
+        Assert-True ($LASTEXITCODE -eq 0) 'Corrupt local dependency was not repaired.'
+        Assert-True ((Get-FileHash "$FixturePath/data/$repairName").Hash -eq (Get-FileHash "$FirstRoot/$repairName").Hash) 'Repaired dependency does not match the verified generation.'
+    }
     $oldFiles = @(Get-ChildItem "$FixturePath/data" -Recurse -File)
     $oldHashes = @{}
     foreach ($file in $oldFiles) { $oldHashes[$file.FullName] = (Get-FileHash $file.FullName).Hash }
     Copy-Item -Path "$NextRoot/*" -Destination "$FixturePath/remote" -Recurse -Force
     $html = Get-Content (Join-Path $NextRoot $RootName) -Raw
+    if ((Get-FileHash "$FixturePath/remote/$RootName").Hash -eq $oldIndexHash) {
+        $html += '<!-- next fixture publication -->'
+        Write-Utf8File -Path "$FixturePath/remote/$RootName" -Content $html
+    }
     $required = @(Get-DashboardRequiredAssetName -Html $html -HtmlBlobName $RootName)
     Assert-True ($required.Count -eq $(if ($Embedded) { 0 } else { 8 })) 'Shell fixture dependency count is incorrect.'
     $productionInvoke = $invoke.Replace('sh "$fixture/startup.sh"', 'sh "$fixture/production-call.sh"')
@@ -290,12 +342,29 @@ sh "$fixture/startup.sh"
     & $bash -c $invoke
     Assert-True ($LASTEXITCODE -eq 0) 'Complete rollover was rejected.'
     if ($Embedded) {
-        Assert-True ((Get-FileHash "$FixturePath/data/index.html").Hash -eq (Get-FileHash "$NextRoot/$RootName").Hash) 'Embedded rollover bytes mismatch.'
+        Assert-True ((Get-FileHash "$FixturePath/data/index.html").Hash -eq (Get-FileHash "$FixturePath/remote/$RootName").Hash) 'Embedded rollover bytes mismatch.'
         Write-Output 'Generated container shell: fresh embedded zero-dependency sync, rollover, production-context tr/index-rename failures and invalid config rejection passed.'
         return
     }
     foreach ($name in $required) { Assert-True ((Get-FileHash "$FixturePath/data/$name").Hash -eq (Get-FileHash "$NextRoot/$name").Hash) 'Serving dependency bytes mismatch.' }
     $prefix = Get-DashboardPublishedAssetPrefix -Html $html -HtmlBlobName $RootName
+    $firstHtml = Get-Content -LiteralPath (Join-Path $FirstRoot $RootName) -Raw
+    $previousPrefix = Get-DashboardPublishedAssetPrefix -Html $firstHtml -HtmlBlobName $RootName
+    $generationRoot = Join-Path "$FixturePath/data" (Split-Path $prefix.TrimEnd('/') -Parent)
+    $oldHealth = [datetime]::UtcNow.AddDays(-2)
+    $expiredGeneration = Join-Path $generationRoot ('d' * 32)
+    $recentGeneration = Join-Path $generationRoot ('e' * 32)
+    $unrelatedDirectory = Join-Path $generationRoot 'operator-notes'
+    [void](New-Item -ItemType Directory -Path $expiredGeneration, $recentGeneration, $unrelatedDirectory)
+    foreach ($directory in @($expiredGeneration, $unrelatedDirectory, (Join-Path "$FixturePath/data" $prefix), (Join-Path "$FixturePath/data" $previousPrefix))) {
+        [System.IO.Directory]::SetLastWriteTimeUtc($directory, $oldHealth)
+    }
+    & $bash -c $invoke
+    Assert-True ($LASTEXITCODE -eq 0) 'Pruning old local generations failed.'
+    Assert-True (-not (Test-Path $expiredGeneration)) 'Expired local generation remained.'
+    foreach ($directory in @($recentGeneration, $unrelatedDirectory, (Join-Path "$FixturePath/data" $prefix), (Join-Path "$FixturePath/data" $previousPrefix))) {
+        Assert-True (Test-Path $directory -PathType Container) 'Local cleanup removed protected, recent or unrelated data.'
+    }
     $legacyPrefix = [System.IO.Path]::GetFileNameWithoutExtension($RootName) + '.assets/'
     foreach ($name in $required) {
         $legacyName = $name.Replace($prefix, $legacyPrefix)
@@ -386,8 +455,12 @@ try {
             $versions += [pscustomobject]@{ Root = $root; Generation = $generation }
         }
         $publish = {
-            param($Root, [bool]$ExplicitRoot = $true, [bool]$UseBoundedPublicationMetadataReader = $true)
+            param($Root, [bool]$ExplicitRoot = $true, [bool]$UseBoundedPublicationMetadataReader = $true, [string]$RunId, [datetime]$StartedOnUtc)
             $rootParameter = @{}
+            if ($RunId) {
+                $rootParameter.PublicationRunId = $RunId
+                $rootParameter.PublicationStartedOnUtc = $StartedOnUtc
+            }
             if ($ExplicitRoot) { $rootParameter.DashboardRootPath = $Root }
             # Omit the flag for the default (bounded) reader; pass false only to exercise the legacy opt-out.
             if (-not $UseBoundedPublicationMetadataReader) { $rootParameter.UseBoundedPublicationMetadataReader = $false }
@@ -567,6 +640,62 @@ try {
             Assert-True (@($script:Blobs.Keys | Where-Object { $_ -like "*/generations/$($versions[1].Generation)/*" }).Count -eq 8) 'Previous complete generation was not retained.'
         }
         foreach ($reference in $untouchedReferences) { Assert-True ($script:Blobs.ContainsKey($reference)) 'Untouched compressed root PDF or conservative legacy dependency was pruned.' }
+        # The embedded fixture has no generation-specific assets, so give the competing roots distinct bytes.
+        Add-Content -LiteralPath (Join-Path $versions[1].Root $rootName) -Value '<!-- alternate publication fixture -->'
+        # Replay an older candidate against both a changed export generation and the same one.
+        $script:Blobs = $prior.Clone()
+        $started = [datetime]'2026-08-02T00:00:00Z'
+        & $publish $versions[2].Root $true $true ('3' * 32) $started
+        Assert-True ($Script:DashboardPublicationOutcome -eq 'DashboardPublished') 'Qualified publication did not succeed.'
+        $recordName = '_publication/dashboard.receipts.json'
+        $record = [Text.Encoding]::UTF8.GetString($script:Blobs[$recordName]) | ConvertFrom-Json
+        Assert-True ($record.receipts.Count -eq 1 -and $record.receipts[0].runId -ceq ('3' * 32)) 'Successful run did not get a durable receipt.'
+        $expectedRoot = Get-BlobHash $script:Blobs[$rootName]
+        Assert-True ($record.receipts[0].rootSha256.$rootName -eq $expectedRoot) 'Receipt does not identify verified roots.'
+        foreach ($activeGeneration in ('b' * 32), ('a' * 32)) {
+            $script:ActiveExportGeneration = $activeGeneration
+            $script:Uploads.Clear()
+            $failed = $false
+            try { & $publish $versions[1].Root $true $true ('2' * 32) $started.AddDays(-1) }
+            catch { $failed = $_.Exception.Message -like '*superseded*' }
+            Assert-True ($failed -and $Script:DashboardPublicationOutcome -eq 'DashboardPublicationSuperseded') 'Older writer was not fenced.'
+            Assert-True (@($script:Uploads | Where-Object { $_ -in $Script:DashboardTrackedBlobNames }).Count -eq 0) 'Older writer attempted to upload a root.'
+            Assert-True ((Get-BlobHash $script:Blobs[$rootName]) -ceq $expectedRoot) 'Older writer changed the committed root.'
+            # Rewind staged assets to reproduce each race independently.
+            $script:Blobs = $script:Blobs.Clone()
+            foreach ($name in @($script:Blobs.Keys | Where-Object { $_ -like "*/generations/$($versions[1].Generation)/*" })) {
+                $script:Blobs.Remove($name)
+            }
+        }
+        $script:FailReceipt = $true
+        & $publish $versions[1].Root $true $true ('4' * 32) $started.AddDays(1)
+        $script:FailReceipt = $false
+        Assert-True ($Script:DashboardPublicationOutcome -eq 'DashboardPublishedReceiptFailed') 'Receipt failure was mislabeled.'
+        Assert-True ((Get-BlobHash $script:Blobs[$rootName]) -ne $expectedRoot) 'Receipt failure restored the prior verified root.'
+        # Exercise the production status writer against the existing latest path.
+        foreach ($statement in $ast.EndBlock.Statements) {
+            if ($statement -is [System.Management.Automation.Language.AssignmentStatementAst] -and $statement.Left.Extent.Text -like '$Script:Pipeline*') {
+                . ([scriptblock]::Create($statement.Extent.Text))
+                if ($statement.Left.Extent.Text -eq '$Script:PipelineCompiledMemoryTelemetry') { break }
+            }
+        }
+        $script:PSPrivateMetadata = [pscustomobject]@{ JobId = 'runtime-id' }
+        $script:Export = 'BlobStorage'
+        $script:DashboardDeliveryMode = $mode
+        $script:IncludeAdvancedHunting = $true
+        $script:UseExistingExportsOnly = $true
+        foreach ($state in 'succeeded','failed') {
+            if ($state -eq 'failed') { $Script:DashboardPublicationOutcome = 'DashboardPublishedStatusFailed' }
+            $written = Write-PipelineExecutionStatus -AccountName fixture -StorageToken fixture -Status $state
+            Assert-True $written 'Could not publish mocked terminal status.'
+            $status = [Text.Encoding]::UTF8.GetString($script:Blobs['_diagnostics/ExportAndGenerate.status.json']) | ConvertFrom-Json
+            Assert-True ($status.version -eq 2 -and $status.runId -ceq $Script:PipelineRunId -and $status.automationJobId -ceq 'runtime-id') 'Latest status identity changed.'
+            Assert-True ($status.exportGeneration -ceq ('a' * 32) -and $status.publicationOutcome -ceq $Script:DashboardPublicationOutcome) 'Terminal status lost a committed generation or dashboard outcome.'
+        }
+        $newerStatus = Get-BlobHash $script:Blobs[$Script:PipelineStatusBlobName]
+        $Script:PipelineStartedOnUtc = $Script:PipelineStartedOnUtc.AddMinutes(-1)
+        Assert-True (Write-PipelineExecutionStatus -AccountName fixture -StorageToken fixture -Status 'failed') 'Superseded status was not handled.'
+        Assert-True ((Get-BlobHash $script:Blobs[$Script:PipelineStatusBlobName]) -ceq $newerStatus) 'Older status replaced the latest run.'
         foreach ($finalStatusUploaded in @($true, $false)) {
             $Script:DashboardPublicationOutcome = 'DashboardPublished'
             $failed = $false

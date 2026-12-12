@@ -10,7 +10,7 @@ Before a root write, prior root bytes and SHA-256/ETag identities are saved unde
 
 If final status upload fails after verified publication, the pipeline reports `DashboardPublishedStatusFailed`; it does not roll back the verified published dashboard or claim the prior roots were unchanged. Status upload is not part of the root commit transaction. A secondary attempt to report this failure can itself fail; execution logs remain the failure evidence.
 
-The Caddy startup script derives dependencies using the same shared dependency policy as publication and Setup verification. It downloads a candidate root and every required dependency into staging, verifies bytes, then atomically replaces the local index. Previous local generation bytes remain available. Legacy dependency paths are rewritten to content-identified local generation paths before index replacement, avoiding mutable-file rollover. The Alpine image installs curl, jq and coreutils at startup, so its package mirror must be reachable. On first-start failure without a prior local index there is no usable dashboard; subsequent sync failure retains the prior local dashboard. This local guarantee does not create a cross-root cloud transaction.
+The Caddy startup script derives dependencies using the same shared dependency policy as publication and Setup verification. It downloads a candidate root and every required dependency into staging, verifies bytes, then atomically replaces the local index. Previous local generation bytes remain available. Legacy dependency paths are rewritten to content-identified local generation paths before index replacement, avoiding mutable-file rollover. An unchanged root is checked using its verified ETag, with local hashes checked before skipping transfers. The sync loop preserves assets for the current and previous roots and grants retired local generations at least a 24-hour reader grace period. The Alpine image installs curl, jq and coreutils at startup, so its package mirror must be reachable. On first-start failure without a prior local index there is no usable dashboard; subsequent sync failure retains the prior local dashboard. This local guarantee does not create a cross-root cloud transaction.
 
 # Azure Setup
 
@@ -86,6 +86,34 @@ validation need approval of the concrete deployment plan before execution.
     -FunctionAppName "func-defender-reporting" `
     -StorageAccountName "stdefenderreporting"
 ```
+
+## Verify the first usable report
+
+For Automation, Setup verifies the completed validation job against the published
+dashboard files and their hashes. The validation identity needs read access to
+the private `dashboards` container. The normal tenant-data path compares the
+published row count against the actual payload, including a valid empty report.
+Seeded validation separately requires the fixture's expected row count.
+
+For Function App, Setup checks whether the expected timer is registered and
+shows publication verification as pending. After a refresh, use the read-only
+command printed by Setup. Sign in with Azure CLI as an operator with access to
+the `dashboards` container. Supply Setup's timestamp to reject evidence from an
+earlier deployment.
+
+```powershell
+.\Setup-AzureResources.ps1 -VerifyDashboardOnly `
+    -ComputeType FunctionApp -StorageAccountName stdefenderreporting `
+    -DashboardDeliveryMode Hosted -ValidationNotBefore '2026-01-01T00:00:00Z'
+```
+
+For SelfContained, download and open the verified HTML. For Hosted, serve the HTML
+and its complete `.assets` directory from the same authenticated HTTPS origin.
+For Dual, both paths are available. For the optional Container App, verify the
+entrypoint and an asset such as the payload in two browser sessions. An authorized
+viewer should reach the report. An unauthenticated or unauthorized viewer should
+be denied access to each URL. Storage verification and authorized serving are
+separate checks.
 
 ## Provisioning with a protected Container App
 
@@ -206,6 +234,59 @@ reruns, the Container App's configured Easy Auth client ID is treated as the
 authoritative app registration. If legacy runs left duplicate registrations,
 the script reuses that configured registration and creates its missing service
 principal if necessary; it does not delete the duplicates.
+
+## Cut over the recurring publisher
+
+Choose one scheduled publisher for each shared export store. To migrate between
+compute types, first record the existing schedule or timer settings and verify
+the current dashboard and rollback artifacts. Stage the new compute with
+`-SkipMdePermissions -SkipValidation` and use a separate validation store to
+exercise it before the cutover. Configure the new identity's Defender roles.
+
+Disable the previous recurring trigger and wait for any active jobs to finish.
+Rerun Setup for the new compute with both publisher names supplied and with
+`-SkipMdePermissions` omitted. Setup checks the named previous publisher before
+enabling the new one. Verify the first fresh publication and the serving layer.
+For rollback, disable the new trigger, let its run finish, restore the verified
+package and settings if necessary, and re-enable the previous trigger.
+
+## Monitor refresh and review retention
+
+Run the read-only health check with credentials that can read the named compute
+and the private dashboard and export containers. This example checks a Function
+publisher. For Automation, use `-ComputeType AutomationAccount` and
+`-AutomationAccountName`.
+
+```powershell
+./Setup-AzureResources.ps1 -CheckRefreshHealth -ComputeType FunctionApp `
+    -FunctionAppName <function> -ResourceGroupName <group> `
+    -StorageAccountName <storage> -DashboardDeliveryMode Hosted
+```
+
+Use the command's failure signal for a monitor. It flags missing or aged
+publication evidence, stale vulnerability observations, and divergence between
+the latest status, receipt, roots and export generation. Use
+`-MaximumRefreshAgeHours` and `-MaximumSourceAgeHours` to match your schedule.
+Add `-ServedDashboardPath` with a freshly downloaded, authenticated copy of the
+served root to include the serving check. Use `-VerifyDashboardOnly` separately
+for full published dependency and payload inspection.
+
+When a refresh is missed, check the designated trigger, the latest run and its
+identity's access. If the status or receipt write failed, compare the committed
+root and assets before starting a recovery job. For an indeterminate commit,
+pause the trigger and recover a complete root and dependency set using the
+durable recovery identity and verified hashes. If storage verifies and the host
+is stale, inspect the serving sync and its managed identity.
+
+```powershell
+./Setup-AzureResources.ps1 -InventoryRetentionOnly -StorageAccountName <storage>
+```
+
+The inventory counts bytes and blobs under export generations, dashboard
+asset generations and recovery records. Treat every inactive group as a review
+candidate. Coordinate a maintenance window with publishers and readers, verify
+backups, and retain the current pointer, referenced assets and recoverable
+previous report before removing a group.
 
 ## Required Microsoft Defender app roles
 

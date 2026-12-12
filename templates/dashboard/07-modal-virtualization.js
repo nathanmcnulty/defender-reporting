@@ -110,6 +110,55 @@ class VirtualModalTable {
     }
 }
 
+function attachPagedEvidenceTable(tbody, items, rowBuilder, label) {
+    const pageSize = 50;
+    const pageCount = Math.ceil(items.length / pageSize);
+    const navigation = document.createElement('form');
+    navigation.className = 'evidence-page-controls';
+    navigation.setAttribute('aria-label', label);
+    const previous = document.createElement('button');
+    previous.type = 'button';
+    previous.textContent = 'Previous';
+    const next = document.createElement('button');
+    next.type = 'button';
+    next.textContent = 'Next';
+    const inputLabel = document.createElement('label');
+    inputLabel.textContent = 'Page ';
+    const input = document.createElement('input');
+    input.type = 'number';
+    input.min = '1';
+    input.max = String(pageCount);
+    input.required = true;
+    inputLabel.appendChild(input);
+    const go = document.createElement('button');
+    go.type = 'submit';
+    go.textContent = 'Go to page';
+    const status = document.createElement('span');
+    status.setAttribute('role', 'status');
+    navigation.append(previous, inputLabel, go, next, status);
+    tbody.closest('.modal-table-container').before(navigation);
+
+    let page = 1;
+    const render = requestedPage => {
+        page = Math.max(1, Math.min(pageCount, requestedPage));
+        const start = (page - 1) * pageSize;
+        const end = Math.min(start + pageSize, items.length);
+        tbody.innerHTML = items.slice(start, end).map(rowBuilder).join('');
+        previous.setAttribute('aria-disabled', String(page === 1));
+        next.setAttribute('aria-disabled', String(page === pageCount));
+        input.value = String(page);
+        status.textContent = `Page ${page} of ${pageCount}, rows ${start + 1}–${end} of ${items.length}`;
+    };
+    previous.addEventListener('click', () => { if (page > 1) render(page - 1); });
+    next.addEventListener('click', () => { if (page < pageCount) render(page + 1); });
+    navigation.addEventListener('submit', event => {
+        event.preventDefault();
+        if (Number.isInteger(input.valueAsNumber)) render(input.valueAsNumber);
+    });
+    render(1);
+    return { destroy() { navigation.remove(); } };
+}
+
 // Track active virtual tables so we can clean up when modal closes
 let activeVirtualTables = [];
 let activeDevicesByRemediationVirtualTables = [];

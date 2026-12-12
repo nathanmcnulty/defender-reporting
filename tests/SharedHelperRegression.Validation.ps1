@@ -1177,6 +1177,7 @@ function Test-AzureValidationRunbookByteRestoration {
     $datasetPath = Join-Path $tempRoot 'dataset'
     $candidatePath = Join-Path $tempRoot 'candidate.ps1'
     $state = @{}
+    $lockName = '_validation/Invoke-AzureRunbookValidation.lock.json'
     function az {
         $global:LASTEXITCODE = 0
         $command = $args[0..2] -join ' '
@@ -1187,38 +1188,72 @@ function Test-AzureValidationRunbookByteRestoration {
             return
         }
         if ($command -eq 'automation runbook replace-content') { throw 'Text-based runbook upload is forbidden.' }
-        if ($command -eq 'storage blob download-batch') {
-            $container = $args[[array]::IndexOf($args, '--source') + 1]
-            $destination = $args[[array]::IndexOf($args, '--destination') + 1]
-            foreach ($name in $state.Containers[$container].Keys) {
-                $path = Join-Path $destination $name
-                [void](New-Item -Path (Split-Path $path -Parent) -ItemType Directory -Force)
-                [System.IO.File]::WriteAllBytes($path, $state.Containers[$container][$name])
-            }
-            return
-        }
+        if ($command -eq 'automation runbook start') { throw 'Lost start response.' }
         if ($command -eq 'storage blob delete-batch') {
-            $container = $args[[array]::IndexOf($args, '--source') + 1]
-            $state.Containers[$container] = @{}
+            Assert-True ($args -contains 'exports') 'Batch deletion must exclude dashboards.'
+            $state.Containers.exports = @{}
             return
         }
-        if ($command -eq 'storage blob upload-batch') {
-            $container = $args[[array]::IndexOf($args, '--destination') + 1]
-            $source = $args[[array]::IndexOf($args, '--source') + 1]
-            foreach ($file in Get-ChildItem -LiteralPath $source -File -Recurse) {
-                $name = [System.IO.Path]::GetRelativePath($source, $file.FullName).Replace('\', '/')
-                $state.Containers[$container][$name] = [System.IO.File]::ReadAllBytes($file.FullName)
-            }
+        if ($command -eq 'storage blob show') {
+            if ($state.Failure -eq 'LostOwnership') { return '{"properties":{"etag":"replacement"}}' }
+            return '{"properties":{"etag":"owner"}}'
+        }
+        $container = $args[[array]::IndexOf($args, '--container-name') + 1]
+        $name = $args[[array]::IndexOf($args, '--name') + 1]
+        $file = $args[[array]::IndexOf($args, '--file') + 1]
+        if ($command -eq 'storage blob list') {
+            if ($args -contains '--query') { return '["synthetic-manifest.json"]' }
+            Assert-True ($args -contains 'mt' -and $args -contains '*') 'Expected full metadata and tag listing.'
+            $items = @(
+                foreach ($blob in $state.Containers[$container].Keys) {
+                    $type = if ($state.Failure -eq 'Properties' -and $state.Restored -and $container -eq 'exports') { 'text/plain' } else { 'application/gzip' }
+                    @{
+                        name = $blob; metadata = @{ sha256 = 'ABC' }; tags = @{ workload = 'fixture' }
+                        properties = @{
+                            etag = 'original'; blobTier = 'Cool'; blobType = 'BlockBlob'
+                            contentLength = $state.Containers[$container][$blob].Length
+                            contentSettings = @{
+                                contentType = $type; contentEncoding = 'gzip'; contentLanguage = 'en'
+                                contentDisposition = 'inline'; cacheControl = 'no-store'; contentMd5 = $null
+                            }
+                        }
+                    }
+                }
+            )
+            return ConvertTo-Json -InputObject $items -Depth 8
+        }
+        if ($command -eq 'storage blob download') {
+            Assert-True ($name -ne $lockName -and $args -contains '--if-match') 'Expected conditional data-only backup.'
+            [System.IO.File]::WriteAllBytes($file, $state.Containers[$container][$name])
             return
         }
         if ($command -eq 'storage blob upload') {
-            $name = $args[[array]::IndexOf($args, '--name') + 1]
-            $file = $args[[array]::IndexOf($args, '--file') + 1]
-            $state.Containers.dashboards[$name] = [System.IO.File]::ReadAllBytes($file)
+            if ($name -eq 'synthetic-manifest.json') {
+                $state.Containers.exports[$name] = [IO.File]::ReadAllBytes($file)
+                return
+            }
+            if ($name -eq $lockName) {
+                Assert-True ($args -contains '--if-none-match') 'Lock must use create-only upload.'
+                if ($state.Containers.dashboards.ContainsKey($lockName)) { throw 'Overlapping validation.' }
+                $state.Containers.dashboards[$name] = [System.IO.File]::ReadAllBytes($file)
+                return '{"etag":"owner"}'
+            }
+            Assert-True ($state.Containers.dashboards.ContainsKey($lockName)) 'Lock lost before restoration.'
+            foreach ($value in 'Cool','sha256=ABC','workload=fixture','application/gzip','gzip','en','inline','no-store') {
+                Assert-True ($args -ccontains $value) "Missing property $value."
+            }
+            $state.Restored = $true
+            $state.Containers[$container][$name] = [System.IO.File]::ReadAllBytes($file)
             return
         }
         if ($command -eq 'storage blob delete') {
-            $name = $args[[array]::IndexOf($args, '--name') + 1]
+            if ($name -eq 'synthetic-manifest.json') {
+                Assert-True ($args -contains 'original' -and $state.Containers.dashboards.ContainsKey($lockName)) 'Remove extra blobs conditionally under lock.'
+                $state.Containers.exports.Remove($name)
+                return
+            }
+            Assert-True ($name -eq $lockName -and $args -contains '--if-match' -and $args -contains 'owner') 'Expected conditional release.'
+            Assert-True ($state.Verified) 'Lock released before final runbook readback.'
             $state.Containers.dashboards.Remove($name)
             return
         }
@@ -1242,36 +1277,70 @@ function Test-AzureValidationRunbookByteRestoration {
             return
         }
         Assert-True ($Uri -like '*/test-runbook/content?api-version=2023-11-01') 'Expected published content download.'
+        if ($state.Uploads.Count -eq 2) {
+            Assert-True ($state.Containers.dashboards.ContainsKey($lockName)) 'Lock missing at final verification.'
+            $state.Verified = $true
+        }
         [System.IO.File]::WriteAllBytes($OutFile, $state.Published)
     }
     try {
         [void](New-Item -Path $datasetPath -ItemType Directory -Force)
+        Set-Content -LiteralPath (Join-Path $datasetPath 'synthetic-manifest.json') -Value '{}'
         foreach ($newline in @("`r`n", "`n")) {
             foreach ($bom in @($false, $true)) {
-                foreach ($failure in @('AfterDeploy', 'CandidateUpload', 'RestorationUpload')) {
+                foreach ($failure in @('AfterDeploy', 'CandidateUpload', 'RestorationUpload', 'Properties', 'LostOwnership', 'Overlap', 'Declined', 'LostStart', 'AfterSeed')) {
                     $encoding = [System.Text.UTF8Encoding]::new($bom)
                     $original = [byte[]]($encoding.GetPreamble() + $encoding.GetBytes("# original $([char]0x00e9)$newline'original'$newline"))
                     $candidate = [byte[]]($encoding.GetPreamble() + $encoding.GetBytes("# candidate $([char]0x03bb)$newline'candidate'$newline$newline"))
                     [System.IO.File]::WriteAllBytes($candidatePath, $candidate)
                     $state.Clear()
+                    $state.Restored = $false
+                    $state.Verified = $false
                     $state.Published = $original.Clone()
                     $state.Draft = $original.Clone()
                     $state.Uploads = [System.Collections.Generic.List[string]]::new()
                     $state.Failure = $failure
                     $state.Containers = @{ exports = @{ 'nested/export.gz' = [byte[]](0, 255, 13, 10) }; dashboards = @{ 'dashboard.html' = [byte[]](1, 2, 10); 'assets/data.gz' = [byte[]](128, 13, 10) } }
+                    if ($failure -eq 'Overlap') { $state.Containers.dashboards[$lockName] = [byte[]]@(3) }
                     $before = @{}
                     foreach ($container in @('exports', 'dashboards')) {
                         $before[$container] = @($state.Containers[$container].Keys | Sort-Object | ForEach-Object { "$_|$([Convert]::ToBase64String($state.Containers[$container][$_]))" }) -join ';'
                     }
+                    $injection = switch ($failure) { 'AfterSeed' { 'AfterSeed' } 'LostStart' { 'None' } default { 'AfterDeploy' } }
                     $caught = $null
                     $outputRoot = Join-Path $tempRoot ([guid]::NewGuid().ToString('N'))
                     try {
-                        & (Join-Path $PSScriptRoot 'Invoke-AzureRunbookValidation.ps1') -SubscriptionId test-subscription -AutomationAccountName test-account -AutomationResourceGroup test-group -RunbookName test-runbook -StorageAccountName test-storage -DatasetPath $datasetPath -CandidateRunbookPath $candidatePath -OutputRoot $outputRoot -ExpectedTotalRows 1 -FailureInjectionPoint AfterDeploy -Execute -Confirm:$false
+                        & (Join-Path $PSScriptRoot 'Invoke-AzureRunbookValidation.ps1') -SubscriptionId test-subscription -AutomationAccountName test-account -AutomationResourceGroup test-group -RunbookName test-runbook -StorageAccountName test-storage -DatasetPath $datasetPath -CandidateRunbookPath $candidatePath -OutputRoot $outputRoot -ExpectedTotalRows 1 -FailureInjectionPoint $injection -Execute -Confirm:$false -WhatIf:($failure -eq 'Declined')
                     }
                     catch { $caught = $_ }
+                    if ($failure -eq 'Declined') {
+                        Assert-True ($null -eq $caught -and $state.Uploads.Count -eq 0 -and -not (Test-Path $outputRoot)) 'Declined operation mutated state.'
+                        continue
+                    }
                     Assert-True ($null -ne $caught) 'Expected the injected failure.'
-                    $expectedError = if ($failure -eq 'AfterDeploy') { 'Injected Azure validation failure after candidate deployment.' } else { 'Runbook draft content upload failed.' }
-                    Assert-True ($caught.Exception.Message -eq $expectedError) 'Expected a deliberate failure without token or response-body disclosure.'
+                    if ($failure -eq 'Overlap') {
+                        Assert-True ($caught.Exception.Message -eq 'Overlapping validation.' -and $state.Uploads.Count -eq 0 -and $state.Containers.dashboards[$lockName][0] -eq 3) 'Contender modified active validation.'
+                        continue
+                    }
+                    if ($failure -eq 'LostStart') {
+                        Assert-True ($caught.Exception.Message -like 'Automation termination unconfirmed*' -and $state.Containers.dashboards.ContainsKey($lockName) -and -not $state.Restored -and $state.Uploads.Count -eq 1) "Uncertain start must retain lock and defer restoration. Got $caught"
+                        continue
+                    }
+                    if ($failure -eq 'LostOwnership') {
+                        Assert-True ($caught.Exception.Message -like 'Validation ownership lost*' -and -not $state.Restored -and $state.Uploads.Count -eq 1) 'Must not restore after loss of ownership.'
+                        continue
+                    }
+                    if ($failure -in @('Properties','RestorationUpload')) {
+                        $component = if ($failure -eq 'Properties') { 'exports' } else { 'runbook' }
+                        Assert-True ($caught.Exception.Message -like "Restoration incomplete ($component)*" -and $state.Containers.dashboards.ContainsKey($lockName) -and $state.Restored -and $state.Uploads.Count -eq 2) "Expected independent restoration and retained lock. Got $caught"
+                        continue
+                    }
+                    $expectedError = switch ($failure) {
+                        'AfterDeploy' { 'Injected Azure validation failure after candidate deployment.' }
+                        'AfterSeed' { 'Injected Azure validation failure after dataset seeding.' }
+                        default { 'Runbook draft content upload failed.' }
+                    }
+                    Assert-True ($caught.Exception.Message -eq $expectedError) "Expected deliberate failure. Got $caught"
                     Assert-True ($state.Uploads.Count -eq 2) 'Expected candidate and finally restoration requests.'
                     Assert-True ($state.Uploads[0] -eq [Convert]::ToBase64String($candidate)) 'Expected byte-exact candidate upload.'
                     Assert-True ($state.Uploads[1] -eq [Convert]::ToBase64String($original)) 'Expected byte-exact backup upload.'

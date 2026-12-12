@@ -140,14 +140,13 @@ function renderImpactChart() {
     const canvas = document.getElementById('impactChart');
     if (!canvas) return;
     
-    const context = canvas.getContext('2d');
-    
     const { startDate, endDate } = filterState;
-    
-    if (!startDate || !endDate) {
-        logDebug('No date range selected for impact chart');
+    if (!prepareReportChart(canvas, impactChartInstance)) {
+        impactChartInstance = null;
         return;
     }
+    const context = canvas.getContext('2d');
+
     const {
         sortedDates,
         currentSeverityCounts,
@@ -157,6 +156,7 @@ function renderImpactChart() {
     } = getImpactChartData();
     
     // Find the index where we transition from actual data to projected (dashed) data
+    describeReportChart(canvas, `Final day findings total ${currentTotalCounts.at(-1)}, or ${projectedTotalCounts.at(-1)} after the top remediations.`);
     const cutoffIndex = sortedDates.findIndex(date => date > mostRecentLastSeenDate);
     const impactDataArrays = [
         currentSeverityCounts.Critical, currentSeverityCounts.High, currentSeverityCounts.Medium, currentSeverityCounts.Low, currentTotalCounts,
@@ -363,7 +363,7 @@ function getImpactAnalysisPager() {
             scrollInfoId: 'impactAnalysisScrollInfo',
             pageSize: TABLE_PAGE_SIZE,
             allItemsLabel: 'rows',
-            emptyStateHtml: '<tr><td colspan="6">No data available</td></tr>',
+            emptyStateHtml: '<tr><td colspan="7">No data available</td></tr>',
             appendRange: appendImpactAnalysisRows
         });
     }
@@ -394,12 +394,13 @@ function createImpactAnalysisRow(item, index) {
     const row = document.createElement('tr');
     row.dataset.rowIndex = String(index);
     row.innerHTML = `
-        <td>${item.rank}</td>
+        <td><button type="button" class="detail-button" aria-haspopup="dialog" aria-label="Details for ${item.rank} · ${escapeHtml(item.name)}">${item.rank}</button></td>
         <td>${item.nameHtml}</td>
         <td class="update-details-column">${item.updateHtml}</td>
         <td>${item.devices}</td>
         <td>${item.cveIds}</td>
         <td>${item.impact}</td>
+        <td>${item.findings}</td>
     `;
     return row;
 }
@@ -452,6 +453,7 @@ function sortImpactAnalysisTable(columnIndex) {
             case 3: aValue = a.devices; bValue = b.devices; break;
             case 4: aValue = a.cveIds; bValue = b.cveIds; break;
             case 5: aValue = a.impact; bValue = b.impact; break;
+            case 6: aValue = a.findings; bValue = b.findings; break;
         }
 
         if (aValue < bValue) return ascending ? -1 : 1;
