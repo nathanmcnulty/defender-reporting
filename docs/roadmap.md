@@ -88,8 +88,8 @@ Sizes are relative engineering effort. **M** spans several paths or test scenari
 | Reporting semantics | Archived reports opened at their last vulnerability observations. Inferred resolution, missing activity and inactivity cases passed, along with date-boundary and time-zone checks. |
 | Azure | Fresh and repeat installs completed for Automation and Function App on separate lab stores. Each produced the same two-row normalized payload. Every publish verified ten dashboard artifacts and nine export members. |
 | Publication | Interrupted or superseded writers preserved the verified root in the regression matrix. Live synthetic publications reconciled the export pointer, run status and verified root receipts. |
-| Hosting | An unchanged 60-poll serving fixture avoided repeated artifact downloads. Interrupted sync kept the previous dashboard. Anonymous requests to the lab's existing Hosted root and eight dependencies reached Easy Auth. |
-| PDF and evidence | All five report families produced real PDFs in guarded tests. The Windows control reached the first, middle and last pages of a 130-row evidence table by keyboard at 200% zoom. |
+| Hosting | The live Azure Blob and Caddy test completed 61 conditional polls over 3618 seconds with zero repeated payload bytes. A staged missing dependency preserved the prior report. The active and previous generations remained after artificial aging exercised the local grace period. Azure inventory accounted for all 33 retained blobs. The Hosted lab root and its eight dependencies each returned HTTP 401 to anonymous GET requests. |
+| PDF and evidence | All five report families produced real PDFs in guarded tests. Windows keyboard and touch controls passed. Orca 48.1 with Chromium 156 at 200% zoom announced the first, middle and last entries in a 130-row evidence table and both page changes. The dialog restored focus to the report. |
 
 ### Browser support envelope
 
@@ -106,20 +106,32 @@ The **1,484,239-row**, **50,000-device** Hosted fixture completed the five
 first-load report switches. It crossed the same cap during scoped administrator
 exercise and cleaned up its processes. Full-scale browser qualification remains
 open. The larger Firefox, Edge and SelfContained workload envelopes also remain
-open. The Linux full-scale candidate did not clear host memory admission.
+open.
 
-Authorized end-user Easy Auth sign-in, a screen-reader walkthrough and longer
-live serving qualification remain release checks. The synthetic Azure results
-cover the release package and both compute paths. The previous scheduled lab
-refresh remains the evidence for fresh Defender collection.
+Three matched Chromium 156 trials on an isolated Linux VM profiled Impact
+aggregation on the **1,484,239-row** Hosted fixture with **1,192,430** selected
+rows. Median aggregation fell from **18.79 to 4.84 seconds**. Sampled incremental
+JavaScript heap fell from **274.6 to 84.7 MiB**. All six runs fit the **2 GiB**
+process-family cap, and ranking and evidence membership matched exactly. A
+separate Linux full-journey trial hit the cap while opening Devices by
+Remediation.
+
+The private lab SelfContained report is available for direct-open use.
+Authorized end-user Easy Auth sign-in is deferred for Hosted. The synthetic
+Azure results cover both compute paths. The previous scheduled lab refresh
+remains the evidence for fresh Defender collection.
 
 ## Using the review workflows
 
 The remediation worklist uses the dashboard's device, group, platform, severity
 and date filters. It selects findings open on the selected end date up to the
-latest available vulnerability snapshot. The table, evidence dialog and CSV use
-a device, CVE, software and version identity. The CSV includes the applied scope
-in the first row and preserves missing enrichment explicitly. Worklists above
+latest available vulnerability snapshot. The summary shows device and finding
+counts, severity, the oldest observation and enrichment coverage. The table
+includes update references when available. The table, evidence dialog and CSV
+use a device, CVE, software and version identity. The CSV includes the applied
+scope in the first row and preserves missing enrichment explicitly. A guarded
+Chromium run verified all 130 CSV rows, advisory links, the final worklist page
+and an empty priority filter. Worklists above
 4,000 matching findings ask the administrator to narrow the scope.
 
 Period comparison applies the same non-date filters to both dates and compares
@@ -136,9 +148,13 @@ Report PDFs use the report's scoped rows and keep table ordering, chart and
 coverage context. Large scopes are refused before creating PDF content. Dense
 evidence dialogs support paging by number, with a live row-range announcement.
 
-## Sequencing
+## Release status
 
-Start **remediation evidence and source dates** together. **First-run verification and operating health** can progress in parallel. Apply the browser qualifications once the semantics are stable. A supported core includes the accessible reporting journey, predictable hosting costs and a tested recovery path. The first addition after that is the remediation queue, followed by period comparison.
+The integration branch implements the reporting, deployment, browser and hosting
+milestones, plus the remediation worklist and period comparison. The
+qualification results establish the browser workloads and delivery paths for
+release. The private lab SelfContained report is the interim viewing option
+while the Hosted analyst sign-in check is deferred.
 
 Defer framework migration, distributed ingestion, additional publication targets, and a longer IndexedDB deadline until measured constraints justify them. Evaluate ticket-system integrations after the handoff export proves useful. Require a dependable external evidence source for patch lineage or minimum-fix claims. [Remediation data boundary](remediation-rollup-spike.md) · [Architecture decision](pipeline-architecture-review.md)
 
