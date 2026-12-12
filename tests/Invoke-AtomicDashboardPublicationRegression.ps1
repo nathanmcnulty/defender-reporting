@@ -177,11 +177,17 @@ function Invoke-ServingFixture {
 out=
 headers=
 url=
+head_request=0
+if_none_match=
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --output) out=$2; shift 2 ;;
         --dump-header) headers=$2; shift 2 ;;
-        --header) shift 2 ;;
+        --head) head_request=1; shift ;;
+        --write-out) shift 2 ;;
+        --header)
+            case "$2" in 'If-None-Match: '*) if_none_match=${2#If-None-Match: } ;; esac
+            shift 2 ;;
         http*) url=$1; shift ;;
         *) shift ;;
     esac
@@ -191,11 +197,18 @@ case "$url" in
     https://fixture.blob.core.windows.net/dashboards/*) name=${url#https://fixture.blob.core.windows.net/dashboards/} ;;
     *) echo 'Unexpected remote URI' >&2; exit 97 ;;
 esac
+if [ "$head_request" = 1 ]; then
+    [ -f "$FIXTURE_REMOTE/$name" ] || exit 22
+    etag=$(printf '"%s"' "$(sha256sum "$FIXTURE_REMOTE/$name" | cut -d' ' -f1)")""
+    if [ "$if_none_match" = "$etag" ]; then printf 304; else printf 200; fi
+    exit 0
+fi
 printf '%s\n' "$name" >> "$FIXTURE_LOG"
 [ "$name" != "${FAIL_BLOB:-}" ] || exit 22
 cp "$FIXTURE_REMOTE/$name" "$out" || exit 22
 if [ -n "$headers" ]; then
-    printf 'x-ms-meta-sha256: %s\r\n' "$(sha256sum "$out" | cut -d' ' -f1)" > "$headers"
+    digest=$(sha256sum "$out" | cut -d' ' -f1)
+    printf 'ETag: "%s"\r\nx-ms-meta-sha256: %s\r\n' "$digest" "$digest" > "$headers"
 fi
 '@
     Write-Utf8File -Path "$FixturePath/bin/curl" -Content ($mockCurl -replace "`r`n", "`n")
@@ -245,11 +258,28 @@ sh "$fixture/startup.sh"
     Assert-True ($LASTEXITCODE -eq 0) 'Generated container shell rejected the complete generation.'
     $oldIndexHash = (Get-FileHash "$FixturePath/data/index.html").Hash
     Assert-True ($oldIndexHash -eq (Get-FileHash "$FirstRoot/$RootName").Hash) 'Fresh sync did not publish the exact candidate HTML.'
+    $downloadCount = @(Get-Content "$FixturePath/requests.txt").Count
+    foreach ($poll in 1..60) {
+        & $bash -c $invoke
+        Assert-True ($LASTEXITCODE -eq 0) 'Conditional polling rejected the unchanged verified dashboard.'
+    }
+    Assert-True (@(Get-Content "$FixturePath/requests.txt").Count -eq $downloadCount) 'Sixty unchanged polls downloaded the root or a dependency body.'
+    if (-not $Embedded) {
+        $repairName = @(Get-DashboardRequiredAssetName -Html (Get-Content "$FirstRoot/$RootName" -Raw) -HtmlBlobName $RootName)[0]
+        Write-Utf8File -Path "$FixturePath/data/$repairName" -Content 'corrupt local dependency'
+        & $bash -c $invoke
+        Assert-True ($LASTEXITCODE -eq 0) 'Corrupt local dependency was not repaired.'
+        Assert-True ((Get-FileHash "$FixturePath/data/$repairName").Hash -eq (Get-FileHash "$FirstRoot/$repairName").Hash) 'Repaired dependency does not match the verified generation.'
+    }
     $oldFiles = @(Get-ChildItem "$FixturePath/data" -Recurse -File)
     $oldHashes = @{}
     foreach ($file in $oldFiles) { $oldHashes[$file.FullName] = (Get-FileHash $file.FullName).Hash }
     Copy-Item -Path "$NextRoot/*" -Destination "$FixturePath/remote" -Recurse -Force
     $html = Get-Content (Join-Path $NextRoot $RootName) -Raw
+    if ((Get-FileHash "$FixturePath/remote/$RootName").Hash -eq $oldIndexHash) {
+        $html += '<!-- next fixture publication -->'
+        Write-Utf8File -Path "$FixturePath/remote/$RootName" -Content $html
+    }
     $required = @(Get-DashboardRequiredAssetName -Html $html -HtmlBlobName $RootName)
     Assert-True ($required.Count -eq $(if ($Embedded) { 0 } else { 8 })) 'Shell fixture dependency count is incorrect.'
     $productionInvoke = $invoke.Replace('sh "$fixture/startup.sh"', 'sh "$fixture/production-call.sh"')
@@ -292,12 +322,29 @@ sh "$fixture/startup.sh"
     & $bash -c $invoke
     Assert-True ($LASTEXITCODE -eq 0) 'Complete rollover was rejected.'
     if ($Embedded) {
-        Assert-True ((Get-FileHash "$FixturePath/data/index.html").Hash -eq (Get-FileHash "$NextRoot/$RootName").Hash) 'Embedded rollover bytes mismatch.'
+        Assert-True ((Get-FileHash "$FixturePath/data/index.html").Hash -eq (Get-FileHash "$FixturePath/remote/$RootName").Hash) 'Embedded rollover bytes mismatch.'
         Write-Output 'Generated container shell: fresh embedded zero-dependency sync, rollover, production-context tr/index-rename failures and invalid config rejection passed.'
         return
     }
     foreach ($name in $required) { Assert-True ((Get-FileHash "$FixturePath/data/$name").Hash -eq (Get-FileHash "$NextRoot/$name").Hash) 'Serving dependency bytes mismatch.' }
     $prefix = Get-DashboardPublishedAssetPrefix -Html $html -HtmlBlobName $RootName
+    $firstHtml = Get-Content -LiteralPath (Join-Path $FirstRoot $RootName) -Raw
+    $previousPrefix = Get-DashboardPublishedAssetPrefix -Html $firstHtml -HtmlBlobName $RootName
+    $generationRoot = Join-Path "$FixturePath/data" (Split-Path $prefix.TrimEnd('/') -Parent)
+    $oldHealth = [datetime]::UtcNow.AddDays(-2)
+    $expiredGeneration = Join-Path $generationRoot ('d' * 32)
+    $recentGeneration = Join-Path $generationRoot ('e' * 32)
+    $unrelatedDirectory = Join-Path $generationRoot 'operator-notes'
+    [void](New-Item -ItemType Directory -Path $expiredGeneration, $recentGeneration, $unrelatedDirectory)
+    foreach ($directory in @($expiredGeneration, $unrelatedDirectory, (Join-Path "$FixturePath/data" $prefix), (Join-Path "$FixturePath/data" $previousPrefix))) {
+        [System.IO.Directory]::SetLastWriteTimeUtc($directory, $oldHealth)
+    }
+    & $bash -c $invoke
+    Assert-True ($LASTEXITCODE -eq 0) 'Pruning old local generations failed.'
+    Assert-True (-not (Test-Path $expiredGeneration)) 'Expired local generation remained.'
+    foreach ($directory in @($recentGeneration, $unrelatedDirectory, (Join-Path "$FixturePath/data" $prefix), (Join-Path "$FixturePath/data" $previousPrefix))) {
+        Assert-True (Test-Path $directory -PathType Container) 'Local cleanup removed protected, recent or unrelated data.'
+    }
     $legacyPrefix = [System.IO.Path]::GetFileNameWithoutExtension($RootName) + '.assets/'
     foreach ($name in $required) {
         $legacyName = $name.Replace($prefix, $legacyPrefix)

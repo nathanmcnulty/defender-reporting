@@ -3330,6 +3330,8 @@ function Get-DashboardContainerSyncScript {
 #!/bin/sh
 set -eu
 DATA_ROOT=${DATA_ROOT:-/data}
+SYNC_STATE="${DATA_ROOT%/}.sync-state"
+PREVIOUS_SYNC_STATE="${SYNC_STATE}.previous"
 BLOB_BASE=https://__ACCOUNT__.blob.core.windows.net/dashboards
 ROOT_NAME=__ROOT__
 ASSET_ROOT=__ASSET_ROOT__
@@ -3356,14 +3358,78 @@ download_blob() {
         cmp -s "$dest" "$dest.verify" || return 1
         rm -f "$dest.verify" || return 1
     fi
+    if [ "${3:-}" ]; then
+        awk 'tolower($1)=="etag:" {gsub("\r", "", $2); print $2}' "$dest.headers" > "$3" || return 1
+    fi
     rm -f "$dest.headers" || return 1
+}
+verify_local_dashboard() {
+    [ -s "$SYNC_STATE" ] &&
+        tail -n +2 "$SYNC_STATE" | (cd "$DATA_ROOT" && sha256sum --check --status)
+}
+root_not_modified() {
+    etag=$1
+    if ! printf '%s\n' "$etag" | grep -Eq '^"[A-Za-z0-9._:-]+"$'; then return 1; fi
+    response=$(curl --head --silent --show-error --fail --output /dev/null --write-out '%{http_code}' \
+        --header "Authorization: Bearer $TOKEN" --header 'x-ms-version: 2020-10-02' \
+        --header "If-None-Match: $etag" "$BLOB_BASE/$ROOT_NAME") || return 1
+    [ "$response" = 304 ]
+}
+verified_asset_digest() {
+    [ -s "$SYNC_STATE" ] &&
+        awk -v path="$1" 'NR > 1 && $2 == path {print $1; exit}' "$SYNC_STATE"
+}
+retained_local_generations() {
+    for state in "$SYNC_STATE" "$PREVIOUS_SYNC_STATE"; do
+        [ -s "$state" ] || continue
+        awk -v prefix="$ASSET_ROOT" '
+            FNR > 1 && index($2, prefix)==1 {
+                rest = substr($2, length(prefix)+1)
+                if (split(rest, parts, "/") < 3) next
+                id = parts[2]
+                if (id !~ /^[0-9a-f]+$/) next
+                if ((parts[1] == "generations" && length(id) == 32) ||
+                    (parts[1] == "local-generations" && length(id) == 64)) {
+                    print prefix parts[1] "/" id
+                }
+            }' "$state" || return 1
+    done
+}
+prune_local_generations() {
+    protected=$(retained_local_generations) || return 1
+    # Touch the directories referenced by the current and previous roots to
+    # give readers holding either root a grace period after a later rollover.
+    for name in $protected; do
+        if [ -d "$DATA_ROOT/$name" ]; then touch "$DATA_ROOT/$name" || return 1; fi
+    done
+    for kind in generations local-generations; do
+        parent="$DATA_ROOT/$ASSET_ROOT$kind"
+        [ -d "$parent" ] || continue
+        if [ "$kind" = generations ]; then length=32; else length=64; fi
+        find "$parent" -mindepth 1 -maxdepth 1 -type d -mmin +1440 -print | while IFS= read -r directory; do
+            id=${directory##*/}
+            if printf '%s\n' "$id" | grep -Eq "^[0-9a-f]{$length}$" &&
+                ! printf '%s\n' "$protected" | grep -Fxq "$ASSET_ROOT$kind/$id"; then
+                rm -rf -- "$directory" || exit 1
+            fi
+        done || return 1
+    done
+    return 0
 }
 sync_dashboard() (
     TOKEN=$(get_token) || exit 1
     [ -n "$TOKEN" ] || exit 1
+    verified_local=0
+    if verify_local_dashboard; then
+        verified_local=1
+        if IFS= read -r etag < "$SYNC_STATE" && root_not_modified "$etag"; then
+            prune_local_generations || echo 'Dashboard unchanged; local generation cleanup failed.' >&2
+            exit 0
+        fi
+    fi
     stage=$(mktemp -d "$DATA_ROOT/.sync.XXXXXX") || exit 1
     trap 'rm -rf "$stage" || exit 1' EXIT HUP INT TERM
-    download_blob "$stage/index.html" "$ROOT_NAME" || exit 1
+    download_blob "$stage/index.html" "$ROOT_NAME" "$stage/etag" || exit 1
     jq -Rse 'capture("(?is)<script\\b[^>]*\\bid=\"dashboardConfig\"[^>]*>(?<config>.*?)</script>").config | fromjson' "$stage/index.html" > "$stage/config.json" || exit 1
     jq -Rse 'capture("(?is)<script\\b[^>]*\\bid=\"dataFormat\"[^>]*>(?<format>.*?)</script>").format' "$stage/index.html" > "$stage/format.json" || exit 1
     jq -ne --argjson policy "$POLICY" --slurpfile config "$stage/config.json" --slurpfile format "$stage/format.json" --rawfile html "$stage/index.html" --arg root "$ASSET_ROOT" '
@@ -3379,10 +3445,18 @@ sync_dashboard() (
     jq -r '.[]' "$stage/dependencies.json" > "$stage/names.raw" || exit 1
     if ! tr -d '\r' < "$stage/names.raw" > "$stage/names"; then exit 1; fi
     while IFS= read -r name; do
+        case "$name" in
+            "$ASSET_ROOT"generations/*)
+                if [ "$verified_local" = 1 ] && [ -n "$(verified_asset_digest "$name")" ]; then
+                    continue
+                fi
+                ;;
+        esac
         download_blob "$stage/$name" "$name" || exit 1
     done < "$stage/names" || exit 1
     generation=$(sha256sum "$stage/index.html") || exit 1
     generation=${generation%% *}
+    : > "$stage/dependency-hashes" || exit 1
     while IFS= read -r name; do
         case "$name" in
             "$ASSET_ROOT"generations/*) local_name=$name ;;
@@ -3393,13 +3467,37 @@ sync_dashboard() (
                 ;;
         esac
         mkdir -p "${DATA_ROOT}/${local_name%/*}" || exit 1
-        if [ -e "$DATA_ROOT/$local_name" ]; then
-            cmp -s "$stage/$name" "$DATA_ROOT/$local_name" || exit 1
-        else
-            mv "$stage/$name" "$DATA_ROOT/$local_name" || exit 1
+        if [ -e "$stage/$name" ]; then
+            if [ ! -e "$DATA_ROOT/$local_name" ]; then
+                mv "$stage/$name" "$DATA_ROOT/$local_name" || exit 1
+            elif ! cmp -s "$stage/$name" "$DATA_ROOT/$local_name"; then
+                # Repair a corrupt local file only with bytes matching the
+                # previously verified digest for that immutable name.
+                expected=$(verified_asset_digest "$local_name") || exit 1
+                repaired=$(sha256sum "$stage/$name") || exit 1
+                [ -n "$expected" ] && [ "${repaired%% *}" = "$expected" ] || exit 1
+                mv "$stage/$name" "$DATA_ROOT/$local_name" || exit 1
+            fi
         fi
+        (cd "$DATA_ROOT" && sha256sum "$local_name") >> "$stage/dependency-hashes" || exit 1
     done < "$stage/names" || exit 1
+    local_index_hash=$(sha256sum "$stage/index.html") || exit 1
     mv "$stage/index.html" "$DATA_ROOT/index.html" || exit 1
+    if [ -s "$stage/etag" ]; then
+        if [ -s "$SYNC_STATE" ] && [ "$(verified_asset_digest index.html)" != "${local_index_hash%% *}" ]; then
+            if ! cp "$SYNC_STATE" "$stage/previous-state" || ! mv "$stage/previous-state" "$PREVIOUS_SYNC_STATE"; then
+                echo 'Dashboard synced but previous generation state could not be stored.' >&2
+                exit 0
+            fi
+        fi
+        if (cat "$stage/etag" && printf '%s  index.html\n' "${local_index_hash%% *}" && cat "$stage/dependency-hashes") > "$stage/state" &&
+            mv "$stage/state" "$SYNC_STATE"; then
+            prune_local_generations || echo 'Dashboard synced; local generation cleanup failed.' >&2
+        else
+            echo 'Dashboard synced but verification state could not be stored.' >&2
+        fi
+    fi
+    exit 0
 )
 mkdir -p "$DATA_ROOT" || exit 1
 if [ "${SYNC_ONCE:-0}" = 1 ]; then sync_dashboard; exit $?; fi
