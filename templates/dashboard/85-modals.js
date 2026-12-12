@@ -7,84 +7,53 @@
  * Uses event delegation to handle dynamically created tooltips
  */
 function initEvidenceTooltips() {
-    document.addEventListener('mouseenter', function(e) {
-        if (!e.target || !e.target.closest) return;
-        const cell = e.target.closest('.evidence-cell');
-        if (!cell) return;
-        
-        const tooltip = cell.querySelector('.evidence-tooltip');
-        if (!tooltip) return;
-        if (tooltip.classList.contains('pinned')) return; // Don't reposition pinned tooltips
-        
-        // Get the indicator position
+    function positionEvidence(cell) {
         const indicator = cell.querySelector('.evidence-indicator');
-        if (!indicator) return;
-        
-        const rect = indicator.getBoundingClientRect();
-        
-        // Position tooltip above the indicator, centered
-        tooltip.style.display = 'block';
-        
-        // Calculate position
-        let left = rect.left + (rect.width / 2) - (tooltip.offsetWidth / 2);
-        let top = rect.top - tooltip.offsetHeight - 8;
-        
-        // Keep within viewport bounds
-        const viewportWidth = window.innerWidth;
-        const viewportHeight = window.innerHeight;
-        
-        // Horizontal bounds
-        if (left < 10) left = 10;
-        if (left + tooltip.offsetWidth > viewportWidth - 10) {
-            left = viewportWidth - tooltip.offsetWidth - 10;
-        }
-        
-        // If tooltip would go above viewport, show it below instead
-        if (top < 10) {
-            top = rect.bottom + 8;
-        }
-        
-        tooltip.style.left = left + 'px';
-        tooltip.style.top = top + 'px';
-    }, true);
-    
-    document.addEventListener('mouseleave', function(e) {
-        if (!e.target || !e.target.closest) return;
-        const cell = e.target.closest('.evidence-cell');
-        if (!cell) return;
-        
         const tooltip = cell.querySelector('.evidence-tooltip');
-        if (tooltip && !tooltip.classList.contains('pinned')) {
-            tooltip.style.display = 'none';
-        }
-    }, true);
+        const rect = indicator.getBoundingClientRect();
+        tooltip.style.display = 'block';
+        const left = rect.left + (rect.width - tooltip.offsetWidth) / 2;
+        const above = rect.top - tooltip.offsetHeight - 8;
+        const top = above >= 10 ? above : rect.bottom + 8;
+        tooltip.style.left = Math.max(10, Math.min(left, window.innerWidth - tooltip.offsetWidth - 10)) + 'px';
+        tooltip.style.top = Math.max(10, Math.min(top, window.innerHeight - tooltip.offsetHeight - 10)) + 'px';
+    }
 
-    // Click to pin/unpin tooltip (allows text selection & copying)
-    document.addEventListener('click', function(e) {
-        if (!e.target || !e.target.closest) return;
-        const cell = e.target.closest('.evidence-cell');
-        if (cell) {
-            const tooltip = cell.querySelector('.evidence-tooltip');
-            if (tooltip) {
-                const wasPinned = tooltip.classList.contains('pinned');
-                // Unpin all others first
-                document.querySelectorAll('.evidence-tooltip.pinned').forEach(t => {
-                    t.classList.remove('pinned');
-                    t.style.display = 'none';
-                });
-                if (!wasPinned) {
-                    tooltip.classList.add('pinned');
-                    tooltip.style.display = 'block';
-                }
-                e.stopPropagation();
-                return;
-            }
-        }
-        // Click outside — unpin all
-        document.querySelectorAll('.evidence-tooltip.pinned').forEach(t => {
-            t.classList.remove('pinned');
-            t.style.display = 'none';
+    function dismissEvidence() {
+        document.querySelectorAll('.evidence-tooltip.pinned').forEach(tooltip => {
+            tooltip.classList.remove('pinned');
+            tooltip.style.display = 'none';
+            tooltip.parentElement.querySelector('button').setAttribute('aria-expanded', 'false');
         });
+    }
+
+    document.addEventListener('mouseover', event => {
+        const indicator = event.target.closest?.('.evidence-indicator');
+        if (indicator) positionEvidence(indicator.parentElement);
+    });
+    document.addEventListener('mouseout', event => {
+        const indicator = event.target.closest?.('.evidence-indicator');
+        if (indicator && indicator.getAttribute('aria-expanded') !== 'true') {
+            indicator.parentElement.querySelector('.evidence-tooltip').style.display = 'none';
+        }
+    });
+    document.addEventListener('click', event => {
+        if (event.target.closest?.('.evidence-tooltip')) return;
+        const indicator = event.target.closest?.('.evidence-indicator');
+        const expand = indicator && indicator.getAttribute('aria-expanded') !== 'true';
+        dismissEvidence();
+        if (expand) {
+            const cell = indicator.parentElement;
+            positionEvidence(cell);
+            cell.querySelector('.evidence-tooltip').classList.add('pinned');
+            indicator.setAttribute('aria-expanded', 'true');
+        }
+    });
+    document.addEventListener('keydown', event => {
+        if (event.key === 'Escape' && document.querySelector('.evidence-tooltip.pinned')) {
+            dismissEvidence();
+            event.stopPropagation();
+        }
     });
 }
 
@@ -116,8 +85,8 @@ function buildEvidenceHtml(v) {
     }
     
     return `<td class="evidence-cell">
-        <span class="evidence-indicator">${totalEvidence} path${totalEvidence > 1 ? 's' : ''}</span>
-        <div class="evidence-tooltip">${tooltipHtml}</div>
+        <button type="button" class="evidence-indicator" aria-expanded="false" aria-label="Evidence for ${escapeHtml(v.CveId)}, ${totalEvidence} path${totalEvidence > 1 ? 's' : ''}">${totalEvidence} path${totalEvidence > 1 ? 's' : ''}</button>
+        <div class="evidence-tooltip" tabindex="0" role="region" aria-label="Evidence paths">${tooltipHtml}</div>
     </td>`;
 }
 
@@ -189,8 +158,8 @@ function buildDeviceBubbleHtml(v) {
         if (mi.fs)  tooltipContent += `<br><span class="tooltip-label">First Seen:</span> ${escapeHtml(formatDateYMD(mi.fs))}`;
     }
     return `<span class="evidence-cell device-bubble-wrapper">` +
-        `<span class="evidence-indicator device-bubble">${escapeHtml(v.DeviceName)}</span>` +
-        `<div class="evidence-tooltip device-tooltip">${tooltipContent}</div>` +
+        `<button type="button" class="evidence-indicator device-bubble" aria-expanded="false">${escapeHtml(v.DeviceName)}</button>` +
+        `<div class="evidence-tooltip device-tooltip" tabindex="0" role="region" aria-label="Device details">${tooltipContent}</div>` +
         `</span>`;
 }
 
@@ -557,6 +526,13 @@ function buildDenseDetailRow(v, includeEvidenceColumn) {
 function hasAnyEvidence(vulnerabilities) {
     for (let i = 0; i < vulnerabilities.length; i++) {
         const vulnerability = vulnerabilities[i];
+        // Lazy rows may not have expanded their paths yet. Check the raw indices
+        // before deciding whether the modal needs an evidence column.
+        const index = vulnerability._index;
+        if (!vulnerability._mat && Number.isInteger(index) && index >= 0 && index < getRawVulnCount()) {
+            const record = getRawVulnRecord(index);
+            if (record?.[8]?.length || record?.[9]?.length) return true;
+        }
         if ((vulnerability.DiskPaths && vulnerability.DiskPaths.length > 0) ||
             (vulnerability.RegistryPaths && vulnerability.RegistryPaths.length > 0)) {
             return true;

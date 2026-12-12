@@ -31,6 +31,11 @@ module.exports = {
     applyDerivedVulnerabilityFields,
     matchesFilterState,
     getPointInTimeActiveRows,
+    getProvenRemediationRows,
+    getRemediationChartData,
+    getRemediationDetailsData,
+    getReportScope,
+    finalizeFilterState,
     getActiveRowsForCurrentSelection,
     getEffectiveOpenEndDate,
     getEnvironmentFirstSeenDate,
@@ -90,6 +95,29 @@ module.exports = {
         1,
         'Expected a single-day historical selection to still behave like an accurate point-in-time report for that day.'
     );
+
+    const dates = ['2025-09-14', '2025-09-15', '2025-09-17', '2025-09-18'];
+    const events = dates.map((date, index) => createTestRow({
+        _index: index, FirstSeenTimestamp: '2025-09-10', LastSeenTimestamp: date,
+        CveId: 'CVE-2025-000' + index
+    }));
+    dashboard.applyDerivedVulnerabilityFields(events);
+    for (const [startDate, endDate, expected] of [
+        [dates[1], dates[2], dates.slice(1, 3)], [dates[1], '', dates.slice(1)],
+        ['', dates[2], dates.slice(0, 3)], ['', '', dates]
+    ]) {
+        const state = dashboard.finalizeFilterState({ startDate, endDate });
+        dashboard.setDashboardState(state, events, '2025-09-20');
+        assert.deepStrictEqual(Array.from(dashboard.getProvenRemediationRows(), row => row._remediationDate), expected);
+        const details = dashboard.getRemediationDetailsData();
+        assert.deepStrictEqual(Array.from(details, group => group.date).sort(), expected);
+        assert.ok(details.every(group => group.details.every(row => row._remediationDate === group.date)));
+        if (startDate && endDate) {
+            assert.deepStrictEqual(Array.from(dashboard.getRemediationChartData().totalRemediationCounts), [1, 0, 1]);
+            assert.equal(dashboard.getReportScope('active-vulnerabilities').rows.length, 3);
+            assert.equal(dashboard.getReportScope('devices-by-remediation').rows.length, 2);
+        }
+    }
 
     const repeatedObservationRows = [
         createTestRow({

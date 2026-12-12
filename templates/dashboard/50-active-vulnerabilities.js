@@ -674,7 +674,7 @@ function createRemediationRow(rem, index) {
     const row = document.createElement('tr');
     row.dataset.rowIndex = String(index);
     row.innerHTML = `
-        <td>${escapeHtml(rem.vendor)}</td>
+        <td><button type="button" class="detail-button" aria-haspopup="dialog" aria-label="Details for ${escapeHtml(rem.vendor || "Details")} · ${escapeHtml(rem.software)} · ${escapeHtml(rem.remediation)}">${escapeHtml(rem.vendor || "Details")}</button></td>
         <td>${escapeHtml(rem.software)}</td>
         <td>${rem.remediationHtml}</td>
         <td class="update-details-column">${rem.updateHtml}</td>

@@ -74,7 +74,7 @@ function handleReportSelectorPopoverClick(event) {
     }
 
     selectReportById(optionButton.dataset.reportId);
-    closeReportSelectorPopover();
+    closeReportSelectorPopover({ restoreFocus: true });
 }
 
 async function handleExportPdfClick(event) {
@@ -115,6 +115,7 @@ async function handleExportPdfClick(event) {
     }
 
     await exportToPDF();
+    button?.focus();
 }
 
 /**
@@ -787,7 +788,7 @@ function renderActiveFilterPopover() {
 
     body.classList.add('filter-popover-body--options');
     body.innerHTML = `
-        ${shouldShowSearch ? `<input type="text" id="filterPopoverSearchInput" class="filter-search filter-popover-search" placeholder="${searchPlaceholder}" value="${escapeHtml(activeFilterPopoverSearchTerm)}">` : ''}
+        ${shouldShowSearch ? `<input type="text" id="filterPopoverSearchInput" class="filter-search filter-popover-search" aria-label="${searchPlaceholder}" placeholder="${searchPlaceholder}" value="${escapeHtml(activeFilterPopoverSearchTerm)}">` : ''}
         <div id="filterPopoverSummary" class="filter-popover-summary"></div>
         <div class="filter-popover-options" id="filterPopoverOptions">
             <div class="checkbox-item checkbox-item-all">
@@ -823,6 +824,7 @@ function positionFilterPopover(anchorButton) {
 }
 
 function closeActiveFilterPopover(refreshPills = true) {
+    const trigger = FILTER_POPOVER_CONFIG[activeFilterPopoverKey]?.buttonId;
     const popover = document.getElementById('filterPopover');
     const subtitle = document.getElementById('filterPopoverSubtitle');
     const body = document.getElementById('filterPopoverBody');
@@ -844,6 +846,7 @@ function closeActiveFilterPopover(refreshPills = true) {
     filterPopoverDraftState = null;
     resetActiveFilterPopoverState();
     if (refreshPills) renderFilterPills(filterState);
+    if (trigger) document.getElementById(trigger)?.focus();
 }
 
 function openFilterPopover(filterKey, anchorButton) {
@@ -869,9 +872,9 @@ function openFilterPopover(filterKey, anchorButton) {
 
     positionFilterPopover(anchorButton);
 
-    const autofocusTarget = document.getElementById('filterPopoverSearchInput')
-        || document.querySelector('#filterPopoverBody .date-range-option.selected')
-        || document.getElementById('filterPopoverApplyButton');
+    const autofocusTarget = popover?.querySelector(
+        '#filterPopoverSearchInput, .date-range-option.selected, #filterPopoverAllCheckbox:enabled'
+    ) || popover?.querySelector('#filterPopoverBody input:enabled, #filterPopoverResetButton:enabled, #filterPopoverCancelButton');
     autofocusTarget?.focus();
 }
 
@@ -890,6 +893,8 @@ function handleFilterPopoverClick(event) {
     if (target.id === 'filterPopoverResetButton') {
         filterPopoverDraftState = finalizeFilterState(resetFilterInState(cloneFilterState(filterPopoverDraftState), activeFilterPopoverKey));
         renderActiveFilterPopover();
+        const applyButton = document.getElementById('filterPopoverApplyButton');
+        (applyButton.disabled ? document.getElementById('filterPopoverCancelButton') : applyButton)?.focus();
         return;
     }
 
@@ -906,6 +911,7 @@ function handleFilterPopoverClick(event) {
     if (target.matches('[data-date-preset]')) {
         filterPopoverDraftState = finalizeFilterState(assignDatePreset(cloneFilterState(filterPopoverDraftState), target.dataset.datePreset));
         renderActiveFilterPopover();
+        document.querySelector('#filterPopoverBody .date-range-option.selected')?.focus();
     }
 }
 
@@ -1013,7 +1019,13 @@ function attachEventListeners() {
         button.addEventListener('click', handleRemediationReportModeChange);
     });
     document.getElementById('resetEmptyReport')?.addEventListener('click', () => {
-        handleClearAllFilters();
+        if (pdfExportInProgress) return;
+        // A wall-clock preset can leave an older export empty after Clear All.
+        const latest = mostRecentLastSeenDate;
+        filterState = latest ? finalizeFilterState({
+            ...createEmptyFilterState(), datePreset: 'custom', startDate: addDaysYmd(latest, -6), endDate: latest
+        }) : createDefaultFilterState();
+        scheduleApplyFilters(true);
         document.getElementById('filterPillDate').focus();
     });
     document.getElementById('clearAllFiltersButton')?.addEventListener('click', handleClearAllFilters);

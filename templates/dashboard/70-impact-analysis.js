@@ -394,7 +394,7 @@ function createImpactAnalysisRow(item, index) {
     const row = document.createElement('tr');
     row.dataset.rowIndex = String(index);
     row.innerHTML = `
-        <td>${item.rank}</td>
+        <td><button type="button" class="detail-button" aria-haspopup="dialog" aria-label="Details for ${item.rank} · ${escapeHtml(item.name)}">${item.rank}</button></td>
         <td>${item.nameHtml}</td>
         <td class="update-details-column">${item.updateHtml}</td>
         <td>${item.devices}</td>

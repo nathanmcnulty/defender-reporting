@@ -9,22 +9,18 @@ function capturePdfReportSnapshot(selectedReport) {
     const section = document.getElementById(selectedReport + '-section');
     if (!section) throw new Error('The selected report is unavailable.');
     const stats = document.querySelector('.container').querySelector('.stats-summary');
-    let canvas = filterState.startDate && filterState.endDate ? section.querySelector('.chart-container canvas') : null;
-    if (canvas && typeof Chart !== 'undefined' && typeof Chart.getChart === 'function') {
-        const chart = Chart.getChart(canvas);
-        if (!chart) canvas = null;
-        else {
-            // Finish the selected chart at its current data, including a first
-            // render whose animation has not reached its final frame yet.
-            chart.stop();
-            chart.update('none');
-        }
+    const canvas = filterState.startDate && filterState.endDate ? section.querySelector('.chart-container canvas') : null;
+    const chart = canvas && typeof Chart !== 'undefined' && Chart.getChart?.(canvas);
+    if (chart) {
+        // Finish the selected chart at its current data, even on the first frame.
+        chart.stop();
+        chart.update('none');
     }
     return {
         section: section.cloneNode(true),
         stats: stats.cloneNode(true),
         scope: document.getElementById('scopeSummary')?.textContent,
-        chartImage: canvas ? canvas.toDataURL('image/png') : null
+        chartImage: chart ? canvas.toDataURL('image/png') : null
     };
 }
 

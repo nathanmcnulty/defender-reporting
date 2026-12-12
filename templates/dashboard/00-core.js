@@ -882,7 +882,7 @@ function resetFilterInState(state, filterKey) {
 }
 
 function formatDateLabel(state = filterState) {
-    if (state.datePreset && DATE_PRESET_CONFIG[state.datePreset]) {
+    if (state.startDate && state.endDate && DATE_PRESET_CONFIG[state.datePreset]) {
         return DATE_PRESET_CONFIG[state.datePreset];
     }
     return formatDateBounds(state);
@@ -912,13 +912,14 @@ function getScopedFilterOptionCount(filterKey, state = filterState) {
 function formatDevicePill(state) {
     const values = state.deviceNames;
     const search = state.deviceSearch ? `Search “${state.deviceSearch}”` : '';
+    if (!values.length && search && state.hasDeviceNames) return search;
     if (!state.hasDeviceNames) return search ? `None · ${search}` : 'None';
 
     // When opening the picker its sorted records already describe this scope.
     const pickerOpen = activeFilterPopoverKey === 'filterDeviceName' && state === filterState;
     const keys = pickerOpen ? null : getScopedDeviceKeys(state);
     const total = pickerOpen ? activeFilterPopoverOptions.length : keys.size;
-    if (!values.length) return search || `All (${total.toLocaleString()})`;
+    if (!values.length) return `All (${total.toLocaleString()})`;
 
     const visible = pickerOpen
         ? activeFilterPopoverOptions.reduce((n, option) => n + Number(state.deviceNameSet.has(option.value)), 0)
@@ -1655,6 +1656,10 @@ function ensureChartJsLoaded() {
         .catch(error => {
             if (chartJsMode === 'external') {
                 unloadExternalScript(dashboardConfig.chartJsUrl);
+            } else {
+                // An injected script can finish without registering Chart.
+                const source = document.getElementById('chartJsLib');
+                if (source) delete source.dataset.loaded;
             }
             chartJsLoadPromise = null;
             throw error;

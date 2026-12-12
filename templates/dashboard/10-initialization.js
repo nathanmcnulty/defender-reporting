@@ -2,9 +2,6 @@
 // INITIALIZATION
 // =============================================================================
 
-/**
- * Initialize the dashboard on page load
- */
 let dashboardDataLoaded = false;
 
 async function init() {
@@ -54,7 +51,7 @@ async function init() {
 
 function prepareReportChart(canvas, instance) {
     const available = Boolean(filterState.startDate && filterState.endDate);
-    canvas.parentElement.hidden = !available;
+    if (canvas.parentElement) canvas.parentElement.hidden = !available;
     if (!available) {
         instance?.destroy();
         document.getElementById(canvas.id + 'Summary').textContent =

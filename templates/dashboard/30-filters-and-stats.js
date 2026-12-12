@@ -575,6 +575,7 @@ function updateStats(reportId = activeReportId) {
     document.getElementById('scopeSummary').textContent =
         `Generated ${timestamp} · Latest observed activity ${mostRecentLastSeenDate || 'unknown'} · Window ${formatDateBounds(filterState)} · ${label} (${statsRows.length.toLocaleString()})`;
     document.getElementById('emptyReport').hidden = statsRows.length !== 0;
+    document.getElementById('resetEmptyReport').hidden = !vulnerabilityData.length;
     document.getElementById('emptyReportMessage').textContent = vulnerabilityData.length
         ? 'No results for this scope. Check the date window or reset filters.'
         : 'The loaded dataset contains no findings.';

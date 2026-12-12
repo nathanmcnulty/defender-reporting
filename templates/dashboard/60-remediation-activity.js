@@ -211,11 +211,11 @@ function renderRemediationDetailsTablePage() {
  * Append a single row to the remediation details table
  */
 function createRemediationDetailsRow(data, index) {
-    const total = data.devices.size * data.vulnerabilities.size;
+    const total = data.details.length;
     const row = document.createElement('tr');
     row.dataset.rowIndex = String(index);
     row.innerHTML = `
-        <td>${escapeHtml(data.date)}</td>
+        <td><button type="button" class="detail-button" aria-haspopup="dialog" aria-label="Details for ${escapeHtml(data.date)} · ${escapeHtml(data.remediation)}">${escapeHtml(data.date)}</button></td>
         <td>${data.remediationHtml}</td>
         <td class="update-details-column">${data.updateHtml}</td>
         <td>${data.devices.size}</td>
@@ -272,7 +272,7 @@ function sortRemediationDetailsTable(columnIndex) {
             case 2: aValue = a.updateValue || ''; bValue = b.updateValue || ''; break;
             case 3: aValue = a.devices.size; bValue = b.devices.size; break;
             case 4: aValue = a.vulnerabilities.size; bValue = b.vulnerabilities.size; break;
-            case 5: aValue = a.devices.size * a.vulnerabilities.size; bValue = b.devices.size * b.vulnerabilities.size; break;
+            case 5: aValue = a.details.length; bValue = b.details.length; break;
         }
 
         if (aValue < bValue) return ascending ? -1 : 1;
