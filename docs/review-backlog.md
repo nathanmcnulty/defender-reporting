@@ -18,6 +18,14 @@ The complete regression preflight passed, including real pdfmake generation with
 Isolated live PowerShell 7.6 checks passed for Hosted and SelfContained on Azure Automation and Dual on Flex Consumption. All three final runs matched the two-row reference. Live export publication also preserved the generation on an identical replay, advanced it after an enrichment change, preserved a held reader and rejected a stale writer. The live evidence covers a small seeded workload. The large generator and browser gates remain separate.
 
 
+## Follow-up browser measurements
+
+**Reduce the memory used to aggregate Impact Analysis.** Two guarded Linux diagnostics used the same 1,484,239-row Hosted fixture as the Windows qualification. The default report selected 1,193,168 rows. Building the 53,392 intermediate buckets took 9.89–10.04 seconds and added 211–227 MiB of sampled JavaScript heap during that phase. Ranking and retaining results took about 300 ms. The chart and table took another 240–252 ms, and the full switch took about 11.7 seconds. The report retained 25 remediation families and 77,220 vulnerability references. An explicit-GC diagnostic measured a 143 MiB increase in page-wide retained heap after the switch. Both Impact-only runs stayed under the sampled 2 GiB process-family cap. The previously attempted full browser tours still failed that cap.
+
+Start by aggregating counts and ranking with compact integer keys. Collect the detailed finding references in a second pass for the winning families. Preserve chart membership, rankings, tooltip and drill-down contents, and PDF counts. Rerun the matched full Windows tour, including bounded PDF output, under the original memory limits. [Impact aggregation](../templates/dashboard/70-impact-analysis.js)
+
+**Measure the denormalized cache before increasing its write deadline.** The Windows 118,583-row fixture spent 2,398 ms synchronously in the IndexedDB `put()` call. The two-second write deadline fired after the call returned, aborting the transaction and leaving no matching entry. On Linux, three matched pairs of reloads with a seeded cache reached dashboard readiness in a median of 1,368 ms with a verified hit and 1,231 ms with the IndexedDB lookup bypassed. A separate Windows readiness-only diagnostic committed an entry using a scratch-only extended write deadline. The two verified hits with the original read deadline reached readiness in a median of 7,748 ms, compared with 5,835 ms for two matched bypassed reloads. Both platforms used the normal compressed-payload worker when bypassed. Keep the current product deadline. Benchmark a compact cache against the worker path before investing in a cache change. [IndexedDB write](../templates/dashboard/05-indexeddb-cache.js)
+
 ## First wave · Preserve data and report scope
 
 | Work | Why it earns priority | Completion check |
