@@ -4963,7 +4963,7 @@ function Get-VulnObservedWindowCacheFingerprint {
         return $null
     }
 
-    return (Get-FileSetFingerprint -Version 'observed-window-cache-v2' -Files @($sourceFiles) -MetadataLines @(
+    return (Get-FileSetFingerprint -Version 'observed-window-cache-v3' -Files @($sourceFiles) -MetadataLines @(
             ('AllowedGapDays=' + $AllowedGapDays)
             ('CacheShape=' + $(if ($contentStoreExists) { 'compact-ref-array-v1' } else { 'row-object-v1' }))
         ) -FileIdentityProperty Name)
@@ -5057,6 +5057,13 @@ function Write-MergedVulnContentStoreRefs {
 
     if ($refPaths.Count -eq 0) { return }
 
+    # Validate even references that would be absorbed by a newer observation.
+    $dictionaryPath = Get-VulnContentDictionaryPath -BasePath $BasePath
+    $deviceCount = 0
+    $templateCount = 0
+    Read-VulnContentDictionaryArrayEntries -Path $dictionaryPath -PropertyName deviceProfiles | ForEach-Object { $deviceCount++ }
+    Read-VulnContentDictionaryArrayEntries -Path $dictionaryPath -PropertyName contentTemplates | ForEach-Object { $templateCount++ }
+
     $partitionDir = Join-Path ([System.IO.Path]::GetTempPath()) ('owref-' + [System.Guid]::NewGuid().ToString('N'))
     [void](New-Item -ItemType Directory -Path $partitionDir -Force)
 
@@ -5076,23 +5083,28 @@ function Write-MergedVulnContentStoreRefs {
                 while ($null -ne ($line = $refReader.ReadLine())) {
                     if ([string]::IsNullOrWhiteSpace($line)) { continue }
 
-                # Fast Id extraction: ref lines are JSON arrays ["id",...
-                $firstQuote = $line.IndexOf('"')
-                if ($firstQuote -lt 0) { continue }
-                $secondQuote = $line.IndexOf('"', $firstQuote + 1)
-                if ($secondQuote -lt 0) { continue }
-                $identityKey = $line.Substring($firstQuote + 1, $secondQuote - $firstQuote - 1)
+                    # Avoid parsing ordinary IDs twice. Decode escaped IDs before partitioning.
+                    $start = $line.IndexOf('"') + 1
+                    $end = $line.IndexOf('"', $start)
+                    if ($start -eq 0 -or $end -lt $start) { throw 'Invalid content reference shape.' }
+                    $identityKey = $line.Substring($start, $end - $start)
+                    if ($identityKey.Contains('\')) {
+                        $doc = [System.Text.Json.JsonDocument]::Parse($line)
+                        try { $identityKey = $doc.RootElement[0].GetString() }
+                        finally { $doc.Dispose() }
+                    }
+                    if ([string]::IsNullOrWhiteSpace($identityKey)) { throw 'Invalid content reference identity.' }
 
-                $hash = [uint32]([int64]$identityKey.GetHashCode() -band 0xFFFFFFFFL)
-                $bucket = [int]($hash % [uint32]$PartitionCount)
-
-                if ($null -eq $partitionWriters[$bucket]) {
-                    $partPath = Join-Path $partitionDir "p$bucket.ndjson"
-                    $partitionWriters[$bucket] = [System.IO.StreamWriter]::new(
-                        [System.IO.File]::Create($partPath),
-                        [System.Text.UTF8Encoding]::new($false))
-                }
-                $partitionWriters[$bucket].WriteLine($line)
+                    # Hash decoded identities consistently with the case-insensitive grouping below.
+                    $digest = [Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($identityKey.ToUpperInvariant()))
+                    $bucket = [int]$digest[0] % $PartitionCount
+                    if ($null -eq $partitionWriters[$bucket]) {
+                        $partPath = Join-Path $partitionDir "p$bucket.ndjson"
+                        $partitionWriters[$bucket] = [System.IO.StreamWriter]::new(
+                            [System.IO.File]::Create($partPath),
+                            [System.Text.UTF8Encoding]::new($false))
+                    }
+                    $partitionWriters[$bucket].WriteLine($line)
                 }
             }
             finally {
@@ -5114,13 +5126,16 @@ function Write-MergedVulnContentStoreRefs {
             $partPath = Join-Path $partitionDir "p$bucket.ndjson"
             if (-not (Test-Path -LiteralPath $partPath -PathType Leaf)) { continue }
 
-            $refsByIdentity = @{}
+            $refsByIdentity = [ordered]@{}
             foreach ($line in [System.IO.File]::ReadLines($partPath, [System.Text.UTF8Encoding]::new($false))) {
                 if ([string]::IsNullOrWhiteSpace($line)) { continue }
                 # Parse ref array via System.Text.Json (faster than ConvertFrom-Json)
                 $doc = [System.Text.Json.JsonDocument]::Parse($line)
                 try {
                     $arr = $doc.RootElement
+                    if ($arr.ValueKind -ne 'Array' -or $arr.GetArrayLength() -ne 5 -or [string]::IsNullOrWhiteSpace($arr[0].GetString())) {
+                        throw 'Invalid content reference shape or identity.'
+                    }
                     $ref = @(
                         $arr[0].GetString()         # Id
                         $arr[1].GetInt32()           # DeviceProfileIdx
@@ -5130,14 +5145,17 @@ function Write-MergedVulnContentStoreRefs {
                     )
                 }
                 finally { $doc.Dispose() }
+                if ($ref[1] -lt 0 -or $ref[1] -ge $deviceCount -or $ref[2] -lt 0 -or $ref[2] -ge $templateCount) {
+                    throw 'Content reference index outside dictionary bounds.'
+                }
                 $identityKey = [string]$ref[0]
-                if (-not $refsByIdentity.ContainsKey($identityKey)) {
+                if (-not $refsByIdentity.Contains($identityKey)) {
                     $refsByIdentity[$identityKey] = [System.Collections.Generic.List[object]]::new()
                 }
                 $refsByIdentity[$identityKey].Add($ref)
             }
 
-            foreach ($identityKey in @($refsByIdentity.Keys)) {
+            foreach ($identityKey in @($refsByIdentity.psbase.Keys)) {
                 $items = @($refsByIdentity[$identityKey] | Sort-Object { [string]$_[3] }, { [string]$_[4] })
                 foreach ($mergedRef in @(Merge-VulnObservedWindowSequence `
                         -Items $items `
@@ -5211,6 +5229,7 @@ function Publish-VulnObservedWindowCache {
     $fileStream = $null
     $gzipStream = $null
     $writer = $null
+    $completed = $false
     try {
         Write-Information ("  Building observed-window cache from vulnerability store ({0})..." -f $fingerprint.Substring(0, 12)) -InformationAction Continue
         $fileStream = [System.IO.File]::Create($tempPath)
@@ -5218,26 +5237,11 @@ function Publish-VulnObservedWindowCache {
         $writer = [System.IO.StreamWriter]::new($gzipStream, [System.Text.UTF8Encoding]::new($false))
 
         if (Test-VulnContentStoreExistence -BasePath $BasePath) {
-            # Memory-efficient path: merge returns compact ref arrays. Write
-            # raw JSON lines directly using StringBuilder to avoid 1.5M+
-            # ConvertTo-Json calls.
+            # Serialize compact arrays directly, including JSON escaping for identities.
             Write-MergedVulnContentStoreRefs -BasePath $BasePath -AllowedGapDays $AllowedGapDays | ForEach-Object {
                 $ref = $_
                 if ($null -eq $ref) { return }
-                # Build JSON array string inline — refs are [id, dpIdx, ctIdx, fst, lst]
-                $sb = [System.Text.StringBuilder]::new(128)
-                [void]$sb.Append('["')
-                [void]$sb.Append([string]$ref[0])
-                [void]$sb.Append('",')
-                [void]$sb.Append([string]$ref[1])
-                [void]$sb.Append(',')
-                [void]$sb.Append([string]$ref[2])
-                [void]$sb.Append(',')
-                $fst = $ref[3]; if ($null -eq $fst) { [void]$sb.Append('null') } else { [void]$sb.Append('"'); [void]$sb.Append([string]$fst); [void]$sb.Append('"') }
-                [void]$sb.Append(',')
-                $lst = $ref[4]; if ($null -eq $lst) { [void]$sb.Append('null') } else { [void]$sb.Append('"'); [void]$sb.Append([string]$lst); [void]$sb.Append('"') }
-                [void]$sb.Append(']')
-                $writer.WriteLine($sb.ToString())
+                $writer.WriteLine([System.Text.Json.JsonSerializer]::Serialize[object[]]($ref))
             }
         }
         else {
@@ -5253,11 +5257,13 @@ function Publish-VulnObservedWindowCache {
                 $writer.WriteLine([System.Text.Json.JsonSerializer]::Serialize($dict, $legacyCacheJsonOptions))
             }
         }
+        $completed = $true
     }
     finally {
         if ($writer) { $writer.Dispose() }
         elseif ($gzipStream) { $gzipStream.Dispose() }
         elseif ($fileStream) { $fileStream.Dispose() }
+        if (-not $completed) { Remove-Item -LiteralPath $tempPath -Force -ErrorAction SilentlyContinue }
     }
 
     if (Test-Path -LiteralPath $cachePath -PathType Leaf) {
@@ -8609,7 +8615,14 @@ function Invoke-ContentStoreNormalization {
             $refBuffer = [byte[]]::new(65536)
             $refCarryStream = [System.IO.MemoryStream]::new()
             try {
-                while (($refBytesRead = $refContentStream.Read($refBuffer, 0, $refBuffer.Length)) -gt 0) {
+                while ($true) {
+                    $refBytesRead = $refContentStream.Read($refBuffer, 0, $refBuffer.Length)
+                    if ($refBytesRead -eq 0) {
+                        if ($refCarryStream.Length -eq 0) { break }
+                        # Feed the final unterminated line through the same validation and projection.
+                        $refBuffer[0] = 0x0A
+                        $refBytesRead = 1
+                    }
                     $segmentStart = 0
                     for ($byteIndex = 0; $byteIndex -lt $refBytesRead; $byteIndex++) {
                         if ($refBuffer[$byteIndex] -ne 0x0A) { continue }
@@ -8640,19 +8653,17 @@ function Invoke-ContentStoreNormalization {
                         # --- Inline ref processing (was the scriptblock body) ---
                         try {
                             $root = $document.RootElement
-                            $elements = $root.EnumerateArray()
-                            [void]$elements.MoveNext()
-                            [void]$elements.MoveNext()
-                            $deviceProfileIndexValue = $elements.Current.GetInt32()
-                            [void]$elements.MoveNext()
-                            $contentTemplateIndexValue = $elements.Current.GetInt32()
-                            [void]$elements.MoveNext()
-                            $firstSeenValue = if ($elements.Current.ValueKind -eq [System.Text.Json.JsonValueKind]::Null) { $null } else { $elements.Current.GetString() }
-                            [void]$elements.MoveNext()
-                            $lastSeenValue = if ($elements.Current.ValueKind -eq [System.Text.Json.JsonValueKind]::Null) { $null } else { $elements.Current.GetString() }
-
-                            if (($deviceProfileIndexValue -lt 0) -or ($deviceProfileIndexValue -ge $deviceProfileCount)) { continue }
-                            if (($contentTemplateIndexValue -lt 0) -or ($contentTemplateIndexValue -ge $contentTemplateCount)) { continue }
+                            if ($root.ValueKind -ne 'Array' -or $root.GetArrayLength() -ne 5 -or [string]::IsNullOrWhiteSpace($root[0].GetString())) {
+                                throw 'Invalid content reference shape or identity.'
+                            }
+                            $deviceProfileIndexValue = $root[1].GetInt32()
+                            $contentTemplateIndexValue = $root[2].GetInt32()
+                            if ($deviceProfileIndexValue -lt 0 -or $deviceProfileIndexValue -ge $deviceProfileCount -or
+                                $contentTemplateIndexValue -lt 0 -or $contentTemplateIndexValue -ge $contentTemplateCount) {
+                                throw 'Content reference index outside dictionary bounds.'
+                            }
+                            $firstSeenValue = $root[3].GetString()
+                            $lastSeenValue = $root[4].GetString()
                             if (-not $deviceOnboardedFlags[$deviceProfileIndexValue]) { continue }
 
                             $processedCountRef.Value++
@@ -8769,135 +8780,6 @@ function Invoke-ContentStoreNormalization {
 
                     $remainingLength = $refBytesRead - $segmentStart
                     if ($remainingLength -gt 0) { $refCarryStream.Write($refBuffer, $segmentStart, $remainingLength) }
-                }
-
-                # Process final carry bytes
-                if ($refCarryStream.Length -gt 0) {
-                    $lineBytes = $refCarryStream.ToArray()
-                    $lineLength = $lineBytes.Length
-                    if ($lineLength -gt 0 -and $lineBytes[$lineLength - 1] -eq 0x0D) { $lineLength-- }
-                    if ($lineLength -gt 0 -and (Test-Utf8BufferSegmentHasContent -Buffer $lineBytes -Offset 0 -Count $lineLength)) {
-                        $document = Read-JsonDocumentFromUtf8BufferSegment -Buffer $lineBytes -Offset 0 -Count $lineLength
-                        try {
-                            $root = $document.RootElement
-                            $elements = $root.EnumerateArray()
-                            [void]$elements.MoveNext()
-                            [void]$elements.MoveNext()
-                            $dpv = $elements.Current.GetInt32()
-                            [void]$elements.MoveNext()
-                            $ctv = $elements.Current.GetInt32()
-                            if (($dpv -ge 0) -and ($dpv -lt $deviceProfileCount) -and ($ctv -ge 0) -and ($ctv -lt $contentTemplateCount) -and $deviceOnboardedFlags[$dpv]) {
-                                [void]$elements.MoveNext()
-                                $fv = if ($elements.Current.ValueKind -eq [System.Text.Json.JsonValueKind]::Null) { $null } else { $elements.Current.GetString() }
-                                [void]$elements.MoveNext()
-                                $lv = if ($elements.Current.ValueKind -eq [System.Text.Json.JsonValueKind]::Null) { $null } else { $elements.Current.GetString() }
-                                $processedCountRef.Value++
-
-                                $firstSeen = Get-NormalizationCachedYmdDate -Context $Context -DateValue $fv
-                                $lastSeen = Get-NormalizationCachedYmdDate -Context $Context -DateValue $lv
-
-                                if ($firstSeen -and $lastSeen -and [datetime]$firstSeen -gt [datetime]$lastSeen) {
-                                    $swappedSeenValue = $firstSeen
-                                    $firstSeen = $lastSeen
-                                    $lastSeen = $swappedSeenValue
-                                    $firstLastSwappedCountRef.Value++
-                                }
-
-                                if (-not $firstSeen) { $firstSeen = '' }
-                                if (-not $lastSeen) { $lastSeen = '' }
-
-                                $contentLookup = $contentLookupCache[$ctv]
-                                $usedVendorSet = $Context.UsedVendorMatchKeys
-                                if ($null -ne $usedVendorSet) {
-                                    $vendorMatchKey = [string]($contentLookup[$contentLookupVendorMatchKeyIndex] ?? '')
-                                    if (-not [string]::IsNullOrWhiteSpace($vendorMatchKey)) {
-                                        [void]$usedVendorSet.Add($vendorMatchKey)
-                                    }
-                                }
-                                $compactRecord[0] = $deviceLookupIndices[$dpv]
-                                $compactRecord[1] = $contentLookup[$contentLookupCveIndex]
-                                $compactRecord[2] = $contentLookup[$contentLookupSwIndex]
-                                $compactRecord[3] = $contentLookup[$contentLookupVersionIndex]
-                                $compactRecord[4] = Get-OrCreateIndex -value $firstSeen -list $lookups.dates -indexMap $dateIndex
-                                $compactRecord[5] = Get-OrCreateIndex -value $lastSeen -list $lookups.dates -indexMap $dateIndex
-                                $compactRecord[6] = $contentLookup[$contentLookupUpdateAvailableIndex]
-                                $compactRecord[7] = $contentLookup[$contentLookupUpdateIndex]
-                                $compactRecord[8] = $contentLookup[$contentLookupDiskPathIndex]
-                                $compactRecord[9] = $contentLookup[$contentLookupRegistryPathIndex]
-                                if ($hasInventoryIdentity) {
-                                    $compactRecord[10] = Resolve-NormalizedInventoryLookup `
-                                        -DeviceId ([string]$deviceProfiles[$dpv]) `
-                                        -SoftwareIdentityKey ([string]$contentLookup[$contentLookupSoftwareIdentityKeyIndex]) `
-                                        -Context $Context
-                                }
-                                else {
-                                    $compactRecord[10] = -1
-                                }
-
-                                if ($columnStates) {
-                                    for ($columnIndex = 0; $columnIndex -lt 11; $columnIndex++) {
-                                        $columnState = $columnStates[$columnIndex]
-                                        $columnValue = $compactRecord[$columnIndex]
-                                        $buffer = $columnState.Buffer
-
-                                        if ($columnState.HasValue) {
-                                            [void]$buffer.Append(',')
-                                        }
-                                        else {
-                                            $columnState.HasValue = $true
-                                        }
-
-                                        if ($null -eq $columnValue) {
-                                            [void]$buffer.Append('null')
-                                        }
-                                        elseif ($columnValue -is [System.Collections.IEnumerable] -and $columnValue -isnot [string]) {
-                                            [void]$buffer.Append('[')
-                                            $isFirstColumnValue = $true
-                                            foreach ($nestedValue in $columnValue) {
-                                                if ($isFirstColumnValue) {
-                                                    $isFirstColumnValue = $false
-                                                }
-                                                else {
-                                                    [void]$buffer.Append(',')
-                                                }
-
-                                                if ($null -eq $nestedValue) {
-                                                    [void]$buffer.Append('null')
-                                                }
-                                                else {
-                                                    [void]$buffer.Append([string]$nestedValue)
-                                                }
-                                            }
-                                            [void]$buffer.Append(']')
-                                        }
-                                        else {
-                                            [void]$buffer.Append([string]$columnValue)
-                                        }
-
-                                        if ($buffer.Length -ge 131072) {
-                                            $columnState.StreamWriter.Write($buffer.ToString())
-                                            [void]$buffer.Clear()
-                                        }
-                                    }
-                                }
-                                else {
-                                    Write-CompactVulnRecordJson -Writer $jsonWriter -Record $compactRecord
-                                }
-
-                                Invoke-NormalizationProgressCallback -State $NormalizationProgressState -Count $processedCountRef.Value -Context $Context -Callback $NormalizationProgressCallback
-
-                                if (($processedCountRef.Value % 50000) -eq 0) {
-                                    Write-Information ("  Processed {0} onboarded vulnerability record(s)..." -f $processedCountRef.Value) -InformationAction Continue
-                                }
-
-                                if (($processedCountRef.Value % 100000) -eq 0) {
-                                    Sync-NormalizedVulnWriter -WriterState $writerState
-                                    Invoke-FullGarbageCollection
-                                }
-                            }
-                        }
-                        finally { $document.Dispose() }
-                    }
                 }
             }
             finally {
@@ -9676,8 +9558,8 @@ function Write-MergedVulnObservedWindowRows {
             $sourceRowCount++
 
             $identityKey = Get-VulnObservedWindowIdentityKey -Row $row
-            $hash = [uint32]([int64]$identityKey.GetHashCode() -band 0xFFFFFFFFL)
-            $bucket = [int]($hash % [uint32]$PartitionCount)
+            $digest = [Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($identityKey.ToUpperInvariant()))
+            $bucket = [int]$digest[0] % $PartitionCount
 
             if ($null -eq $partitionWriters[$bucket]) {
                 $partPath = Join-Path $partitionDir "p$bucket.ndjson"
@@ -9703,18 +9585,18 @@ function Write-MergedVulnObservedWindowRows {
             $partPath = Join-Path $partitionDir "p$bucket.ndjson"
             if (-not (Test-Path -LiteralPath $partPath -PathType Leaf)) { continue }
 
-            $rowsByIdentity = @{}
+            $rowsByIdentity = [ordered]@{}
             foreach ($line in [System.IO.File]::ReadLines($partPath, [System.Text.UTF8Encoding]::new($false))) {
                 if ([string]::IsNullOrWhiteSpace($line)) { continue }
                 $row = $line | ConvertFrom-Json
                 $identityKey = Get-VulnObservedWindowIdentityKey -Row $row
-                if (-not $rowsByIdentity.ContainsKey($identityKey)) {
+                if (-not $rowsByIdentity.Contains($identityKey)) {
                     $rowsByIdentity[$identityKey] = [System.Collections.Generic.List[object]]::new()
                 }
                 $rowsByIdentity[$identityKey].Add($row)
             }
 
-            foreach ($identityKey in @($rowsByIdentity.Keys)) {
+            foreach ($identityKey in @($rowsByIdentity.psbase.Keys)) {
                 foreach ($mergedRow in @(Merge-VulnObservedWindowRows -Rows @($rowsByIdentity[$identityKey]) -AllowedGapDays $AllowedGapDays)) {
                     $mergedRowCount++
                     $mergedRow
@@ -9988,7 +9870,18 @@ function ConvertTo-NormalizedData {
         else {
             Write-Information '  Content-store detected; using fast path (no merge).' -InformationAction Continue
         }
-        $rawNormalizationResult = Invoke-ContentStoreNormalization -DataPath $DataPath -VulnOutputPath $VulnOutputPath -VulnColumnDirectoryPath $VulnColumnDirectoryPath -Context $context -Machines $Machines -AdvancedHuntingData $AdvancedHuntingData -AdvancedHuntingDeviceUsers $AdvancedHuntingDeviceUsers -AdvancedHuntingInventoryData $AdvancedHuntingInventoryData -NvdCveData $NvdCveData -MergedRefPaths $mergedRefPaths -NormalizationProgressState $normalizationProgressState -NormalizationProgressCallback $NormalizationProgressCallback -PayloadOutputPath $PayloadOutputPath -ConsumeLookupsOnPayloadClose:$consumeLookups -DirectMergeDeviceLookup:$DirectMergeDeviceLookup
+        # Closing a streaming writer finalizes even a partial payload. Publish only after validation.
+        $pendingPayload = if ($PayloadOutputPath) { "$PayloadOutputPath.$([guid]::NewGuid().ToString('N')).tmp.gz" }
+        try {
+            $rawNormalizationResult = Invoke-ContentStoreNormalization -DataPath $DataPath -VulnOutputPath $VulnOutputPath -VulnColumnDirectoryPath $VulnColumnDirectoryPath -Context $context -Machines $Machines -AdvancedHuntingData $AdvancedHuntingData -AdvancedHuntingDeviceUsers $AdvancedHuntingDeviceUsers -AdvancedHuntingInventoryData $AdvancedHuntingInventoryData -NvdCveData $NvdCveData -MergedRefPaths $mergedRefPaths -NormalizationProgressState $normalizationProgressState -NormalizationProgressCallback $NormalizationProgressCallback -PayloadOutputPath $pendingPayload -ConsumeLookupsOnPayloadClose:$consumeLookups -DirectMergeDeviceLookup:$DirectMergeDeviceLookup
+            if ($pendingPayload) {
+                [IO.File]::Move($pendingPayload, $PayloadOutputPath, $true)
+                $rawNormalizationResult.PayloadPath = $PayloadOutputPath
+            }
+        }
+        finally {
+            if ($pendingPayload) { [IO.File]::Delete($pendingPayload) }
+        }
         $processedCount = [int]$rawNormalizationResult.ProcessedCount
         $firstLastSwappedCount = [int]$rawNormalizationResult.FirstLastSwappedCount
         $hasNoTags = ($rawNormalizationResult.HasNoTags -eq $true)

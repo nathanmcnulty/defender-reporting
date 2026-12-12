@@ -204,6 +204,7 @@ $sharedHelperRegressionTests = @(
     @{ Name = 'Test-CompiledBoundedContentNormalizationDeduplicatesDeviceProfile'; SuccessMessage = 'Compiled bounded duplicate device-profile parity checks passed.' }
     @{ Name = 'Test-CompiledBoundedContentNormalizationKeyComparerParity'; SuccessMessage = 'Compiled bounded severity and inventory comparer parity checks passed.' }
     @{ Name = 'Test-CompiledBoundedContentNormalizationCveEnrichmentComparerParity'; SuccessMessage = 'Compiled CVE enrichment comparer parity checks passed.' }
+    @{ Name = 'Test-NormalizationRejectsInvalidContentReferences'; SuccessMessage = 'Content reference validation passed.' }
     @{ Name = 'Test-CompiledBoundedContentNormalizationPipeDelimitedKeyParity'; SuccessMessage = 'Compiled pipe-delimited lookup key parity checks passed.' }
     @{ Name = 'Test-CompiledBoundedContentNormalizationRequiresStagedFragment'; SuccessMessage = 'Compiled required staged fragment checks passed.' }
     @{ Name = 'Test-CompiledBoundedContentNormalizationRawPayloadParity'; SuccessMessage = 'Compiled bounded raw payload parity checks passed.' }

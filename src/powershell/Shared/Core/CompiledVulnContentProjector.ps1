@@ -391,10 +391,16 @@ public static class BoundedContentNormalizer
                             using (var refDocument = JsonDocument.Parse(line))
                             {
                                 try {
-                                var values = refDocument.RootElement; if (values.ValueKind != JsonValueKind.Array || values.GetArrayLength() < 5) continue;
+                                var values = refDocument.RootElement;
+                                if (values.ValueKind != JsonValueKind.Array || values.GetArrayLength() != 5 ||
+                                    values[0].ValueKind != JsonValueKind.String || String.IsNullOrWhiteSpace(values[0].GetString()))
+                                    throw new InvalidDataException("Invalid content reference shape or identity.");
                                 var deviceIndex = values[1].GetInt32(); var templateIndex = values[2].GetInt32();
-                                if (deviceIndex < 0 || deviceIndex >= deviceOnboarded.Count || templateIndex < 0 || templateIndex >= templateList.Count || !deviceOnboarded[deviceIndex]) continue;
-                                var first = NormalizeDate(ScalarString(values[3])); var last = NormalizeDate(ScalarString(values[4]));
+                                if (deviceIndex < 0 || deviceIndex >= deviceOnboarded.Count || templateIndex < 0 || templateIndex >= templateList.Count)
+                                    throw new InvalidDataException("Content reference index outside dictionary bounds.");
+                                var firstText = values[3].GetString(); var lastText = values[4].GetString();
+                                if (!deviceOnboarded[deviceIndex]) continue;
+                                var first = NormalizeDate(firstText); var last = NormalizeDate(lastText);
                                 if (!String.IsNullOrEmpty(first) && !String.IsNullOrEmpty(last) && CompareSeenDates(first, last) > 0) { var swap = first; first = last; last = swap; swappedCount++; }
                                 var template = templateList[templateIndex];
                                 if (inProcessCompatible && template.Software >= 0 && template.Software < softwareVendorIndexes.Count) { var usedVendorIndex = softwareVendorIndexes[template.Software]; if (usedVendorIndex >= 0) usedVendorIndexes.Add(usedVendorIndex); }

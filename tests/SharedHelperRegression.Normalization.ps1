@@ -3173,3 +3173,61 @@ function Test-CompiledBoundedContentNormalizationExpandedParity {
     }
     finally { if (Test-Path -LiteralPath $tempRoot) { Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue } }
 }
+
+function Test-NormalizationRejectsInvalidContentReferences {
+    [CmdletBinding()]
+    param()
+    $root = [IO.Directory]::CreateTempSubdirectory().FullName
+    try {
+        $included = Get-TestVulnRow -Id 'valid' -CveId 'CVE-2026-1234' -SnapshotDate '2026-05-01' -Version '1'
+        $excluded = Get-TestVulnRow -Id 'excluded' -CveId 'CVE-2026-1234' -SnapshotDate '2026-05-01' -Version '1'
+        $excluded.DeviceId = 'device-002'
+        $excluded.IsOnboarded = $false
+        Write-NdjsonRecordsFile -Path (Get-VulnCurrentPath $root) -Records @($included,$excluded)
+        Publish-VulnContentStoreUnlocked -BasePath $root
+        $refs = Get-VulnCurrentRefsPath $root
+        $validLines = (Read-GzipTextFile $refs).Trim()
+        Write-GzipTextFile $refs $validLines
+        $parity = Invoke-CompiledVersusInProcessNormalization -DataPath $root -Label valid -NewInventory { @{} }
+        Assert-True ($parity.Compiled.VulnCount -eq 1 -and $parity.Legacy.VulnCount -eq 1) 'Expected only the onboarded reference.'
+        $payload = "$root/invalid.json.gz"
+        $settings = @{
+            DataPath = $root
+            VulnOutputPath = "$root/rows.json"
+            PayloadOutputPath = $payload
+            Machines = @{}
+            AdvancedHuntingData = @{}
+            ConsumeLookupsOnPayloadClose = $true
+            SkipObservedWindowMerge = $true
+        }
+        $cases = @(
+            '{}', '["bad",0,0,null]', '["bad",0,0,null,null,1]', '[null,0,0,null,null]',
+            '["bad",-1,0,null,null]', '["bad",2,0,null,null]', '["bad",0,-1,null,null]',
+            '["bad",1,1,null,null]', '["bad",0,"0",null,null]', '["bad",1,0,{},null]',
+            '["valid",0,1,"2026-05-01","2026-05-01"]'
+        )
+        $i = 0
+        foreach ($bad in $cases) {
+            $ending = if ($i++ % 2) { "`r`n" } else { '' }
+            Write-GzipTextFile $refs "$validLines`n$bad$ending"
+            foreach ($disable in $true,$false) {
+                $failure = $null
+                try { $null = ConvertTo-NormalizedData @settings -DisableCompiledContentNormalization:$disable }
+                catch { $failure = $_.Exception }
+                Assert-True ($null -ne $failure -and !(Test-Path $payload)) "Invalid reference $i published a payload or passed (disable compiled = $disable)."
+            }
+        }
+        # The last malformed reference could otherwise disappear into the first interval.
+        $generator = Join-Path (Split-Path $PSScriptRoot -Parent) 'Generate-VulnerabilityDashboard.ps1'
+        foreach ($skip in $true,$false) {
+            [array]$options = if ($skip) { '-SkipObservedWindowMerge' }
+            $log = & pwsh -NoProfile -File $generator '-ExportMachineData:$false' -DirectoryPath $root -NormalizeOnly -NormalizedPayloadOutputPath $payload @options 2>&1 | Out-String
+            Assert-True ($LASTEXITCODE -ne 0 -and $log -match 'outside dictionary bounds' -and !(Test-Path $payload)) "Expected public rejection. $log"
+            foreach ($name in 'payloads','vuln-columns','observed-windows') {
+                $path = Get-DashboardCacheDirectory -BasePath $root -ChildPath $name -Create
+                Assert-True (@(Get-ChildItem $path -File -Recurse -Force).Count -eq 0) "Invalid reference published $name."
+            }
+        }
+    }
+    finally { Remove-Item $root -Recurse -Force }
+}
