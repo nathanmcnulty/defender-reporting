@@ -126,12 +126,21 @@ function Get-FreeDiskSpaceGB {
     )
 
     $resolvedPath = [System.IO.Path]::GetFullPath($Path)
-    $root = [System.IO.Path]::GetPathRoot($resolvedPath)
-    if ([string]::IsNullOrWhiteSpace($root)) {
-        throw "Unable to determine drive root for '$resolvedPath'."
+    if ($IsWindows) {
+        $drivePath = [System.IO.Path]::GetPathRoot($resolvedPath)
+    }
+    else {
+        # Unix mount points can be below /. Use the nearest existing parent of a new output.
+        $drivePath = $resolvedPath
+        while (-not [System.IO.Directory]::Exists($drivePath)) {
+            $drivePath = [System.IO.Path]::GetDirectoryName($drivePath)
+            if ([string]::IsNullOrEmpty($drivePath)) {
+                throw "Unable to determine the output volume for '$resolvedPath'."
+            }
+        }
     }
 
-    $driveInfo = [System.IO.DriveInfo]::new($root)
+    $driveInfo = [System.IO.DriveInfo]::new($drivePath)
     return [math]::Round(($driveInfo.AvailableFreeSpace / 1GB), 2)
 }
 
