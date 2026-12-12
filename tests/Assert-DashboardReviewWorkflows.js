@@ -4,7 +4,7 @@ const { loadDashboardHarness } = require('./helpers/dashboard-test-harness');
 let currentUrl = 'https://example.invalid/';
 const harness = loadDashboardHarness(`
 module.exports = {
-    getReviewFindingIdentity, buildReviewQueue, createReviewQueueCsv, buildPeriodComparison,
+    getReviewFindingIdentity, buildReviewQueue, summarizeReviewQueue, createReviewQueueCsv, buildPeriodComparison,
     createEmptyFilterState, finalizeFilterState, buildUrlViewStatePayload, parseUrlViewState,
     parseReviewComparisonSelection, getReviewRiskSignals, getPdfReportItemCount,
     setReviewState(anchor, comparison) {
@@ -40,6 +40,13 @@ const duplicates = [row('a', known.CveId, '2026-01-20', asOf, { NvdKevDate: '202
 const worklist = harness.buildReviewQueue(duplicates, asOf);
 assert.deepEqual(Array.from(worklist, finding => finding.row.DeviceId), ['a', 'b']);
 assert.equal(worklist[0].first, '2026-01-10');
+const summary = harness.summarizeReviewQueue(worklist);
+assert.equal(summary.deviceCount, 2);
+assert.equal(summary.severityCounts.get('High'), 2);
+assert.equal(summary.oldestObservation, '2026-01-10');
+assert.equal(summary.enrichmentCount, 1);
+const missingSeverity = harness.buildReviewQueue([{ ...known, VulnerabilitySeverityLevel: '' }], asOf);
+assert.equal(harness.summarizeReviewQueue(missingSeverity).severityCounts.get('Other'), 1);
 assert.notEqual(harness.getReviewFindingIdentity(known), harness.getReviewFindingIdentity(publicExploit));
 const sameName = { ...known, DeviceId: 'z' };
 assert.notEqual(harness.getReviewFindingIdentity(known), harness.getReviewFindingIdentity(sameName));

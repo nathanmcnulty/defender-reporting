@@ -53,6 +53,21 @@ function buildReviewQueue(rows, asOf, { risk = '', minimumAge = 0, unsupportedOn
         a.key.localeCompare(b.key));
 }
 
+function summarizeReviewQueue(findings) {
+    const devices = new Set();
+    const severityCounts = new Map([['Critical', 0], ['High', 0], ['Medium', 0], ['Low', 0], ['Other', 0]]);
+    let oldestObservation = '';
+    let enrichmentCount = 0;
+    for (const { row, first, signals } of findings) {
+        devices.add(getDeviceIdentityKey(row));
+        const severity = severityCounts.has(row.VulnerabilitySeverityLevel) ? row.VulnerabilitySeverityLevel : 'Other';
+        severityCounts.set(severity, severityCounts.get(severity) + 1);
+        if (first && (!oldestObservation || first < oldestObservation)) oldestObservation = first;
+        if (signals.known || signals.support !== 'Unknown' || row.EpssScore != null) enrichmentCount++;
+    }
+    return { deviceCount: devices.size, severityCounts, oldestObservation, enrichmentCount };
+}
+
 function getReviewUpdate(row) {
     const descriptor = buildRemediationDescriptor(row);
     return { action: getScopedRemediationDisplayTitle(descriptor), reference: getRemediationUpdateReferenceText(descriptor), url: getSafeExternalUrl(descriptor.updateUrl) };
@@ -94,7 +109,7 @@ function createReviewQueueCsv(result) {
 
 function renderReviewQueuePage() {
     if (!reviewQueueResult) return;
-    const { findings, asOf } = reviewQueueResult;
+    const { findings, asOf, deviceCount, severityCounts, oldestObservation, enrichmentCount } = reviewQueueResult;
     const start = reviewQueuePage * REVIEW_PAGE_SIZE;
     const end = Math.min(start + REVIEW_PAGE_SIZE, findings.length);
     const body = document.getElementById('reviewQueueRows');
@@ -102,15 +117,23 @@ function renderReviewQueuePage() {
         const { row, first, signals } = finding;
         const update = getReviewUpdate(row);
         const software = [row.SoftwareName, row.SoftwareVersion].filter(Boolean).join(' ');
+        const reference = update.reference ? '<br>' + buildRemediationReferenceHtml(update.reference, update.url) : '';
         return `<tr><td>${escapeHtml(row.DeviceName || row.DeviceId || 'Unknown')}</td>`
             + `<td><button class="detail-button" type="button" aria-haspopup="dialog" data-review-finding="${start + index}">${escapeHtml(row.CveId)}</button></td>`
             + `<td>${escapeHtml(software)}</td><td>${escapeHtml(row.VulnerabilitySeverityLevel || 'Unknown')}</td>`
             + `<td>${escapeHtml(first || 'Unknown')}</td><td>${escapeHtml(getReviewSignalText(signals))}</td>`
-            + `<td>${escapeHtml(update.action)}</td></tr>`;
+            + `<td>${escapeHtml(update.action)}${reference}</td></tr>`;
     }).join('');
     const summary = document.getElementById('reviewQueueStatus');
     const range = findings.length ? `Showing ${start + 1}–${end}` : 'No matching findings';
-    summary.textContent = `${range} · ${findings.length.toLocaleString()} findings on ${reviewQueueResult.deviceCount.toLocaleString()} devices as of ${asOf} · ${reviewQueueResult.enrichmentCount.toLocaleString()} findings have EPSS, support, or known-exploited data`;
+    const scope = `${range} · ${findings.length.toLocaleString()} findings on ${deviceCount.toLocaleString()} devices as of ${asOf}`;
+    const severity = Array.from(severityCounts)
+        .filter(([, count]) => count > 0)
+        .map(([label, count]) => `${label} ${count.toLocaleString()}`)
+        .join(', ');
+    summary.textContent = findings.length
+        ? `${scope} · Severity ${severity} · Oldest observation ${oldestObservation || 'Unknown'} · ${enrichmentCount.toLocaleString()} findings have EPSS, support, or known-exploited data`
+        : scope;
     document.getElementById('reviewQueuePrevious').setAttribute('aria-disabled', String(start === 0));
     document.getElementById('reviewQueueNext').setAttribute('aria-disabled', String(end === findings.length));
     document.getElementById('reviewQueueCsv').disabled = findings.length === 0;
@@ -151,11 +174,7 @@ function applyReviewQueue() {
         return;
     }
     const scope = JSON.stringify({ filters: buildUrlViewStatePayload(state).filters, risk, minimumAge, unsupportedOnly });
-    reviewQueueResult = {
-        asOf, findings, scope,
-        deviceCount: new Set(findings.map(finding => getDeviceIdentityKey(finding.row))).size,
-        enrichmentCount: findings.filter(finding => finding.signals.known || finding.signals.support !== 'Unknown' || finding.row.EpssScore != null).length
-    };
+    reviewQueueResult = { asOf, findings, scope, ...summarizeReviewQueue(findings) };
     reviewQueuePage = 0;
     renderReviewQueuePage();
 }
