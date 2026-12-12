@@ -67,6 +67,30 @@ files before running it. Without those files it explicitly reports that real
 PDF generation was not run. Image capture in this Node test is stubbed; browser
 canvas rendering, visual readability and the final user download remain separate.
 
+Run `node tests/Assert-DashboardDeviceScope.js` for deterministic device scope
+and operation counts. Timings are diagnostic. For browser coverage, generate a
+SelfContained dashboard from synthetic input with real cached libraries. With
+Playwright and Chromium installed, run the following command.
+
+```sh
+node tests/Check-DashboardScopeBrowser.js path/to/VulnerabilityDashboard.html
+```
+
+The test intercepts requests locally, substitutes a synthetic compressed payload
+and checks five shared views, failed and delayed switches, keyboard and mobile
+evidence, and real PDF downloads. It checks the captured header, document
+definition and downloaded PDF image counts. It deliberately injects a failed
+chart runtime and a broken payload, which produce expected console errors.
+
+For an optional local timing comparison run
+`node tests/Measure-DashboardDevicePill.js baseline.html candidate.html` on
+SelfContained builds of the January 1-2, 2026 two-row synthetic fixture. It
+repeats one finding across synthetic devices, alternates between two explicit
+device selections and records 30 samples after six warmups. Timings cover
+synchronous filter work, elapsed time through the report render callback, and
+picker click through forced layout. These diagnostics exclude presentation
+time and do not qualify full-scale performance.
+
 See [the generation protocol](../docs/export-generation-publication.md) for
 legacy cutover, failure recovery and retention boundaries. The in-memory storage
 test does not establish actual Azure conditional requests or runtime acceptance.
