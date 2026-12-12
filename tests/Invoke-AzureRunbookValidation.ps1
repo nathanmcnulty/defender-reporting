@@ -43,18 +43,10 @@ function Invoke-AzValidationCli {
     if ($Arguments -notcontains '--subscription') { $Arguments = @($Arguments) + @('--subscription', $SubscriptionId) }
     if ($Arguments -notcontains '--only-show-errors') { $Arguments = @($Arguments) + '--only-show-errors' }
     $output = (& az @Arguments 2>&1 | Out-String).Trim()
-    if ($LASTEXITCODE -ne 0) { throw "az $($Arguments -join ' ') failed:`n$output" }
+    if ($LASTEXITCODE -ne 0) { throw "az $($Arguments[0..2] -join ' ') failed (exit $LASTEXITCODE)." }
     if ([string]::IsNullOrWhiteSpace($output)) { if ($AllowEmpty) { return $null }; return '' }
-    if ($Json) { return ($output | ConvertFrom-Json -Depth 100) }
+    if ($Json) { return ($output | ConvertFrom-Json -Depth 100 -DateKind String) }
     return $output
-}
-
-function Get-ValidationFileManifest([string]$Path) {
-    return @(
-        Get-ChildItem -LiteralPath $Path -File -Recurse | Sort-Object FullName | ForEach-Object {
-            [PSCustomObject]@{ path = [System.IO.Path]::GetRelativePath($Path, $_.FullName).Replace('\', '/'); bytes = [int64]$_.Length; sha256 = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant() }
-        }
-    )
 }
 
 function Test-AzureValidationSeedFile {
@@ -97,24 +89,90 @@ function Set-ValidationRunbookContent {
     finally { $token = $null }
 }
 
-function Backup-ValidationContainer([string]$Container, [string]$Path) {
-    [void](New-Item -Path $Path -ItemType Directory -Force)
-    Invoke-AzValidationCli @('storage','blob','download-batch','--account-name',$StorageAccountName,'--source',$Container,'--destination',$Path,'--auth-mode','login','--only-show-errors') -AllowEmpty | Out-Null
-    return @(Get-ValidationFileManifest $Path)
+function Get-ValidationBlobList([string]$Container) {
+    $items = @(Invoke-AzValidationCli @('storage','blob','list','--account-name',$StorageAccountName,'--container-name',$Container,'--auth-mode','login','--include','mt','--num-results','*','--output','json') -Json)
+    $names = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($item in $items) {
+        $name = [string]$item.name
+        if ($Container -eq 'dashboards' -and $name -ceq $lockBlobName) { continue }
+        if ($name -match '(^|/)(\.{1,2}|)(/|$)|[\\:\x00-\x1f]' -or -not $names.Add($name)) {
+            throw 'Unsafe or ambiguous validation blob path.'
+        }
+        $item
+    }
 }
 
-function Restore-ValidationContainer([string]$Container, [string]$Path) {
-    Invoke-AzValidationCli @('storage','blob','delete-batch','--account-name',$StorageAccountName,'--source',$Container,'--auth-mode','login','--only-show-errors') -AllowEmpty | Out-Null
-    if (@(Get-ChildItem -LiteralPath $Path -File -Recurse).Count -gt 0) {
-        Invoke-AzValidationCli @('storage','blob','upload-batch','--account-name',$StorageAccountName,'--destination',$Container,'--source',$Path,'--auth-mode','login','--overwrite','true','--only-show-errors') -AllowEmpty | Out-Null
+function Backup-ValidationContainer([string]$Container, [string]$Path) {
+    [void](New-Item -Path $Path -ItemType Directory -Force)
+    foreach ($item in @(Get-ValidationBlobList $Container | Sort-Object name -CaseSensitive)) {
+        $properties = $item.properties
+        if ($properties.blobType -ne 'BlockBlob' -or $properties.blobTier -notin @('Hot','Cool','Cold')) {
+            throw "Unsupported blob type or tier in $Container."
+        }
+        $file = Join-Path $Path $item.name
+        [void](New-Item -Path (Split-Path $file -Parent) -ItemType Directory -Force)
+        Invoke-AzValidationCli @('storage','blob','download','--account-name',$StorageAccountName,'--container-name',$Container,'--name',$item.name,'--file',$file,'--if-match',$properties.etag,'--auth-mode','login','--no-progress') -AllowEmpty | Out-Null
+        $length = (Get-Item -LiteralPath $file -Force).Length
+        if ($length -ne $properties.contentLength) { throw "Incomplete $Container backup." }
+        $settings = [ordered]@{}
+        foreach ($key in 'contentType','contentEncoding','contentLanguage','contentDisposition','cacheControl','contentMd5') {
+            $settings[$key] = [string]$properties.contentSettings.$key
+        }
+        $entry = [ordered]@{
+            path = $item.name
+            bytes = $length
+            sha256 = (Get-FileHash -LiteralPath $file).Hash
+            tier = $properties.blobTier
+            settings = $settings
+        }
+        foreach ($field in 'metadata','tags') {
+            $entry[$field] = @(
+                if ($null -ne $item.$field) {
+                    foreach ($pair in ($item.$field.PSObject.Properties | Sort-Object Name -CaseSensitive)) {
+                        "$($pair.Name)=$($pair.Value)"
+                    }
+                }
+            )
+        }
+        [pscustomobject]$entry
+    }
+}
+
+function Restore-ValidationContainer([string]$Container, [string]$Path, $Manifest) {
+    $keep = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $options = @{
+        contentType = '--content-type'; contentEncoding = '--content-encoding'; contentLanguage = '--content-language'
+        contentDisposition = '--content-disposition'; cacheControl = '--content-cache-control'; contentMd5 = '--content-md5'
+    }
+    $common = @('--account-name',$StorageAccountName,'--container-name',$Container,'--auth-mode','login')
+    foreach ($entry in $Manifest) {
+        $file = Join-Path $Path $entry.path
+        if ((Get-FileHash -LiteralPath $file).Hash -cne $entry.sha256) { throw "Damaged $Container backup." }
+        [void]$keep.Add($entry.path)
+        $upload = @('storage','blob','upload') + $common + @('--name',$entry.path,'--file',$file,'--overwrite','true','--tier',$entry.tier,'--no-progress')
+        foreach ($key in $options.Keys) {
+            if ($entry.settings[$key]) { $upload += @($options[$key],$entry.settings[$key]) }
+        }
+        foreach ($field in 'metadata','tags') {
+            if ($entry.$field.Count) { $upload += @("--$field") + $entry.$field }
+        }
+        Invoke-AzValidationCli $upload -AllowEmpty | Out-Null
+    }
+    # The ownership blob is never part of the data inventory or batch deletion.
+    foreach ($item in @(Get-ValidationBlobList $Container)) {
+        if (-not $keep.Contains($item.name)) {
+            Invoke-AzValidationCli (@('storage','blob','delete') + $common + @('--name',$item.name,'--if-match',$item.properties.etag)) -AllowEmpty | Out-Null
+        }
     }
 }
 
 function Assert-ValidationManifestMatch($Expected, $Actual, [string]$Label) {
-    $expectedJson = @($Expected | Sort-Object path | ForEach-Object { "{0}|{1}|{2}" -f $_.path, $_.bytes, $_.sha256 }) -join "`n"
-    $actualJson = @($Actual | Sort-Object path | ForEach-Object { "{0}|{1}|{2}" -f $_.path, $_.bytes, $_.sha256 }) -join "`n"
-    if ($expectedJson -ne $actualJson) { throw "Restored $Label content did not match its backup manifest." }
+    if ((ConvertTo-Json -InputObject $Expected -Depth 10 -Compress) -cne (ConvertTo-Json -InputObject $Actual -Depth 10 -Compress)) {
+        throw "Restored $Label bytes or properties did not match the backup."
+    }
 }
+
+if (-not $PSCmdlet.ShouldProcess("$AutomationAccountName/$RunbookName and $StorageAccountName", 'Deploy candidate, seed validation dataset, run benchmark, and restore original state')) { return }
 
 $runId = [guid]::NewGuid().ToString('N')
 $runRoot = Join-Path ([System.IO.Path]::GetFullPath($OutputRoot)) ((Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + $runId.Substring(0, 8))
@@ -122,7 +180,8 @@ $backupRoot = Join-Path $runRoot 'backup'
 $lockPath = Join-Path $runRoot 'validation-lock.json'
 $lockBlobName = '_validation/Invoke-AzureRunbookValidation.lock.json'
 $lockAcquired = $false
-$backupComplete = $false
+$restoreRequired = $false
+$jobGuard = @{ MayWrite = $false }
 $originalRunbookPath = Join-Path $backupRoot 'Invoke-DashboardPipeline.published.ps1'
 $resultPath = Join-Path $runRoot 'benchmark-result.json'
 [void](New-Item -Path $backupRoot -ItemType Directory -Force)
@@ -136,23 +195,20 @@ try {
     Invoke-AzValidationCli @('automation','runbook','show','--automation-account-name',$AutomationAccountName,'--resource-group',$AutomationResourceGroup,'--name',$RunbookName,'--output','json') -Json | Out-Null
     Invoke-AzValidationCli @('storage','account','show','--resource-group',$AutomationResourceGroup,'--name',$StorageAccountName,'--output','json') -Json | Out-Null
 
-    Invoke-AzValidationCli @('storage','blob','upload','--account-name',$StorageAccountName,'--container-name','dashboards','--name',$lockBlobName,'--file',$lockPath,'--auth-mode','login','--if-none-match','*','--only-show-errors') -AllowEmpty | Out-Null
+    $receipt = Invoke-AzValidationCli @('storage','blob','upload','--account-name',$StorageAccountName,'--container-name','dashboards','--name',$lockBlobName,'--file',$lockPath,'--auth-mode','login','--if-none-match','*','--output','json') -Json
+    $lockETag = [string]$receipt.etag
+    if ([string]::IsNullOrWhiteSpace($lockETag) -or $lockETag -eq '*') { throw 'Missing validation ownership ETag.' }
     $lockAcquired = $true
 
     Save-PublishedRunbookContent $originalRunbookPath
-    $exportsManifest = Backup-ValidationContainer 'exports' (Join-Path $backupRoot 'exports')
+    $exportsManifest = @(Backup-ValidationContainer 'exports' (Join-Path $backupRoot 'exports'))
     $dashboardBackupPath = Join-Path $backupRoot 'dashboards'
-    $null = Backup-ValidationContainer 'dashboards' $dashboardBackupPath
-    $backedUpLockPath = Join-Path $dashboardBackupPath ($lockBlobName.Replace('/', [System.IO.Path]::DirectorySeparatorChar))
-    if (Test-Path -LiteralPath $backedUpLockPath -PathType Leaf) { Remove-Item -LiteralPath $backedUpLockPath -Force }
-    $dashboardsManifest = @(Get-ValidationFileManifest $dashboardBackupPath)
+    $dashboardsManifest = @(Backup-ValidationContainer 'dashboards' $dashboardBackupPath)
     $backupManifest = [PSCustomObject]@{ runbook_sha256 = (Get-FileHash $originalRunbookPath -Algorithm SHA256).Hash.ToLowerInvariant(); exports = $exportsManifest; dashboards = $dashboardsManifest }
     Write-BenchmarkEvidenceEnvelope -Path (Join-Path $backupRoot 'backup-manifest.json') -Evidence $backupManifest
-    $backupComplete = $true
     if ($FailureInjectionPoint -eq 'AfterBackup') { throw 'Injected Azure validation failure after backup.' }
 
-    if (-not $PSCmdlet.ShouldProcess("$AutomationAccountName/$RunbookName and $StorageAccountName", 'Deploy candidate, seed validation dataset, run benchmark, and restore original state')) { return }
-
+    $restoreRequired = $true
     Set-ValidationRunbookContent $CandidateRunbookPath
     Invoke-AzValidationCli @('automation','runbook','publish','--automation-account-name',$AutomationAccountName,'--resource-group',$AutomationResourceGroup,'--name',$RunbookName) -AllowEmpty | Out-Null
     if ($FailureInjectionPoint -eq 'AfterDeploy') { throw 'Injected Azure validation failure after candidate deployment.' }
@@ -187,15 +243,21 @@ try {
         -UseCompiledNormalization $UseCompiledNormalization `
         -ExpectedTotalRows $resolvedExpectedTotalRows `
         -PollIntervalSeconds $PollIntervalSeconds -StallWarningSeconds $StallWarningSeconds -StallFailureSeconds $StallFailureSeconds `
-        -SkipDeployRunbook -SkipTemplateUpload -ResultsOutputPath $resultPath
+        -JobGuard $jobGuard -SkipDeployRunbook -SkipTemplateUpload -ResultsOutputPath $resultPath
 
     if (-not (Test-Path -LiteralPath $resultPath -PathType Leaf)) { throw 'Azure benchmark completed without publishing its evidence record.' }
+    $pointerPath = Join-Path $runRoot 'exports.current.json'
+    Invoke-AzValidationCli @('storage','blob','download','--account-name',$StorageAccountName,'--container-name','exports','--name','_publication/exports.current.json','--file',$pointerPath,'--auth-mode','login','--no-progress') -AllowEmpty | Out-Null
+    $pointer = Get-Content -LiteralPath $pointerPath -Raw | ConvertFrom-Json
     $candidateDashboardPath = Join-Path $runRoot 'candidate-dashboards'
     $null = Backup-ValidationContainer 'dashboards' $candidateDashboardPath
     $benchmarkResult = Get-Content -LiteralPath $resultPath -Raw | ConvertFrom-Json -Depth 100
+    if ($pointer.Generation -cne $benchmarkResult.runbook_status.exportGeneration) {
+        throw 'Export pointer does not match the generation reported by the validation job.'
+    }
     $candidateValidation = Assert-AzureDashboardCandidateEvidence `
         -DashboardRootPath $candidateDashboardPath `
-        -RunbookStatus $benchmarkResult.runbook_status `
+        -RunbookStatus $benchmarkResult.runbook_status -ExpectedJobId $jobGuard.JobId -ExpectedRunId $jobGuard.RunId `
         -DashboardDeliveryMode $DashboardDeliveryMode `
         -ExpectedTotalRows $resolvedExpectedTotalRows `
         -PayloadRowCounter { param($Path) Get-CompressedPayloadVulnCount -Path $Path }
@@ -290,22 +352,34 @@ try {
 }
 finally {
     if ($lockAcquired) {
-        Invoke-AzValidationCli @('storage','blob','delete','--account-name',$StorageAccountName,'--container-name','dashboards','--name',$lockBlobName,'--auth-mode','login','--only-show-errors') -AllowEmpty | Out-Null
-        $lockAcquired = $false
-    }
-    if ($backupComplete) {
-        Restore-ValidationContainer 'exports' (Join-Path $backupRoot 'exports')
-        Restore-ValidationContainer 'dashboards' (Join-Path $backupRoot 'dashboards')
-        Set-ValidationRunbookContent $originalRunbookPath
-        Invoke-AzValidationCli @('automation','runbook','publish','--automation-account-name',$AutomationAccountName,'--resource-group',$AutomationResourceGroup,'--name',$RunbookName) -AllowEmpty | Out-Null
-        $verifyRoot = Join-Path $runRoot 'restoration-verification'
-        $restoredExports = Backup-ValidationContainer 'exports' (Join-Path $verifyRoot 'exports')
-        $restoredDashboards = Backup-ValidationContainer 'dashboards' (Join-Path $verifyRoot 'dashboards')
-        Assert-ValidationManifestMatch $exportsManifest $restoredExports 'exports'
-        Assert-ValidationManifestMatch $dashboardsManifest $restoredDashboards 'dashboards'
-        $restoredRunbookPath = Join-Path $verifyRoot 'Invoke-DashboardPipeline.published.ps1'
-        Save-PublishedRunbookContent $restoredRunbookPath
-        if ((Get-FileHash $restoredRunbookPath -Algorithm SHA256).Hash -ne (Get-FileHash $originalRunbookPath -Algorithm SHA256).Hash) { throw 'Restored published runbook did not match its backup hash.' }
+        if ($jobGuard.MayWrite) { throw "Automation termination unconfirmed. Restore deferred and lock retained. See $runRoot" }
+        if ($restoreRequired) {
+            $ownership = Invoke-AzValidationCli @('storage','blob','show','--account-name',$StorageAccountName,'--container-name','dashboards','--name',$lockBlobName,'--auth-mode','login','--output','json') -Json
+            if ($ownership.properties.etag -cne $lockETag) { throw "Validation ownership lost. Restore deferred. See $runRoot" }
+            $verifyRoot = Join-Path $runRoot 'restoration-verification'
+            [void](New-Item -Path $verifyRoot -ItemType Directory -Force)
+            $failures = [Collections.Generic.List[string]]::new()
+            try {
+                Restore-ValidationContainer 'exports' (Join-Path $backupRoot 'exports') $exportsManifest
+                $actual = @(Backup-ValidationContainer 'exports' (Join-Path $verifyRoot 'exports'))
+                Assert-ValidationManifestMatch $exportsManifest $actual 'exports'
+            } catch { $failures.Add('exports') }
+            try {
+                Restore-ValidationContainer 'dashboards' $dashboardBackupPath $dashboardsManifest
+                $actual = @(Backup-ValidationContainer 'dashboards' (Join-Path $verifyRoot 'dashboards'))
+                Assert-ValidationManifestMatch $dashboardsManifest $actual 'dashboards'
+            } catch { $failures.Add('dashboards') }
+            try {
+                if ((Get-FileHash -LiteralPath $originalRunbookPath).Hash -ne $backupManifest.runbook_sha256) { throw 'Damaged runbook backup.' }
+                Set-ValidationRunbookContent $originalRunbookPath
+                Invoke-AzValidationCli @('automation','runbook','publish','--automation-account-name',$AutomationAccountName,'--resource-group',$AutomationResourceGroup,'--name',$RunbookName) -AllowEmpty | Out-Null
+                $restoredRunbookPath = Join-Path $verifyRoot 'Invoke-DashboardPipeline.published.ps1'
+                Save-PublishedRunbookContent $restoredRunbookPath
+                if ((Get-FileHash -LiteralPath $restoredRunbookPath).Hash -ne $backupManifest.runbook_sha256) { throw 'Published runbook mismatch.' }
+            } catch { $failures.Add('runbook') }
+            if ($failures.Count) { throw "Restoration incomplete ($($failures -join ', ')). Lock retained. See $runRoot" }
+        }
+        Invoke-AzValidationCli @('storage','blob','delete','--account-name',$StorageAccountName,'--container-name','dashboards','--name',$lockBlobName,'--auth-mode','login','--if-match',$lockETag) -AllowEmpty | Out-Null
     }
 }
 

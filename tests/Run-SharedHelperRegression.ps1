@@ -125,6 +125,7 @@ $sharedHelperRegressionTests = @(
     @{ Name = 'Test-ConvertToNormalizedDataCanConsumeLookupsOnPayloadClose'; SuccessMessage = 'Consuming payload-close lookup checks passed.' }
     @{ Name = 'Test-ConvertToNormalizedDataContentStorePathDoesNotUseLegacyDictionaryReader'; SuccessMessage = 'Content-store streaming normalization checks passed.' }
     @{ Name = 'Test-RunbookBenchmarkOptimizationDefault'; SuccessMessage = 'Runbook benchmark optimization defaults, opt-outs and trial flag forwarding checks passed.' }
+    @{ Name = 'Test-RunbookBenchmarkJobOwnership'; SuccessMessage = 'Benchmark job correlation and termination checks passed.' }
     @{ Name = 'Test-BenchmarkPortableMemoryCountersRefresh'; SuccessMessage = 'Portable process memory refresh checks passed.' }
     @{ Name = 'Test-RunbookCompiledNormalizationDefaultAndOptOut'; SuccessMessage = 'Runbook compiled normalization default, opt-out and shared cache checks passed.' }
     @{ Name = 'Test-CompiledBoundedContentNormalizationRejectsIncompatibleMode'; SuccessMessage = 'Compiled normalization incompatible-mode guards passed.' }

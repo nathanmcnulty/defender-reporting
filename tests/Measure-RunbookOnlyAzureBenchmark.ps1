@@ -58,6 +58,9 @@ param(
     [switch]$SkipTemplateUpload,
 
     [Parameter(Mandatory = $false)]
+    [hashtable]$JobGuard = @{},
+
+    [Parameter(Mandatory = $false)]
     [string]$ResultsOutputPath = (Join-Path (Split-Path -Path $PSScriptRoot -Parent) '.local\large-azure-validation\runbook-only-current-ahbundle.result.json')
 )
 
@@ -240,7 +243,7 @@ function Publish-RunbookTemplateBundle {
 function Start-RunbookBenchmark {
     [CmdletBinding(SupportsShouldProcess)]
     [OutputType([pscustomobject])]
-    param()
+    param([hashtable]$Guard = @{})
 
     if (-not $PSCmdlet.ShouldProcess(("{0}/{1}" -f $script:AutomationAccountName, $script:RunbookName), 'Start Azure Automation runbook benchmark job')) {
         return $null
@@ -271,7 +274,14 @@ function Start-RunbookBenchmark {
     $arguments += $parameterPairs
     $arguments += @('-o', 'json')
 
+    # A lost start response is not proof that no job was created.
+    $Guard.MayWrite = $true
     $job = Invoke-AzCli -Arguments $arguments -ExpectJson
+    if ([string]::IsNullOrWhiteSpace($job.name) -or [string]::IsNullOrWhiteSpace($job.jobId)) {
+        throw 'Automation start response lacks a job name or runtime ID.'
+    }
+    $Guard.Name = [string]$job.name
+    $Guard.JobId = [string]$job.jobId
 
     $creationTimeUtc = ConvertTo-UtcDateTime -Value $job.creationTime
     if ($null -eq $creationTimeUtc) {
@@ -300,6 +310,49 @@ function Get-RunbookJobStatus {
         '--name', $JobName,
         '-o', 'json'
     ) -ExpectJson)
+}
+
+function Test-RunbookJobFinished {
+    param($Job, [hashtable]$Guard)
+    if ($Job.name -ne $Guard.Name -or $Job.jobId -ne $Guard.JobId) { throw 'Automation job identity changed.' }
+    # Suspended jobs can resume.
+    return $Job.status -in @('Completed', 'Failed', 'Stopped')
+}
+
+function Stop-RunbookBenchmarkJob {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Mandatory cleanup of the benchmark job started by this script.')]
+    param([hashtable]$Guard)
+    for ($attempt = 0; $attempt -le 60; $attempt++) {
+        $job = Get-RunbookJobStatus -JobName $Guard.Name
+        if (Test-RunbookJobFinished $job $Guard) {
+            $Guard.MayWrite = $false
+            return
+        }
+        if ($attempt -eq 0 -and $job.status -ne 'Stopping') {
+            try {
+                Invoke-AzCli -Arguments @('automation', 'job', 'stop', '--automation-account-name', $script:AutomationAccountName, '--resource-group', $script:AutomationResourceGroup, '--name', $Guard.Name, '-o', 'none') -AllowEmpty | Out-Null
+            }
+            catch { Write-Warning 'Stop request failed or response was lost. Checking for termination.' }
+        }
+        if ($attempt -lt 60) { Start-Sleep -Seconds 5 }
+    }
+    throw "Could not confirm termination of Automation job '$($Guard.Name)'."
+}
+
+function Get-CorrelatedRunbookStatus {
+    param($Sample, [hashtable]$Guard, [datetime]$CreatedUtc)
+    if ($null -eq $Sample) { return }
+    foreach ($field in @('automationJobId','runId','startedOnUtc','updatedOnUtc','status')) {
+        if (-not $Sample.PSObject.Properties[$field]) { return }
+    }
+    if ($Sample.automationJobId -isnot [string] -or $Sample.automationJobId -ne $Guard.JobId -or
+        $Sample.runId -isnot [string] -or [string]::IsNullOrWhiteSpace($Sample.runId) -or
+        ($Guard.RunId -and $Sample.runId -cne $Guard.RunId)) { return }
+    $start = ConvertTo-UtcDateTime $Sample.startedOnUtc
+    $updated = ConvertTo-UtcDateTime $Sample.updatedOnUtc
+    if ($null -eq $start -or $null -eq $updated -or $start -lt $CreatedUtc.AddMinutes(-1) -or $updated -lt $start) { return }
+    $Guard.RunId = $Sample.runId
+    return $Sample
 }
 
 function Get-RunbookEventList {
@@ -474,45 +527,48 @@ if (-not $SkipTemplateUpload) {
     Publish-RunbookTemplateBundle -RepoPath $repoFullPath -StorageAccountName $script:StorageAccountName
 }
 
-$runbookState = Start-RunbookBenchmark
-if ($null -eq $runbookState) {
-    throw 'Runbook benchmark start was skipped before a job was created.'
-}
-
-Write-Host ("Started runbook job {0}" -f $runbookState.name) -ForegroundColor Yellow
-
-$runbookJob = $null
+$JobGuard.MayWrite = $false
+$JobGuard.Name = $null
+$JobGuard.RunId = $null
 $runbookStatusTimeline = [System.Collections.Generic.List[object]]::new()
-$lastStatusUpdatedOnUtc = ''
-$lastProgressUtc = $runbookState.creationTimeUtc
-$stallWarningIssued = $false
-do {
-    Start-Sleep -Seconds $script:PollIntervalSeconds
-    $runbookJob = Get-RunbookJobStatus -JobName $runbookState.name
-    $statusSample = Get-RunbookExecutionStatus -StorageAccountName $script:StorageAccountName
-    if ($null -ne $statusSample) {
-        $statusStartedUtc = ConvertTo-UtcDateTime -Value $statusSample.startedOnUtc
-        $statusUpdatedText = [string]$statusSample.updatedOnUtc
-        if ($null -ne $statusStartedUtc -and $statusStartedUtc -ge $runbookState.creationTimeUtc.AddMinutes(-1) -and $statusUpdatedText -ne $lastStatusUpdatedOnUtc) {
-            $runbookStatusTimeline.Add($statusSample)
-            $lastStatusUpdatedOnUtc = $statusUpdatedText
-            $statusUpdatedUtc = ConvertTo-UtcDateTime -Value $statusSample.updatedOnUtc
-            if ($null -ne $statusUpdatedUtc) { $lastProgressUtc = $statusUpdatedUtc }
-            $stallWarningIssued = $false
+$runbookStatus = $null
+try {
+    $runbookState = Start-RunbookBenchmark -Guard $JobGuard
+    if ($null -eq $runbookState) { throw 'Runbook benchmark start was skipped before a job was created.' }
+    Write-Host ("Started runbook job {0}" -f $runbookState.name) -ForegroundColor Yellow
+    $lastProgressUtc = $runbookState.creationTimeUtc
+    $stallWarningIssued = $false
+    do {
+        Start-Sleep -Seconds $script:PollIntervalSeconds
+        $runbookJob = Get-RunbookJobStatus -JobName $runbookState.name
+        $JobGuard.MayWrite = -not (Test-RunbookJobFinished $runbookJob $JobGuard)
+        $sample = Get-RunbookExecutionStatus -StorageAccountName $script:StorageAccountName
+        $statusSample = Get-CorrelatedRunbookStatus $sample $JobGuard $runbookState.creationTimeUtc
+        if ($null -ne $statusSample) {
+            $updated = ConvertTo-UtcDateTime $statusSample.updatedOnUtc
+            if ($updated -gt $lastProgressUtc) {
+                $runbookStatusTimeline.Add($statusSample)
+                $lastProgressUtc = $updated
+                $stallWarningIssued = $false
+            }
+            if ($statusSample.status -in @('succeeded','failed') -and $updated -ge $lastProgressUtc) { $runbookStatus = $statusSample }
         }
-    }
-    $stall = Get-ProgressStallAssessment -LastProgressUtc $lastProgressUtc -WarningSeconds $StallWarningSeconds -FailureSeconds $StallFailureSeconds
-    if ($stall.State -eq 'Warning' -and -not $stallWarningIssued) {
-        Write-Warning ("Runbook has not published progress for {0:N1}s (stage={1}; message={2})." -f $stall.AgeSeconds, [string]${statusSample}?.stage, [string]${statusSample}?.message)
-        $stallWarningIssued = $true
-    }
-    elseif ($stall.State -eq 'Failed') {
-        Invoke-AzCli -Arguments @('automation', 'job', 'stop', '--automation-account-name', $script:AutomationAccountName, '--resource-group', $script:AutomationResourceGroup, '--name', $runbookState.name, '--subscription', [string]$subscription.id, '-o', 'none') -AllowEmpty | Out-Null
-        throw ("Runbook made no progress for {0:N1}s and was stopped (stage={1}; message={2}; memory={3})." -f $stall.AgeSeconds, [string]${statusSample}?.stage, [string]${statusSample}?.message, (${statusSample}?.memory | ConvertTo-Json -Compress -Depth 10))
-    }
-    Write-Host ("Runbook status: {0}" -f [string]$runbookJob.status) -ForegroundColor DarkGray
+        Write-Host ("Runbook status: {0}" -f $runbookJob.status) -ForegroundColor DarkGray
+        if (-not $JobGuard.MayWrite) { break }
+        if ($runbookJob.status -eq 'Suspended') { throw 'Benchmark job suspended.' }
+        $stall = Get-ProgressStallAssessment -LastProgressUtc $lastProgressUtc -WarningSeconds $StallWarningSeconds -FailureSeconds $StallFailureSeconds
+        if ($stall.State -eq 'Warning' -and -not $stallWarningIssued) {
+            Write-Warning ("Runbook has not published correlated progress for {0:N1}s." -f $stall.AgeSeconds)
+            $stallWarningIssued = $true
+        }
+        elseif ($stall.State -eq 'Failed') {
+            throw ("Runbook made no correlated progress for {0:N1}s." -f $stall.AgeSeconds)
+        }
+    } while ($JobGuard.MayWrite)
 }
-while ($runbookJob.status -notin @('Completed', 'Failed', 'Stopped', 'Suspended'))
+finally {
+    if ($JobGuard.MayWrite -and $JobGuard.Name) { Stop-RunbookBenchmarkJob $JobGuard }
+}
 
 $runbookEvents = @(Get-RunbookEventList -JobName $runbookState.name -SubscriptionId ([string]$subscription.id) -NotBeforeUtc $runbookState.creationTimeUtc)
 $runbookCompletedUtc = ConvertTo-UtcDateTime -Value $runbookJob.lastModifiedTime
@@ -528,7 +584,11 @@ if ($null -eq $runbookCompletedUtc) {
 
 $elapsedSeconds = [math]::Round((New-TimeSpan -Start $runbookState.creationTimeUtc -End $runbookCompletedUtc).TotalSeconds, 2)
 $runbookSummary = Get-PipelineEventSummary -Events $runbookEvents -TotalElapsedSeconds $elapsedSeconds -TotalRows $script:ExpectedTotalRows -TerminalStatus ([string]$runbookJob.status)
-$runbookStatus = Get-RunbookExecutionStatus -StorageAccountName $script:StorageAccountName
+$publicationVerified = $null -ne $runbookStatus -and $runbookStatus.status -eq 'succeeded' -and
+    (Get-ObjectPropertyValue $runbookStatus stage) -eq 'Completed' -and
+    (Get-ObjectPropertyValue $runbookStatus publicationOutcome) -eq 'DashboardPublished' -and
+    (Get-ObjectPropertyValue $runbookStatus exportGeneration) -cmatch '^[0-9a-f]{32}$'
+if ($runbookSummary.status -eq 'Completed' -and -not $publicationVerified) { $runbookSummary.status = 'Failed' }
 $runbookStatusSummary = $null
 if ($null -ne $runbookStatus -and $runbookStatus.PSObject.Properties['memoryPeaks'] -and $null -ne $runbookStatus.memoryPeaks) {
     $runbookStatusSummary = [ordered]@{
@@ -568,6 +628,7 @@ $result = [ordered]@{
     runbook_job = [ordered]@{
         name = [string]$runbookState.name
         jobId = [string]$runbookState.jobId
+        runId = $JobGuard.RunId
         created_utc = $runbookState.creationTimeUtc.ToString('o')
         completed_utc = $runbookCompletedUtc.ToString('o')
         terminal_status = [string]$runbookJob.status
@@ -592,7 +653,7 @@ $result['benchmark_evidence'] = Get-BenchmarkEvidenceEnvelope `
     -Dataset ([PSCustomObject]@{ source = 'azure-blob-exports'; expected_total_rows = $script:ExpectedTotalRows }) `
     -Environment ([PSCustomObject]@{ subscription = $result.subscription; automation_account = $script:AutomationAccountName; resource_group = $script:AutomationResourceGroup; runbook = $script:RunbookName; storage_account = $script:StorageAccountName }) `
     -Execution ([PSCustomObject]@{ summary = $runbookSummary; job = $result.runbook_job; status = $runbookStatus; status_timeline = @($runbookStatusTimeline); events = @($runbookEvents) }) `
-    -Validation ([PSCustomObject]@{ terminal_status = [string]$runbookJob.status; expected_total_rows = $script:ExpectedTotalRows })
+    -Validation ([PSCustomObject]@{ publication_verified = $publicationVerified; terminal_status = [string]$runbookJob.status; expected_total_rows = $script:ExpectedTotalRows })
 
 Write-BenchmarkEvidenceEnvelope -Path $resultsFullPath -Evidence $result
 
@@ -611,4 +672,8 @@ Write-Host ("Results written to {0}" -f $resultsFullPath) -ForegroundColor Green
 
 if ([string]$runbookJob.status -ne 'Completed') {
     throw ("Azure Automation job '{0}' ended with terminal status '{1}'. Diagnostic evidence was written to '{2}'." -f [string]$runbookState.name, [string]$runbookJob.status, $resultsFullPath)
+}
+
+if (-not $publicationVerified) {
+    throw "Missing successful publication evidence for the benchmark job. Diagnostics written to '$resultsFullPath'."
 }

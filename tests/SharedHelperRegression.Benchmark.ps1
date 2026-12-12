@@ -765,3 +765,92 @@ function Test-BenchmarkPortableMemoryCountersRefresh {
         $telemetry.Dispose()
     }
 }
+
+function Test-RunbookBenchmarkJobOwnership {
+    [CmdletBinding()]
+    param()
+
+    $root = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('N'))
+    $fixture = @{ Created = [datetime]::UtcNow.AddSeconds(-30) }
+    function Start-Sleep {
+        [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'No-op mock.')]
+        [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidOverwritingBuiltInCmdlets', '', Justification = 'Advance the synthetic job without sleeping.')]
+        param($Seconds)
+        Assert-True ($Seconds -gt 0) 'Expected bounded polling.'
+    }
+    function az {
+        $global:LASTEXITCODE = 0
+        $command = $args[0..2] -join ' '
+        switch ($command) {
+            'account show -o' { return '{"id":"fixture","name":"fixture","tenantId":"fixture"}' }
+            'automation runbook start' {
+                if ($fixture.Mode -eq 'LostStart') { throw 'Unknown start result' }
+                return (@{ name = 'resource'; jobId = 'runtime'; creationTime = $fixture.Created; status = 'New' } | ConvertTo-Json)
+            }
+            'automation job show' {
+                $fixture.Poll++
+                $status = if ($fixture.Mode -eq 'Delayed') {
+                    @('Suspended','Suspended','Stopping','Running','Stopped')[$fixture.Poll - 1]
+                } elseif ($fixture.Mode -eq 'Timeout') { 'Suspended' }
+                elseif ($fixture.Poll -lt 4) { 'Running' } else { 'Completed' }
+                return (@{ name = 'resource'; jobId = 'runtime'; status = $status; lastModifiedTime = $fixture.Created.AddSeconds(10) } | ConvertTo-Json)
+            }
+            'automation job stop' {
+                Assert-True ($args -contains 'resource') 'Wrong job stop target.'
+                $fixture.Stops++
+                return
+            }
+            'storage blob download' {
+                $poll = $fixture.Poll
+                $foreign = $poll -eq 1 -or ($poll -eq 4 -and $fixture.Mode -eq 'ForeignTerminal')
+                $sample = @{
+                    automationJobId = if ($foreign) { 'other' } else { 'runtime' }
+                    runId = if ($poll -eq 3) { 'other-run' } else { 'candidate' }
+                    startedOnUtc = $fixture.Created; updatedOnUtc = $fixture.Created.AddSeconds($poll)
+                    status = if ($poll -eq 2) { 'running' } else { 'succeeded' }
+                    stage = 'Completed'; publicationOutcome = 'DashboardPublished'; exportGeneration = 'a' * 32
+                    memoryPeaks = @{
+                        peakWorkingSetMb = if ($foreign -or $poll -eq 3) { 999 } else { 42 }
+                        peakWorkingSetStage = 'fixture'; peakPrivateMemoryMb = 30; peakPrivateMemoryStage = 'fixture'
+                        peakGcHeapMb = 22; peakGcHeapStage = 'fixture'
+                    }
+                }
+                $sample | ConvertTo-Json | Set-Content -LiteralPath $args[[array]::IndexOf($args,'--file') + 1]
+                return '{}'
+            }
+            'rest --method get' {
+                return (@{ value = @(@{ properties = @{ summary = 'fixture'; time = $fixture.Created } }) } | ConvertTo-Json -Depth 5)
+            }
+            default { throw "Unexpected Azure command $command" }
+        }
+    }
+    try {
+        foreach ($mode in 'Success','ForeignTerminal','Delayed','Timeout','LostStart') {
+            $fixture.Mode = $mode
+            $fixture.Poll = 0
+            $fixture.Stops = 0
+            $guard = @{}
+            $result = Join-Path $root "$mode.json"
+            $failure = $null
+            try {
+                & (Join-Path $PSScriptRoot 'Measure-RunbookOnlyAzureBenchmark.ps1') -SubscriptionId fixture -SkipDeployRunbook -SkipTemplateUpload -JobGuard $guard -ResultsOutputPath $result
+            } catch { $failure = $_ }
+            switch ($mode) {
+                'Success' {
+                    Assert-True ($null -eq $failure) "Benchmark failed. $failure"
+                    $data = Get-Content $result -Raw | ConvertFrom-Json
+                    Assert-True ($data.runbook_status_timeline.Count -eq 2 -and $data.runbook_status_summary.peak_working_set_mb -eq 42 -and $data.runbook_job.runId -eq 'candidate') 'Foreign progress or peak admitted.'
+                }
+                'ForeignTerminal' {
+                    Assert-True ($failure.Exception.Message -like 'Missing successful publication evidence*') 'Foreign status qualified as terminal evidence.'
+                    $data = Get-Content $result -Raw | ConvertFrom-Json
+                    Assert-True ($null -eq $data.runbook_status_summary -and $data.runbook_status_timeline.Count -eq 1) 'Foreign terminal evidence contributed to measurements.'
+                }
+                'Delayed' { Assert-True ($fixture.Poll -eq 5 -and $fixture.Stops -eq 1 -and -not $guard.MayWrite -and $null -ne $failure) 'Returned before confirmed stop.' }
+                'Timeout' { Assert-True ($guard.MayWrite -and $fixture.Stops -eq 1 -and $failure.Exception.Message -like 'Could not confirm termination*') 'Unconfirmed termination must block restoration.' }
+                'LostStart' { Assert-True ($guard.MayWrite -and $fixture.Stops -eq 0 -and $null -ne $failure) 'Ambiguous start must block restoration.' }
+            }
+        }
+    }
+    finally { if (Test-Path $root) { Remove-Item -LiteralPath $root -Recurse -Force } }
+}

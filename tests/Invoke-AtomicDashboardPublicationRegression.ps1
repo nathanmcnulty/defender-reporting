@@ -41,7 +41,8 @@ if ($LASTEXITCODE -ne 0) { throw 'The configured jq executable could not run.' }
 $parseErrors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($RunbookSourcePath, [ref]$null, [ref]$parseErrors)
 if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
-foreach ($name in @('Export-ToBlobStorage', 'Get-DashboardBlobContentType', 'Compress-GzipFile')) {
+foreach ($name in @('Export-ToBlobStorage', 'Get-DashboardBlobContentType', 'Compress-GzipFile',
+    'Write-PipelineExecutionStatus', 'Get-PipelineMemorySnapshot', 'Add-PipelineMemorySample', 'Get-PipelineMemorySummary', 'Resolve-PipelineExecutionHostDescriptor')) {
     $definition = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $true)
     . ([scriptblock]::Create($definition.Extent.Text))
 }
@@ -120,6 +121,7 @@ function Publish-ExportGeneration {
     param($AccountName, $StorageToken, $ExportsPath, $Snapshot, $UseGzip)
     Assert-True ([object]::ReferenceEquals($Snapshot, $script:ReadExportSnapshot)) 'Dashboard publication must forward the snapshot captured before export input reads.'
     $script:ExportTransactionCalls++
+    return ('a' * 32)
 }
 function Get-BlobList {
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', '', Justification = 'Scoped mock uses the production Blob signature.')]
@@ -139,7 +141,7 @@ function Get-BlobContent {
 function Set-BlobContent {
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'In-memory regression mock.')]
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', '', Justification = 'Scoped mock uses the production Blob signature.')]
-    param($AccountName, $Container, $BlobName, $SourcePath, $StorageToken, $ContentType, $AccessTier, $Conditions)
+    param($AccountName, $Container, $BlobName, $SourcePath, $StorageToken, $ContentType, $AccessTier, $Conditions = @{})
     if ($Container -ne 'dashboards') { return }
     if ($Conditions['If-None-Match'] -eq '*' -and $script:Blobs.ContainsKey($BlobName)) { throw '412 immutable blob exists' }
     if ($BlobName -in $Script:DashboardTrackedBlobNames) {
@@ -567,6 +569,26 @@ try {
             Assert-True (@($script:Blobs.Keys | Where-Object { $_ -like "*/generations/$($versions[1].Generation)/*" }).Count -eq 8) 'Previous complete generation was not retained.'
         }
         foreach ($reference in $untouchedReferences) { Assert-True ($script:Blobs.ContainsKey($reference)) 'Untouched compressed root PDF or conservative legacy dependency was pruned.' }
+        # Exercise the production status writer against the existing latest path.
+        foreach ($statement in $ast.EndBlock.Statements) {
+            if ($statement -is [System.Management.Automation.Language.AssignmentStatementAst] -and $statement.Left.Extent.Text -like '$Script:Pipeline*') {
+                . ([scriptblock]::Create($statement.Extent.Text))
+                if ($statement.Left.Extent.Text -eq '$Script:PipelineCompiledMemoryTelemetry') { break }
+            }
+        }
+        $script:PSPrivateMetadata = [pscustomobject]@{ JobId = 'runtime-id' }
+        $script:Export = 'BlobStorage'
+        $script:DashboardDeliveryMode = $mode
+        $script:IncludeAdvancedHunting = $true
+        $script:UseExistingExportsOnly = $true
+        foreach ($state in 'succeeded','failed') {
+            if ($state -eq 'failed') { $Script:DashboardPublicationOutcome = 'DashboardPublishedStatusFailed' }
+            $written = Write-PipelineExecutionStatus -AccountName fixture -StorageToken fixture -Status $state
+            Assert-True $written 'Could not publish mocked terminal status.'
+            $status = [Text.Encoding]::UTF8.GetString($script:Blobs['_diagnostics/ExportAndGenerate.status.json']) | ConvertFrom-Json
+            Assert-True ($status.version -eq 2 -and $status.runId -ceq $Script:PipelineRunId -and $status.automationJobId -ceq 'runtime-id') 'Latest status identity changed.'
+            Assert-True ($status.exportGeneration -ceq ('a' * 32) -and $status.publicationOutcome -ceq $Script:DashboardPublicationOutcome) 'Terminal status lost a committed generation or dashboard outcome.'
+        }
         foreach ($finalStatusUploaded in @($true, $false)) {
             $Script:DashboardPublicationOutcome = 'DashboardPublished'
             $failed = $false
