@@ -151,6 +151,8 @@ $sharedHelperRegressionTests = @(
     @{ Name = 'Test-GetDashboardEmbeddedPayloadInspectionStreamsSelfContainedPayload'; SuccessMessage = 'Embedded payload inspection checks passed.' }
     @{ Name = 'Test-VulnDeviceProfileProjectionParity'; SuccessMessage = 'Complete collision-safe device profile projection checks passed.' }
     @{ Name = 'Test-LiveDashboardTenantBinding'; SuccessMessage = 'Offline owner demo tenant binding and private/local fallback checks passed.' }
+    @{ Name = 'Test-VulnContentRepairIntegrity'; SuccessMessage = 'Canonical history and sidecar repair integrity checks passed.' }
+    @{ Name = 'Test-VulnContentPublicationRetry'; SuccessMessage = 'Raw and content publication failure and retry checks passed.' }
     @{ Name = 'Test-VulnContentStoreRoundTrip'; SuccessMessage = 'Vulnerability content store round-trip checks passed.' }
     @{ Name = 'Test-ProceduralSyntheticDatasetGeneration'; SuccessMessage = 'Procedural synthetic generation and immutable overlay checks passed.' }
     @{ Name = 'Test-BulkSnapshotFreshImportProfilerParityAndGuards'; SuccessMessage = 'Fresh import profiler store parity, attribution, restoration and source guards passed.' }

@@ -4901,25 +4901,23 @@ function Sync-VulnContentStoreSidecar {
         return $true
     }
 
-    if (-not (Test-VulnStoreExistence -BasePath $BasePath)) {
+    if (-not (Test-VulnStoreExistence -BasePath $BasePath) -and
+        -not (Test-Path -LiteralPath (Get-StoreTransactionJournalPath -BasePath $BasePath -StoreName 'vuln'))) {
         return $false
     }
 
-    try {
-        Invoke-WithStoreLock -BasePath $BasePath -StoreName 'vuln' -ScriptBlock {
-            Restore-StoreTransaction -BasePath $BasePath -StoreName 'vuln'
-
+    # A failed repair cannot fall through to fingerprinting incomplete row files.
+    Invoke-WithStoreLock -BasePath $BasePath -StoreName 'vuln' -ScriptBlock {
+        Restore-StoreTransaction -BasePath $BasePath -StoreName 'vuln'
+        if (-not (Test-VulnContentStoreExistence -BasePath $BasePath)) {
+            Write-Information '  Rebuilding content-store sidecars from raw vulnerability store...' -InformationAction Continue
+            Publish-VulnContentStoreUnlocked -BasePath $BasePath
             if (-not (Test-VulnContentStoreExistence -BasePath $BasePath)) {
-                Write-Information '  Rebuilding content-store sidecars from raw vulnerability store...' -InformationAction Continue
-                Publish-VulnContentStoreUnlocked -BasePath $BasePath
+                throw "Vulnerability sidecars in '$BasePath' could not be verified after repair."
             }
-        } | Out-Null
-    }
-    catch {
-        Write-Verbose "Vulnerability content sidecar rebuild failed; falling back to raw/object normalization. $_"
-    }
-
-    return (Test-VulnContentStoreExistence -BasePath $BasePath)
+        }
+    } | Out-Null
+    return $true
 }
 
 function Get-VulnObservedWindowCacheFingerprint {
@@ -5485,6 +5483,10 @@ function Get-VulnerabilityPayloadFingerprintSourceFileSet {
             $observedWindowCachePath = Publish-VulnObservedWindowCache -BasePath $BasePath
             if (-not [string]::IsNullOrWhiteSpace($observedWindowCachePath) -and (Test-Path -LiteralPath $observedWindowCachePath -PathType Leaf)) {
                 $files.Add((Get-Item -LiteralPath $observedWindowCachePath))
+                # Compact refs can be byte-identical after a template-only change.
+                if ($contentStoreExists) {
+                    $files.Add((Get-Item -LiteralPath (Get-VulnContentDictionaryPath -BasePath $BasePath)))
+                }
             }
         }
     }

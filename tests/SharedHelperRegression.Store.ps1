@@ -1656,6 +1656,9 @@ function Test-RepairVulnHistoryLayoutRepairsLegacyYearlyStore {
 
         Write-VulnHistoryDocument -Path $legacyHistoryPath -HistoryDocument $legacyDocument
 
+        $yearHash = (Get-FileHash $legacyHistoryPath).Hash
+        $rows = @(Read-VulnStoreRow $tempRoot)
+        Assert-True ($rows.Count -eq 2 -and (Get-FileHash $legacyHistoryPath).Hash -eq $yearHash) 'History-only projection must preserve yearly input.'
         $repairedPeriods = Repair-VulnHistoryLayout -BasePath $tempRoot
 
         Assert-True ($repairedPeriods -eq 2) 'Expected yearly legacy history to split into two quarterly periods.'
@@ -1952,6 +1955,7 @@ function Test-VulnDeviceProfileProjectionParity {
                 $Script:VulnDiskPartitionCount = 1
                 Publish-VulnContentStorePartitioned -BasePath $base
             }
+            Assert-True (Test-VulnContentStoreExistence $base) "$mode projection did not publish valid provenance."
             $actual = @(Read-VulnContentStoreRow -BasePath $base)
             Assert-True ($actual.Count -eq $expected.Count) "$mode row count differs"
             for ($i=0; $i -lt $expected.Count; $i++) { Assert-DeviceProjectionValue $expected[$i] $actual[$i] "$mode/$i" }
@@ -1983,6 +1987,150 @@ function Test-VulnDeviceProfileProjectionParity {
             if ([IO.Path]::GetDirectoryName($fullRoot) -cne $tempParent -or [IO.Path]::GetFileName($fullRoot) -notlike 'device-profile-parity-*') { throw 'Unexpected test cleanup path.' }
             Remove-Item -LiteralPath $fullRoot -Recurse -Force
         }
+    }
+}
+
+function Test-VulnContentRepairIntegrity {
+    $root = Join-Path ([IO.Path]::GetTempPath()) ('content-repair-' + [guid]::NewGuid().ToString('N'))
+    [void][IO.Directory]::CreateDirectory($root)
+    try {
+        $currentPath = Get-VulnCurrentPath $root
+        $historyPath = Get-VulnHistoryPath $root '2026Q1'
+        $rowsPath = Get-VulnHistoryRowsPath $root '2026Q1'
+        $current = Get-TestVulnRow 'open' 'CVE-2026-0001' '2026-04-01' '1'
+        $closed = Get-TestVulnRow 'closed' 'CVE-2026-0002' '2026-03-01' '1'
+        $document = Get-TestQuarterlyHistoryDocument '2026Q1' @(
+            [PSCustomObject]@{ date = '2026-03-02'; closed = @([PSCustomObject]@{ reason = 'removed'; row = $closed }) }
+        )
+        Write-NdjsonRecordsFile -Path $currentPath -Records @($current)
+        Write-VulnHistoryDocument -Path $historyPath -HistoryDocument $document
+        $canonical = @($currentPath, $historyPath | Get-FileHash)
+        $initial = Get-DashboardPayloadCacheFingerprint -BasePath $root
+        Assert-True ((Test-VulnHistoryRowSidecarMatch $historyPath $rowsPath) -eq 1) 'Fingerprint omitted canonical history without rows.'
+
+        foreach ($damage in 'missing','corrupt','mismatch') {
+            foreach ($reader in 'fingerprint','store','generation') {
+                switch ($damage) {
+                    missing { Remove-Item -LiteralPath $rowsPath }
+                    corrupt { [IO.File]::WriteAllText($rowsPath, 'invalid') }
+                    mismatch { Write-NdjsonRecordsFile -Path $rowsPath -Records @($current) }
+                }
+                switch ($reader) {
+                    fingerprint {
+                        Assert-True ((Get-DashboardPayloadCacheFingerprint -BasePath $root) -eq $initial) "Unexpected fingerprint after $damage repair."
+                    }
+                    store {
+                        $rows = @(Read-VulnStoreRow $root)
+                        Assert-True ($rows.Count -eq 2 -and 'closed' -in $rows.Id) "Store omitted $damage history."
+                    }
+                    generation {
+                        $result = ConvertTo-NormalizedData -DataPath $root -VulnOutputPath (Join-Path $root 'output.json') -Machines @{} -AdvancedHuntingData @{} -SkipObservedWindowMerge
+                        Assert-True ($result.VulnCount -eq 2 -and $result.Lookups.cves.Count -eq 2) "Generation omitted $damage history."
+                    }
+                }
+                Assert-True ((Test-VulnHistoryRowSidecarMatch $historyPath $rowsPath) -eq 1) "Failed $reader repair of $damage rows."
+                foreach ($pin in $canonical) {
+                    Assert-True ((Get-FileHash -LiteralPath $pin.Path).Hash -eq $pin.Hash) "$reader modified canonical input."
+                }
+            }
+        }
+
+        # Intact old generation, same file names and counts, different history.
+        $prior = @(Get-ChildItem -LiteralPath $root -Filter 'Vuln*.json.gz' -File | Where-Object FullName -ne $historyPath | Get-FileHash)
+        $closed.CveId = 'CVE-2026-0003'
+        Write-VulnHistoryDocument -Path $historyPath -HistoryDocument $document
+        $newHistoryHash = (Get-FileHash $historyPath).Hash
+        $failed = $false
+        try {
+            & {
+                $writeState = ${function:Write-StoreTransactionState}
+                function Write-StoreTransactionState {
+                    param($State, $Path)
+                    if ($State.Phase -eq 'Committed') { throw 'injected repair failure' }
+                    & $writeState @PSBoundParameters
+                }
+                Get-DashboardPayloadCacheFingerprint -BasePath $root
+            }
+        }
+        catch { $failed = $_.Exception.Message -like '*injected repair failure*' }
+        Assert-True $failed 'Failed repair must stop fingerprinting.'
+        foreach ($pin in $prior) {
+            Assert-True ((Get-FileHash -LiteralPath $pin.Path).Hash -eq $pin.Hash) "Failed repair changed $($pin.Path)."
+        }
+        Assert-True ((Get-FileHash $historyPath).Hash -eq $newHistoryHash) 'Failed repair changed history.'
+        $updated = Get-DashboardPayloadCacheFingerprint -BasePath $root
+        Assert-True ($updated -ne $initial -and 'CVE-2026-0003' -in @(Read-VulnStoreRow $root).CveId) 'History-only edit left cached CVE.'
+        $current.CveId = 'CVE-2026-0004'
+        Write-NdjsonRecordsFile -Path $currentPath -Records @($current)
+        Assert-True ((Get-DashboardPayloadCacheFingerprint -BasePath $root) -ne $updated) 'Current-only edit left stale payload fingerprint.'
+
+        foreach ($path in @((Get-VulnHistoryRefsPath $root '2026Q1'), (Get-VulnCurrentRefsPath $root),
+                (Get-VulnContentDictionaryPath $root), (Join-Path $root $Script:VulnContentProvenanceFileName))) {
+            [IO.File]::WriteAllText($path, 'invalid')
+            Assert-True (-not (Test-VulnContentStoreExistence $root)) "Accepted damaged $path."
+            $rows = @(Read-VulnStoreRow $root)
+            Assert-True ($rows.Count -eq 2 -and 'CVE-2026-0004' -in $rows.CveId -and 'CVE-2026-0003' -in $rows.CveId) "Failed to repair $path."
+        }
+        Assert-True ((Get-FileHash $historyPath).Hash -eq $newHistoryHash) 'Retry changed history.'
+
+        # Legacy metadata placeholders may accompany uncompressed row streams.
+        [IO.File]::WriteAllText($historyPath, '')
+        [IO.File]::WriteAllText(($rowsPath -replace '\.gz$', ''), (Read-GzipTextFile $rowsPath))
+        Remove-Item -LiteralPath $rowsPath
+        Assert-True (@(Read-VulnStoreRow $root).Count -eq 2) 'Legacy plain row stream was omitted.'
+    }
+    finally { Remove-Item -LiteralPath $root -Recurse -Force }
+}
+
+function Test-VulnContentPublicationRetry {
+    $writeState = ${function:Write-StoreTransactionState}
+    foreach ($fault in 'RawPrepared','RawCommitted','AfterRaw','ContentPrepared','ContentCommitted','AfterContent') {
+        $root = Join-Path ([IO.Path]::GetTempPath()) ('content-retry-' + [guid]::NewGuid().ToString('N'))
+        [void][IO.Directory]::CreateDirectory($root)
+        try {
+            $first = Get-TestVulnRow 'first' 'CVE-2026-0001' '2026-05-01' '1'
+            $current = Get-VulnCurrentPath $root
+            Write-NdjsonRecordsFile -Path $current -Records @($first)
+            Publish-VulnContentStoreUnlocked $root
+            $original = Get-VulnObservedWindowCacheFingerprint $root
+            $first.LastSeenTimestamp = '2026-05-02'
+            $second = Get-TestVulnRow 'second' 'CVE-2026-0002' '2026-05-02' '1'
+            $inputPath = Join-Path $root 'VulnExport_1_2026-05-02.json'
+            Write-NdjsonRecordsFile -Path $inputPath -Records @($first, $second)
+            $hash = (Get-FileHash $inputPath).Hash
+            $failed = $false
+            try {
+                & {
+                    function Write-StoreTransactionState {
+                        param($State, $Path)
+                        $kind = if ($current -in $State.Files.TargetPath) { 'Raw' } else { 'Content' }
+                        if ($fault -eq ($kind + $State.Phase)) { throw "injected $fault" }
+                        & $writeState @PSBoundParameters
+                        if ($State.Phase -eq 'Committed' -and $fault -eq "After$kind") { throw "injected $fault" }
+                    }
+                    Publish-VulnStoreFromBulkSnapshot -BasePath $root -SnapshotFilePaths @($inputPath) -RemoveSnapshotFiles
+                }
+            }
+            catch { $failed = $_.Exception.Message -like "*injected $fault*" }
+            Assert-True ($failed -and (Get-FileHash $inputPath).Hash -eq $hash) "$fault did not leave the snapshot for retry."
+            $rawCommitted = $fault -notin 'RawPrepared','RawCommitted'
+            if ($rawCommitted -and $fault -ne 'AfterContent') {
+                Assert-True (-not (Test-VulnContentStoreExistence $root)) "$fault accepted stale content."
+            }
+            $cache = Publish-VulnObservedWindowCache $root
+            $refs = @(Read-VulnNdjsonLinesFromPath -Path $cache)
+            if ($rawCommitted) {
+                Assert-True ($refs.Count -eq 2 -and @($refs -match '2026-05-02').Count -eq 2) "$fault reused old rows or dates."
+                Assert-True ((Get-VulnObservedWindowCacheFingerprint $root) -ne $original) "$fault reused previous fingerprint."
+            }
+            else {
+                Assert-True ($refs.Count -eq 1 -and (Get-VulnObservedWindowCacheFingerprint $root) -eq $original) "$fault lost prior generation."
+            }
+            $result = Publish-VulnStoreFromBulkSnapshot -BasePath $root -SnapshotFilePaths @($inputPath) -RemoveSnapshotFiles
+            Assert-True ($result.CurrentRows -eq 2 -and @(Read-VulnStoreRow $root).Count -eq 2) "$fault retry lost or duplicated rows."
+            Assert-True (-not (Test-Path -LiteralPath $inputPath)) "$fault retry left selected input."
+        }
+        finally { Remove-Item -LiteralPath $root -Recurse -Force }
     }
 }
 

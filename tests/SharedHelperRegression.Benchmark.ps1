@@ -382,7 +382,8 @@ function Test-ProceduralSyntheticDatasetGeneration {
             Assert-True ((Get-FileHash $firstFile.FullName).Hash -eq (Get-FileHash $secondFile).Hash) "Expected byte-stable procedural artifact '$($firstFile.Name)'."
         }
 
-        Assert-True (Test-VulnContentStoreExistence -BasePath $firstPath) 'Expected procedural seed to create a valid content store.'
+        Assert-True (-not (Test-VulnContentStoreExistence -BasePath $firstPath)) 'Raw procedural seed has no content provenance.'
+        Assert-True (Sync-VulnContentStoreSidecar -BasePath $firstPath) 'Expected the procedural seed to rebuild from raw rows.'
         Assert-True (@(Read-VulnContentStoreRow -BasePath $firstPath).Count -eq 240) 'Expected procedural content refs to expand to every requested row.'
         foreach ($historyFile in @(Get-ChildItem -LiteralPath $firstPath -Filter 'VulnHistory_*.json.gz' -File)) {
             Assert-True ((Test-VulnHistoryFileLightweight -Path $historyFile.FullName) -ge 0) "Expected valid procedural history metadata in '$($historyFile.Name)'."

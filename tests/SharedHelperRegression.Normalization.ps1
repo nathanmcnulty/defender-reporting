@@ -2700,6 +2700,9 @@ function Test-CompiledBoundedContentNormalizationNonStringPathParity {
         $templates[3]['dp'] = [Newtonsoft.Json.Linq.JArray]::Parse('[null,"","  ","path-standalone-surrogate"]')
         $templates[3]['rp'] = [Newtonsoft.Json.Linq.JValue]::CreateNull()
         $dictionaryJson = $dictionary.ToString([Newtonsoft.Json.Formatting]::None).Replace('"path-high-surrogate"', '"\ud800"').Replace('"path-low-surrogate"', '"\udc00"').Replace('"path-standalone-surrogate"', '"\ud800"')
+        # This case intentionally authors a content-only dictionary. Raw-backed
+        # readers would correctly repair the modified dictionary before use.
+        Remove-Item -LiteralPath (Get-VulnCurrentPath $tempRoot), (Join-Path $tempRoot $Script:VulnContentProvenanceFileName)
         Write-GzipTextFile -Path $dictionaryPath -Content $dictionaryJson
 
         $legacyPath = Join-Path $tempRoot 'legacy.json.gz'
