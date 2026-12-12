@@ -3189,6 +3189,8 @@ function Test-NormalizationRejectsInvalidContentReference {
         $excluded.IsOnboarded = $false
         Write-NdjsonRecordsFile -Path (Get-VulnCurrentPath $root) -Records @($included,$excluded)
         Publish-VulnContentStoreUnlocked -BasePath $root
+        # Isolate content-only input so raw-backed repair cannot replace the injected reference.
+        Remove-Item -LiteralPath (Get-VulnCurrentPath $root) -Force
         $refs = Get-VulnCurrentRefsPath $root
         $validLines = (Read-GzipTextFile $refs).Trim()
         Write-GzipTextFile $refs $validLines
