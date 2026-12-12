@@ -70,6 +70,15 @@
     Skip the MDE API app role assignment step. Useful if you want to handle
     MDE permissions separately or don't have the required Entra ID role.
 
+.PARAMETER VerifyDashboardOnly
+    Verify an existing published dashboard without provisioning or running the pipeline.
+    Supply the storage account and exact delivery mode. The signed-in Azure CLI
+    identity needs permission to read the dashboards container.
+
+.PARAMETER ValidationNotBefore
+    Optional UTC threshold for -VerifyDashboardOnly. A status from an older run
+    is rejected before downloading report artifacts.
+
 .PARAMETER SkipValidation
     Skip the end-to-end validation step (template upload, pipeline run, and
     result check). Useful for re-provisioning infrastructure without running
@@ -206,6 +215,12 @@ param(
 
     [Parameter(Mandatory = $false, HelpMessage = "Skip end-to-end validation (template upload, pipeline run, result check)")]
     [switch]$SkipValidation,
+
+    [Parameter(Mandatory = $false, HelpMessage = "Read and verify a published dashboard without deploying or invoking anything")]
+    [switch]$VerifyDashboardOnly,
+
+    [Parameter(Mandatory = $false, HelpMessage = "Earliest accepted publication start time for -VerifyDashboardOnly")]
+    [datetimeoffset]$ValidationNotBefore = [datetimeoffset]::MinValue,
 
     [Parameter(Mandatory = $false, HelpMessage = "Timeout in seconds for the validation polling loop")]
     [ValidateRange(60, 7200)]
@@ -483,6 +498,40 @@ function Initialize-ValidationExportsContainer {
     }
 }
 
+$provisioningHelperCandidates = @(
+    (Join-Path -Path $PSScriptRoot -ChildPath 'src\powershell\Provisioning\Azure\AzureProvisioning.ps1')
+    (Join-Path -Path $PSScriptRoot -ChildPath 'azure\AzureProvisioning.ps1')
+    (Join-Path -Path $PSScriptRoot -ChildPath 'AzureProvisioning.ps1')
+)
+
+$provisioningHelperPath = $provisioningHelperCandidates |
+    Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
+    Select-Object -First 1
+
+if (-not $provisioningHelperPath) {
+    throw "Required provisioning helper script 'AzureProvisioning.ps1' was not found. Expected one of: $($provisioningHelperCandidates -join ', ')"
+}
+
+. $provisioningHelperPath
+
+if ($VerifyDashboardOnly) {
+    if ($StorageAccountName -cnotmatch '^[a-z0-9]{3,24}$' -or $DashboardDeliveryMode -eq 'Auto') {
+        throw '-VerifyDashboardOnly requires the exact -StorageAccountName and -DashboardDeliveryMode.'
+    }
+
+    $evidenceArgs = @{
+        AccountName = $StorageAccountName
+        DashboardDeliveryMode = $DashboardDeliveryMode
+        NotBefore = $ValidationNotBefore
+        VerifyCurrentPublication = $true
+    }
+    if ($PSBoundParameters.ContainsKey('ComputeType')) {
+        $evidenceArgs.ExpectedExecutionHost = if ($ComputeType -eq 'AutomationAccount') { 'Automation' } else { 'FunctionApp' }
+    }
+    Test-AzurePublishedDashboardEvidence @evidenceArgs
+    return
+}
+
 # =============================================================================
 # COMPUTE TYPE VALIDATION
 # =============================================================================
@@ -652,22 +701,6 @@ $Script:DashboardHostedAssetRelativePaths = @(
 $Script:ProvisioningTags = @{
     workload = 'defender-reporting'
 }
-
-$provisioningHelperCandidates = @(
-    (Join-Path -Path $PSScriptRoot -ChildPath 'src\powershell\Provisioning\Azure\AzureProvisioning.ps1')
-    (Join-Path -Path $PSScriptRoot -ChildPath 'azure\AzureProvisioning.ps1')
-    (Join-Path -Path $PSScriptRoot -ChildPath 'AzureProvisioning.ps1')
-)
-
-$provisioningHelperPath = $provisioningHelperCandidates |
-    Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
-    Select-Object -First 1
-
-if (-not $provisioningHelperPath) {
-    throw "Required provisioning helper script 'AzureProvisioning.ps1' was not found. Expected one of: $($provisioningHelperCandidates -join ', ')"
-}
-
-. $provisioningHelperPath
 
 $resolvedValidationDatasetPath = $null
 $resolvedValidationExpectedTotalRows = $null
@@ -1908,6 +1941,9 @@ try {
     # -------------------------------------------------------------------------
     # Step 14: End-to-end validation - upload templates, run pipeline, verify
     # -------------------------------------------------------------------------
+    $publicationVerified = $false
+    $runtimeRegistration = if ($SkipValidation) { 'Not checked' } else { 'Pending verification' }
+    $validationStartedOnUtc = [datetimeoffset]::UtcNow
     if (-not $SkipValidation) {
         Write-Host "`nStep 14: Running end-to-end validation..." -ForegroundColor Cyan
 
@@ -1973,14 +2009,16 @@ try {
             $validationJobId = [string]$finalJob.properties.jobId
 
             if ($finalStatus -eq 'Completed') {
+                if ([string]::IsNullOrWhiteSpace($validationJobId)) { throw 'Completed Automation job readback is missing its runtime job ID.' }
+                $runtimeRegistration = 'Automation runbook executed'
                 if ($SkipMdePermissions) {
-                    if ([string]::IsNullOrWhiteSpace($validationJobId)) { throw 'Completed Automation job readback is missing its runtime job ID.' }
                     $artifactEvidence = Test-AzurePublishedDashboardEvidence -AccountName $StorageAccountName -DashboardDeliveryMode $effectiveDashboardDeliveryMode -ExpectedTotalRows $resolvedValidationExpectedTotalRows -ExpectedJobId $validationJobId -NotBefore $validationStartedOnUtc
-                    Write-Host ("  Validation PASSED - published dashboard verified ({0} onboarded rows, SHA-256 {1})" -f $artifactEvidence.payload_row_count, $artifactEvidence.payload_sha256) -ForegroundColor Green
                 }
                 else {
-                    Write-Host "  Validation PASSED - runbook completed successfully" -ForegroundColor Green
+                    $artifactEvidence = Test-AzurePublishedDashboardEvidence -AccountName $StorageAccountName -DashboardDeliveryMode $effectiveDashboardDeliveryMode -ExpectedJobId $validationJobId -NotBefore $validationStartedOnUtc -ExpectedExecutionHost Automation -VerifyCurrentPublication -RequireFreshCollection
                 }
+                $publicationVerified = $true
+                Write-Host ("  Published dashboard verified ({0} onboarded rows, SHA-256 {1})" -f $artifactEvidence.payload_row_count, $artifactEvidence.payload_sha256) -ForegroundColor Green
 
                 # Get summary from last few output streams
                 $streamsPath = "$subPath/resourceGroups/$ResourceGroupName/providers/Microsoft.Automation/automationAccounts/$AutomationAccountName/jobs/$jobId/streams?`$filter=properties/streamType eq 'Output'&api-version=$($Script:ArmApiVersions.AutomationAccount)"
@@ -2044,31 +2082,22 @@ try {
             $faCheckPath = "$subPath/resourceGroups/$ResourceGroupName/providers/Microsoft.Web/sites/${FunctionAppName}?api-version=$($Script:ArmApiVersions.WebApp)"
             $faCheck = Invoke-ArmApi -Path $faCheckPath -Method GET -Description "Verify Function App"
 
-            if ($faCheck.properties.state -eq 'Running') {
-                Write-Host "  Function App is running" -ForegroundColor Green
-            } else {
-                Write-Warning "Function App state: $($faCheck.properties.state)"
-            }
-
-            # Verify the timer function is registered
-            $functionsPath = "$subPath/resourceGroups/$ResourceGroupName/providers/Microsoft.Web/sites/${FunctionAppName}/functions?api-version=$($Script:ArmApiVersions.WebApp)"
+            $functionsPath = "$subPath/resourceGroups/$ResourceGroupName/providers/Microsoft.Web/sites/$FunctionAppName/functions?api-version=$($Script:ArmApiVersions.WebApp)"
             try {
-                $functionsRes = Invoke-ArmApi -Path $functionsPath -Method GET -Description "List functions"
-                $functionCount = if ($functionsRes.value) { $functionsRes.value.Count } else { 0 }
-                if ($functionCount -gt 0) {
-                    Write-Host "  Function App has $functionCount function(s) deployed" -ForegroundColor Green
-                    foreach ($fn in $functionsRes.value) {
-                        Write-Host "    - $($fn.name)" -ForegroundColor Gray
-                    }
-                } else {
-                    Write-Host "  No functions detected yet (may still be initializing)" -ForegroundColor Yellow
+                $functionsRes = Invoke-ArmApi -Path $functionsPath -Method GET -Description 'List functions'
+                if (Test-AzureDashboardFunctionTimer -State $faCheck.properties.state -Functions $functionsRes.value -ExpectedDisabled ([bool]$SkipMdePermissions)) {
+                    $runtimeRegistration = 'Function timer registered'
+                    Write-Host "  Function timer registration verified" -ForegroundColor Green
+                }
+                else {
+                    Write-Warning 'The Function is initializing or its expected timer and enabled state could not be verified.'
                 }
             }
             catch {
-                Write-Host "  Could not list functions (app may still be initializing)" -ForegroundColor Yellow
+                Write-Warning 'Function registration could not be read. Verify the Function App status and ExportAndGenerate timer in Azure.'
             }
 
-            Write-Host "  Validation complete - Function App deployed successfully" -ForegroundColor Green
+            Write-Host "  First dashboard publication is pending verification." -ForegroundColor Yellow
         }
     }
     else {
@@ -2706,6 +2735,8 @@ try {
     }
     Write-Host "  Storage Account:     $StorageAccountName" -ForegroundColor Gray
     Write-Host "  Dashboard Mode:      $effectiveDashboardDeliveryMode" -ForegroundColor Gray
+    Write-Host "  Runtime check:       $runtimeRegistration" -ForegroundColor Gray
+    Write-Host "  Publication check:   $(if ($publicationVerified) { 'Artifacts verified' } else { 'Pending verification' })" -ForegroundColor Gray
     Write-Host "  Managed Identity:    $miPrincipalId" -ForegroundColor Gray
     Write-Host "  Blob Containers:     $($Script:BlobContainers -join ', ')" -ForegroundColor Gray
     if ($ComputeType -eq 'AutomationAccount') {
@@ -2722,8 +2753,13 @@ try {
         Write-Host "  Security Group:      $securityGroupName ($securityGroupId)" -ForegroundColor Gray
     }
     Write-Host "`nNext steps:" -ForegroundColor White
+    if (-not $publicationVerified) {
+        $verificationWindow = $validationStartedOnUtc.ToString('o')
+        Write-Host "  Verify the first published report before opening or downloading it." -ForegroundColor Yellow
+        Write-Host "  .\Setup-AzureResources.ps1 -VerifyDashboardOnly -ComputeType $ComputeType -StorageAccountName $StorageAccountName -DashboardDeliveryMode $effectiveDashboardDeliveryMode -ValidationNotBefore '$verificationWindow'" -ForegroundColor Gray
+    }
     if ($IncludeContainerApp) {
-        Write-Host "  1. Open https://$caFqdn in a browser to access the dashboard" -ForegroundColor Gray
+        Write-Host "  1. After publication, open https://$caFqdn in a browser to check hosted access" -ForegroundColor Gray
         Write-Host "  2. Sign in with a user in the '$securityGroupName' security group" -ForegroundColor Gray
         if ($SkipMdePermissions) {
             Write-Host '  3. Recurring execution is disabled; rerun setup without -SkipMdePermissions after configuring MDE permissions' -ForegroundColor Gray
@@ -2741,7 +2777,10 @@ try {
         }
     }
     elseif (-not $SkipValidation) {
-        if ($effectiveDashboardDeliveryMode -eq 'Dual') {
+        if ($effectiveDashboardDeliveryMode -eq 'Hosted') {
+            Write-Host "  1. Serve VulnerabilityDashboard.Hosted.html and its complete .assets directory from the same authenticated HTTPS origin." -ForegroundColor Gray
+        }
+        elseif ($effectiveDashboardDeliveryMode -eq 'Dual') {
             Write-Host "  1. Download VulnerabilityDashboard.html and VulnerabilityDashboard.Hosted.html from the 'dashboards' container" -ForegroundColor Gray
         }
         else {

@@ -58,8 +58,8 @@ function Invoke-ArmApi {
 function Invoke-CompletedGate {
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseDeclaredVarsMoreThanAssignments', '', Justification = 'Variables are consumed by the extracted production Setup block.')]
     [CmdletBinding()]
-    param([string]$Mode)
-    $SkipMdePermissions = $true
+    param([string]$Mode, [switch]$LivePublication)
+    $SkipMdePermissions = -not $LivePublication
     $StorageAccountName = 'fixturestorage'
     $effectiveDashboardDeliveryMode = $Mode
     $resolvedValidationExpectedTotalRows = 1
@@ -125,6 +125,7 @@ try {
         }
         $status = [pscustomobject]@{
             status = 'succeeded'; stage = 'Completed'; runId = 'current-run'; automationJobId = 'current-job'
+            publicationOutcome = 'DashboardPublished'; executionHost = 'Automation'
             startedOnUtc = '2026-09-30T00:00:01Z'; updatedOnUtc = '2026-09-30T00:00:02Z'
             storageAccountName = 'fixturestorage'; dashboardDeliveryMode = $mode; useExistingExportsOnly = $true
             vulnerabilities = 1; devices = 1; cves = 1; dashboardBlobName = 'VulnerabilityDashboard.html'
@@ -141,6 +142,36 @@ try {
         [System.IO.File]::WriteAllText($statusPath, $statusText)
         $script:BlobReads.Clear()
         Invoke-CompletedGate -Mode $mode
+        $liveStatus = $statusText | ConvertFrom-Json -Depth 15
+        $liveStatus.useExistingExportsOnly = $false
+        [System.IO.File]::WriteAllText($statusPath, ($liveStatus | ConvertTo-Json -Depth 15))
+        Invoke-CompletedGate -Mode $mode -LivePublication
+        foreach ($failure in @('stale', 'wrong-host', 'missing-output', 'wrong-hash', 'replay')) {
+            $failedStatus = $liveStatus | ConvertTo-Json -Depth 15 | ConvertFrom-Json -Depth 15
+            switch ($failure) {
+                stale { $failedStatus.startedOnUtc = '2026-09-29T23:59:59Z' }
+                'wrong-host' { $failedStatus.executionHost = 'FunctionApp' }
+                'missing-output' { $failedStatus.publicationOutcome = 'NotPublished' }
+                'wrong-hash' { $failedStatus.artifactSha256.'VulnerabilityDashboard.html' = '0' * 64 }
+                replay { $failedStatus.useExistingExportsOnly = $true }
+            }
+            [System.IO.File]::WriteAllText($statusPath, ($failedStatus | ConvertTo-Json -Depth 15))
+            $caught = $null
+            try { Invoke-CompletedGate -Mode $mode -LivePublication } catch { $caught = $_ }
+            Assert-True ($null -ne $caught) "Live $mode setup accepted $failure."
+        }
+        if ($mode -eq 'SelfContained') {
+            $emptyPayloadPath = Join-Path $tempRoot 'empty-dashboard.json.gz'
+            Write-GzipTextFile -Path $emptyPayloadPath -Content '{"vulnsFormat":"rows-v1","lookups":{},"vulns":[]}'
+            $emptyBase64 = [Convert]::ToBase64String([System.IO.File]::ReadAllBytes($emptyPayloadPath))
+            [System.IO.File]::WriteAllText($selfPath, $selfHtml.Replace($base64, $emptyBase64))
+            $liveStatus.vulnerabilities = $liveStatus.devices = $liveStatus.cves = 0
+            $liveStatus.artifactSha256.'VulnerabilityDashboard.html' = (Get-FileHash -LiteralPath $selfPath).Hash.ToLowerInvariant()
+            [System.IO.File]::WriteAllText($statusPath, ($liveStatus | ConvertTo-Json -Depth 15))
+            Invoke-CompletedGate -Mode $mode -LivePublication
+            [System.IO.File]::WriteAllText($selfPath, $selfHtml)
+        }
+        [System.IO.File]::WriteAllText($statusPath, $statusText)
         if ($mode -ne 'SelfContained') {
             foreach ($asset in @('optional/pdf-export.runtime.js', 'optional/pdf-export.bundle.js')) {
                 Assert-True ($script:BlobReads.Contains("$assetName/$asset")) "Configured PDF asset '$asset' was not downloaded."
@@ -250,6 +281,18 @@ try {
         }
         Write-Host "$mode completed-job gate: valid fixture and $($cases.Count) rejection cases passed."
     }
+    $functionTimer = @{
+        name = 'fixture-app/ExportAndGenerate'
+        properties = @{ isDisabled = $false; config = @{ bindings = @(@{ type = 'timerTrigger'; schedule = '0 0 2 * * *' }) } }
+    } | ConvertTo-Json -Depth 10 | ConvertFrom-Json
+    Assert-True (Test-AzureDashboardFunctionTimer -State Running -Functions @($functionTimer) -ExpectedDisabled $false) 'Expected timer registration was not recognized.'
+    Assert-True (-not (Test-AzureDashboardFunctionTimer -State Stopped -Functions @($functionTimer) -ExpectedDisabled $false)) 'Stopped Function reported a verified timer.'
+    Assert-True (-not (Test-AzureDashboardFunctionTimer -State Running -Functions @() -ExpectedDisabled $false)) 'Missing Function reported a verified timer.'
+    Assert-True (-not (Test-AzureDashboardFunctionTimer -State Running -Functions @($functionTimer) -ExpectedDisabled $true)) 'Unexpected enabled timer reported verified.'
+    $functionTimer.properties.config.bindings[0].type = 'httpTrigger'
+    Assert-True (-not (Test-AzureDashboardFunctionTimer -State Running -Functions @($functionTimer) -ExpectedDisabled $false)) 'Unrelated trigger reported verified.'
+    Write-Host 'Function registration checks and live Automation publication verification passed.'
+
     foreach ($value in @(0, 1.5, '1.5', $true, $null, 50000001)) {
         $caught = $null
         try { Invoke-CountPreflight -ValidationExpectedTotalRows $value } catch { $caught = $_ }

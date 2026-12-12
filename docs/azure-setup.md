@@ -87,6 +87,34 @@ validation need approval of the concrete deployment plan before execution.
     -StorageAccountName "stdefenderreporting"
 ```
 
+## Verify the first usable report
+
+For Automation, Setup verifies the completed validation job against the published
+dashboard files and their hashes. The validation identity needs read access to
+the private `dashboards` container. The normal tenant-data path compares the
+published row count against the actual payload, including a valid empty report.
+Seeded validation separately requires the fixture's expected row count.
+
+For Function App, Setup checks whether the expected timer is registered and
+shows publication verification as pending. After a refresh, use the read-only
+command printed by Setup. Sign in with Azure CLI as an operator with access to
+the `dashboards` container. Supply Setup's timestamp to reject evidence from an
+earlier deployment.
+
+```powershell
+.\Setup-AzureResources.ps1 -VerifyDashboardOnly `
+    -ComputeType FunctionApp -StorageAccountName stdefenderreporting `
+    -DashboardDeliveryMode Hosted -ValidationNotBefore '2026-01-01T00:00:00Z'
+```
+
+For SelfContained, download and open the verified HTML. For Hosted, serve the HTML
+and its complete `.assets` directory from the same authenticated HTTPS origin.
+For Dual, both paths are available. For the optional Container App, verify the
+entrypoint and an asset such as the payload in two browser sessions. An authorized
+viewer should reach the report. An unauthenticated or unauthorized viewer should
+be denied access to each URL. Storage verification and authorized serving are
+separate checks.
+
 ## Provisioning with a protected Container App
 
 Either compute type works with the Container App:
