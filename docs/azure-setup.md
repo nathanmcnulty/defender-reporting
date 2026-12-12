@@ -235,6 +235,59 @@ authoritative app registration. If legacy runs left duplicate registrations,
 the script reuses that configured registration and creates its missing service
 principal if necessary; it does not delete the duplicates.
 
+## Cut over the recurring publisher
+
+Choose one scheduled publisher for each shared export store. To migrate between
+compute types, first record the existing schedule or timer settings and verify
+the current dashboard and rollback artifacts. Stage the new compute with
+`-SkipMdePermissions -SkipValidation` and use a separate validation store to
+exercise it before the cutover. Configure the new identity's Defender roles.
+
+Disable the previous recurring trigger and wait for any active jobs to finish.
+Rerun Setup for the new compute with both publisher names supplied and with
+`-SkipMdePermissions` omitted. Setup checks the named previous publisher before
+enabling the new one. Verify the first fresh publication and the serving layer.
+For rollback, disable the new trigger, let its run finish, restore the verified
+package and settings if necessary, and re-enable the previous trigger.
+
+## Monitor refresh and review retention
+
+Run the read-only health check with credentials that can read the named compute
+and the private dashboard and export containers. This example checks a Function
+publisher. For Automation, use `-ComputeType AutomationAccount` and
+`-AutomationAccountName`.
+
+```powershell
+./Setup-AzureResources.ps1 -CheckRefreshHealth -ComputeType FunctionApp `
+    -FunctionAppName <function> -ResourceGroupName <group> `
+    -StorageAccountName <storage> -DashboardDeliveryMode Hosted
+```
+
+Use the command's failure signal for a monitor. It flags missing or aged
+publication evidence, stale vulnerability observations, and divergence between
+the latest status, receipt, roots and export generation. Use
+`-MaximumRefreshAgeHours` and `-MaximumSourceAgeHours` to match your schedule.
+Add `-ServedDashboardPath` with a freshly downloaded, authenticated copy of the
+served root to include the serving check. Use `-VerifyDashboardOnly` separately
+for full published dependency and payload inspection.
+
+When a refresh is missed, check the designated trigger, the latest run and its
+identity's access. If the status or receipt write failed, compare the committed
+root and assets before starting a recovery job. For an indeterminate commit,
+pause the trigger and recover a complete root and dependency set using the
+durable recovery identity and verified hashes. If storage verifies and the host
+is stale, inspect the serving sync and its managed identity.
+
+```powershell
+./Setup-AzureResources.ps1 -InventoryRetentionOnly -StorageAccountName <storage>
+```
+
+The inventory counts bytes and blobs under export generations, dashboard
+asset generations and recovery records. Treat every inactive group as a review
+candidate. Coordinate a maintenance window with publishers and readers, verify
+backups, and retain the current pointer, referenced assets and recoverable
+previous report before removing a group.
+
 ## Required Microsoft Defender app roles
 
 These scripts rely on application permissions on the WindowsDefenderATP service principal:

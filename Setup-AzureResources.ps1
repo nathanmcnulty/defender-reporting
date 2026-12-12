@@ -75,6 +75,24 @@
     Supply the storage account and exact delivery mode. The signed-in Azure CLI
     identity needs permission to read the dashboards container.
 
+.PARAMETER CheckRefreshHealth
+    Read-only refresh health check. Requires exact storage account, delivery mode,
+    compute type, resource group and publisher name. An unhealthy result exits
+    with an error so monitoring can alert on missed or degraded refreshes.
+
+.PARAMETER InventoryRetentionOnly
+    Reports generation and recovery blob counts and bytes without modifying storage.
+
+.PARAMETER MaximumRefreshAgeHours
+    Maximum age of the most recent verified publication for the health check.
+
+.PARAMETER MaximumSourceAgeHours
+    Maximum age of the vulnerability snapshot, measured from midnight UTC.
+
+.PARAMETER ServedDashboardPath
+    Optional local copy of the exact root returned by the authenticated host.
+    The health check compares it with the published root digest.
+
 .PARAMETER ValidationNotBefore
     Optional UTC threshold for -VerifyDashboardOnly. A status from an older run
     is rejected before downloading report artifacts.
@@ -221,6 +239,18 @@ param(
 
     [Parameter(Mandatory = $false, HelpMessage = "Earliest accepted publication start time for -VerifyDashboardOnly")]
     [datetimeoffset]$ValidationNotBefore = [datetimeoffset]::MinValue,
+
+    [switch]$CheckRefreshHealth,
+
+    [switch]$InventoryRetentionOnly,
+
+    [ValidateRange(1, 8760)]
+    [int]$MaximumRefreshAgeHours = 30,
+
+    [ValidateRange(1, 8760)]
+    [int]$MaximumSourceAgeHours = 48,
+
+    [string]$ServedDashboardPath,
 
     [Parameter(Mandatory = $false, HelpMessage = "Timeout in seconds for the validation polling loop")]
     [ValidateRange(60, 7200)]
@@ -513,6 +543,32 @@ if (-not $provisioningHelperPath) {
 }
 
 . $provisioningHelperPath
+
+if ($InventoryRetentionOnly) {
+    if ($StorageAccountName -cnotmatch '^[a-z0-9]{3,24}$' -or $CheckRefreshHealth -or $VerifyDashboardOnly) {
+        throw '-InventoryRetentionOnly requires the exact storage account and cannot be combined with another read-only mode.'
+    }
+    Get-AzureDashboardRetentionInventory -AccountName $StorageAccountName
+    return
+}
+
+if ($CheckRefreshHealth) {
+    $computeName = if ($ComputeType -eq 'AutomationAccount') { $AutomationAccountName } else { $FunctionAppName }
+    if ($VerifyDashboardOnly -or $StorageAccountName -cnotmatch '^[a-z0-9]{3,24}$' -or $DashboardDeliveryMode -eq 'Auto' -or
+        -not $PSBoundParameters.ContainsKey('ComputeType') -or -not $ResourceGroupName -or -not $computeName) {
+        throw '-CheckRefreshHealth requires an explicit compute type, publisher name, resource group, storage account and delivery mode.'
+    }
+    if (-not $SubscriptionId) {
+        $SubscriptionId = (& az account show --query id -o tsv | Out-String).Trim()
+        if ($LASTEXITCODE -ne 0 -or -not $SubscriptionId) { throw 'Set -SubscriptionId or select an Azure CLI subscription.' }
+    }
+    $schedule = Get-AzureDashboardPublisherSchedule -SubscriptionId $SubscriptionId -ResourceGroupName $ResourceGroupName -ComputeType $ComputeType -ComputeName $computeName -AccountName $StorageAccountName
+    $expectedHost = if ($ComputeType -eq 'AutomationAccount') { 'Automation' } else { 'FunctionApp' }
+    $health = Get-AzureDashboardRefreshHealth -AccountName $StorageAccountName -DashboardDeliveryMode $DashboardDeliveryMode -ExpectedExecutionHost $expectedHost -Schedule $schedule -MaximumRefreshAgeHours $MaximumRefreshAgeHours -MaximumSourceAgeHours $MaximumSourceAgeHours -ServedDashboardPath $ServedDashboardPath
+    Write-Output $health
+    if (-not $health.Healthy) { throw ($health.Issues -join ' ') }
+    return
+}
 
 if ($VerifyDashboardOnly) {
     if ($StorageAccountName -cnotmatch '^[a-z0-9]{3,24}$' -or $DashboardDeliveryMode -eq 'Auto') {
@@ -937,6 +993,10 @@ try {
     # Step 2: Create/verify Resource Group
     # -------------------------------------------------------------------------
     Write-Host "`nStep 2: Resource Group '$ResourceGroupName'..." -ForegroundColor Cyan
+
+    if (-not $SkipMdePermissions -and $FunctionAppName -and $AutomationAccountName) {
+        Assert-AzureDashboardPublisherCutover -SubscriptionPath $subPath -ResourceGroupName $ResourceGroupName -ComputeType $ComputeType -AutomationAccountName $AutomationAccountName -FunctionAppName $FunctionAppName
+    }
 
     $rgPath = "$subPath/resourceGroups/${ResourceGroupName}?api-version=$($Script:ArmApiVersions.ResourceGroups)"
 

@@ -326,6 +326,93 @@ try {
         Assert-True ($fixtureStatus.artifactSha256.PSObject.Properties[$pdfName].Value -eq (Get-FileHash -LiteralPath (Join-Path $script:FixtureRoot $pdfName)).Hash.ToLowerInvariant()) 'Saved production candidate lacks the matching optional runtime hash.'
         Write-Host 'Saved two-row production candidate passed offline with configured PDF runtime download and current-status hash.'
     }
+    & {
+        $root = Join-Path $tempRoot 'served.html'
+        Set-Content -LiteralPath $root -Value 'test root'
+        $hash = (Get-FileHash -LiteralPath $root).Hash.ToLowerInvariant()
+        $generation = 'a' * 32
+        $id = '1' * 32
+        $receipt = @{
+            runId = $id
+            publishedOnUtc = [datetimeoffset]::UtcNow.ToString('o')
+            exportGeneration = $generation
+            rootSha256 = @{ 'VulnerabilityDashboard.html' = $hash }
+            sourceHealth = @{ vulnerabilitySnapshotDate = [datetimeoffset]::UtcNow.ToString('yyyy-MM-dd') }
+        }
+        $blobs = @{
+            '/dashboards/_publication/dashboard.receipts.json' = @{ version = 1; receipts = @($receipt) }
+            '/dashboards/_diagnostics/ExportAndGenerate.status.json' = @{ runId = $id; status = 'succeeded'; publicationOutcome = 'DashboardPublished'; executionHost = 'Automation' }
+            '/dashboards/_publication/dashboard.latest-attempt.json' = @{ runId = $id }
+            '/exports/_publication/exports.current.json' = @{ generation = $generation }
+        }
+
+        function Invoke-WebRequest {
+            [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidOverwritingBuiltInCmdlets', '', Justification = 'Local synthetic REST mock.')]
+            [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', '', Justification = 'Mock Azure REST response.')]
+            param($Uri, $Headers, $Method, [switch]$SkipHttpErrorCheck, $ErrorAction)
+            $path = ([uri]$Uri).AbsolutePath
+            if ($Method -eq 'Head') { return @{ StatusCode = 200; Headers = @{ 'x-ms-meta-sha256' = @($hash) } } }
+            if (([uri]$Uri).Query -like '*comp=list*') {
+                $name = if ($path -eq '/exports' -and $Uri -like '*marker=next') { "_generations/$generation/member-2" }
+                elseif ($path -eq '/exports') { "_generations/$generation/member-1" }
+                elseif ($Uri -like '*prefix=_publication*') { "_publication/recovery/$id/candidate.manifest.json" }
+                $marker = if ($path -eq '/exports' -and $Uri -notlike '*marker=next') { 'next' } else { '' }
+                $blob = if ($name) { "<Blob><Name>$name</Name><Properties><Content-Length>19</Content-Length><Last-Modified>Mon, 03 Aug 2026 00:00:00 GMT</Last-Modified></Properties></Blob>" }
+                return @{ StatusCode = 200; Content = "<EnumerationResults><Blobs>$blob</Blobs><NextMarker>$marker</NextMarker></EnumerationResults>" }
+            }
+            if (-not $blobs.ContainsKey($path)) { return @{ StatusCode = 404 } }
+            return @{ StatusCode = 200; Content = ($blobs[$path] | ConvertTo-Json -Depth 10 -Compress) }
+        }
+
+        $parameters = @{ AccountName = 'fixture'; DashboardDeliveryMode = 'Hosted'; ExpectedExecutionHost = 'Automation'; ServedDashboardPath = $root; Schedule = @{ Ready = $true } }
+        $health = Get-AzureDashboardRefreshHealth @parameters
+        Assert-True ($health.Healthy -and $health.Serving -eq 'Matches published root') 'Healthy verification did not reconcile.'
+        $status = $blobs['/dashboards/_diagnostics/ExportAndGenerate.status.json']
+        $status.status = 'failed'
+        $status.publicationOutcome = 'DashboardPublishedStatusFailed'
+        $health = Get-AzureDashboardRefreshHealth @parameters
+        Assert-True (-not $health.Healthy -and $health.VerifiedRunId -eq $id -and $health.LatestOutcome -eq 'DashboardPublishedStatusFailed') 'Status upload failure hid the verified dashboard.'
+        $blobs.Remove('/dashboards/_diagnostics/ExportAndGenerate.status.json')
+        $receipt.sourceHealth.vulnerabilitySnapshotDate = '2020-02-29'
+        $receipt.publishedOnUtc = '2020-02-29T00:00:00Z'
+        $blobs['/exports/_publication/exports.current.json'].generation = ('c' * 32)
+        Set-Content -LiteralPath $root -Value 'different root'
+        $parameters.Schedule = @{ Ready = $false; Message = 'Test schedule disabled.' }
+        $health = Get-AzureDashboardRefreshHealth @parameters
+        Assert-True (-not $health.Healthy -and $health.Issues.Count -eq 6 -and $health.Serving -eq 'Stale or different') 'Missed refresh, stale data and serving failure did not reconcile independently.'
+        $blobs['/exports/_publication/exports.current.json'].generation = $generation
+        $inventory = @(Get-AzureDashboardRetentionInventory -AccountName fixture)
+        $exportGroup = $inventory | Where-Object Container -eq 'exports'
+        Assert-True ($inventory.Count -eq 2 -and $exportGroup.BlobCount -eq 2 -and $exportGroup.Bytes -eq 38 -and $exportGroup.Disposition -eq 'Active export') 'Paginated dry-run inventory did not reconcile.'
+        Write-Host 'Refresh health and paginated retention inventory passed.'
+    }
+    & {
+        $oldScheduleActive = $true
+        $oldTimerDisabled = $false
+        function Invoke-ArmApi {
+            [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', '', Justification = 'Mock Azure resource reads.')]
+            param($Path, $Method, $Description)
+            switch -Wildcard ($Path) {
+                '*jobSchedules?*' { [pscustomobject]@{ value = @(@{ properties = @{ runbook = @{ name = 'Invoke-DashboardPipeline' }; schedule = @{ name = 'Daily' } } }) } }
+                '*schedules/Daily?*' { @{ properties = @{ isEnabled = $oldScheduleActive } } }
+                '*config/appsettings/list?*' {
+                    [pscustomobject]@{ properties = [pscustomobject]@{ 'AzureWebJobs.ExportAndGenerate.Disabled' = $oldTimerDisabled.ToString() } }
+                }
+                default { throw 'Unexpected ARM resource during cutover check.' }
+            }
+        }
+        $settings = @{ SubscriptionPath = '/subscriptions/fixture'; ResourceGroupName = 'fixture'; AutomationAccountName = 'automation'; FunctionAppName = 'function' }
+        foreach ($type in 'AutomationAccount','FunctionApp') {
+            $rejected = $false
+            try { Assert-AzureDashboardPublisherCutover @settings -ComputeType $type } catch { $rejected = $_.Exception.Message -like 'Disable*' }
+            Assert-True $rejected "Cutover to $type allowed two active publishers."
+        }
+        $oldScheduleActive = $false
+        $oldTimerDisabled = $true
+        Assert-AzureDashboardPublisherCutover @settings -ComputeType FunctionApp
+        Assert-AzureDashboardPublisherCutover @settings -ComputeType AutomationAccount
+        Write-Host 'Publisher cutover and rollback preconditions passed.'
+    }
     Write-Host 'Setup artifact validation regression passed.'
 }
 finally {

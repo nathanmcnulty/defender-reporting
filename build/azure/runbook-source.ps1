@@ -427,6 +427,26 @@ function Set-PipelineExecutionStage {
     $Script:PipelineCurrentStageEnteredOnUtc = [datetime]::UtcNow
 }
 
+function Get-PipelineStatusSnapshot {
+    [CmdletBinding()]
+    param([string]$AccountName, [string]$StorageToken)
+
+    $name = $Script:PipelineStatusBlobName
+    try {
+        $response = Invoke-WebRequestWithRetry -Uri "https://$AccountName.blob.core.windows.net/$($Script:BlobContainers.Dashboards)/$name" -Method Get -Headers (Get-BlobHeader -StorageToken $StorageToken)
+    }
+    catch {
+        if ((Get-BlobErrorStatusCode -ErrorRecord $_) -eq 404) { return @{ ETag = $null; Status = $null } }
+        throw
+    }
+    $etag = [string]@($response.Headers.ETag)[0]
+    if (-not $etag) { throw 'Pipeline status returned no ETag.' }
+    return @{
+        ETag = $etag
+        Status = $response.Content | ConvertFrom-Json -AsHashtable -DateKind String
+    }
+}
+
 function Write-PipelineExecutionStatus {
     [CmdletBinding()]
     [OutputType([bool])]
@@ -506,8 +526,29 @@ function Write-PipelineExecutionStatus {
         }
 
         $statusDocument | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $statusFilePath -Encoding utf8
-        Set-BlobContent -AccountName $AccountName -Container $Script:BlobContainers.Dashboards -BlobName $Script:PipelineStatusBlobName -SourcePath $statusFilePath -StorageToken $StorageToken -ContentType 'application/json' -AccessTier $Script:BlobAccessTiers.Dashboards
-        return $true
+        for ($attempt = 0; $attempt -lt 3; $attempt++) {
+            $snapshot = Get-PipelineStatusSnapshot -AccountName $AccountName -StorageToken $StorageToken
+            $conditions = @{ 'If-None-Match' = '*' }
+            if ($snapshot.ETag) {
+                $prior = $snapshot.Status
+                if ($prior.startedOnUtc -and $prior.runId) {
+                    $priorStarted = ([datetimeoffset]$prior.startedOnUtc).UtcDateTime
+                    if ($priorStarted -gt $Script:PipelineStartedOnUtc -or
+                        ($priorStarted -eq $Script:PipelineStartedOnUtc -and [string]::CompareOrdinal($prior.runId, $Script:PipelineRunId) -gt 0)) {
+                        return $true
+                    }
+                }
+                $conditions = @{ 'If-Match' = $snapshot.ETag }
+            }
+            try {
+                Set-BlobContent -AccountName $AccountName -Container $Script:BlobContainers.Dashboards -BlobName $Script:PipelineStatusBlobName -SourcePath $statusFilePath -StorageToken $StorageToken -ContentType 'application/json' -AccessTier $Script:BlobAccessTiers.Dashboards -Conditions $conditions
+                return $true
+            }
+            catch {
+                if ((Get-BlobErrorStatusCode -ErrorRecord $_) -ne 412) { throw }
+            }
+        }
+        return $false
     }
     catch {
         Write-Verbose ("Pipeline status write failed: {0}" -f $_.Exception.Message)
@@ -1264,6 +1305,58 @@ function Publish-ExportGeneration {
     }
 }
 
+function Register-DashboardPublicationAttempt {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '')]
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param($Lock, [string[]]$ExistingNames, [string]$WorkPath, [string]$RunId, [datetime]$StartedOnUtc)
+
+    $name = '_publication/dashboard.latest-attempt.json'
+    $path = Join-Path $WorkPath 'publication-attempt.json'
+    $conditions = @{ 'If-None-Match' = '*' }
+    if ($name -in $ExistingNames) {
+        $etag = Get-DashboardRootETag -AccountName $Lock.AccountName -StorageToken $Lock.StorageToken -BlobName $name
+        Get-BlobContent -AccountName $Lock.AccountName -StorageToken $Lock.StorageToken -Container $Script:BlobContainers.Dashboards -BlobName $name -DestinationPath $path
+        $prior = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json -DateKind String
+        if ($prior.version -ne 1 -or [string]$prior.runId -cnotmatch '^[0-9a-f]{32}$') {
+            throw 'Invalid dashboard publication ordering record.'
+        }
+        $priorStarted = ([datetimeoffset]$prior.startedOnUtc).UtcDateTime
+        if ($priorStarted -gt $StartedOnUtc -or
+            ($priorStarted -eq $StartedOnUtc -and [string]::CompareOrdinal($prior.runId, $RunId) -gt 0)) {
+            return $false
+        }
+        $conditions = @{ 'If-Match' = $etag }
+    }
+
+    Write-Utf8File -Path $path -Content (@{ version = 1; runId = $RunId; startedOnUtc = $StartedOnUtc.ToString('o') } | ConvertTo-Json -Compress)
+    Assert-DashboardPublicationLock -Lock $Lock
+    Set-BlobContent -AccountName $Lock.AccountName -StorageToken $Lock.StorageToken -Container $Script:BlobContainers.Dashboards -BlobName $name -SourcePath $path -ContentType 'application/json' -Conditions $conditions
+    return $true
+}
+
+function Write-DashboardPublicationReceipt {
+    [CmdletBinding()]
+    param($Lock, [string[]]$ExistingNames, [string]$WorkPath, [hashtable]$Receipt)
+
+    $name = '_publication/dashboard.receipts.json'
+    $path = Join-Path $WorkPath 'dashboard-receipts.json'
+    $previous = @()
+    $conditions = @{ 'If-None-Match' = '*' }
+    if ($name -in $ExistingNames) {
+        $etag = Get-DashboardRootETag -AccountName $Lock.AccountName -StorageToken $Lock.StorageToken -BlobName $name
+        Get-BlobContent -AccountName $Lock.AccountName -StorageToken $Lock.StorageToken -Container $Script:BlobContainers.Dashboards -BlobName $name -DestinationPath $path
+        $document = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json -DateKind String
+        if ($document.version -ne 1 -or $null -eq $document.receipts -or $document.receipts.Count -gt 16) { throw 'Invalid dashboard receipt history.' }
+        $previous = @($document.receipts | Where-Object { $_.runId -ne $Receipt.runId } | Select-Object -First 15)
+        $conditions = @{ 'If-Match' = $etag }
+    }
+
+    Write-Utf8File -Path $path -Content (@{ version = 1; receipts = @($Receipt) + $previous } | ConvertTo-Json -Depth 8 -Compress)
+    Assert-DashboardPublicationLock -Lock $Lock
+    Set-BlobContent -AccountName $Lock.AccountName -StorageToken $Lock.StorageToken -Container $Script:BlobContainers.Dashboards -BlobName $name -SourcePath $path -ContentType 'application/json' -Conditions $conditions
+}
+
 function Export-ToBlobStorage {
     <#
     .SYNOPSIS
@@ -1298,8 +1391,19 @@ function Export-ToBlobStorage {
 
         $ExportSnapshot = $null,
 
-        [bool]$UseBoundedPublicationMetadataReader = $true
+        [bool]$UseBoundedPublicationMetadataReader = $true,
+
+        [ValidatePattern('^[0-9a-f]{32}$')]
+        [string]$PublicationRunId,
+
+        [datetime]$PublicationStartedOnUtc,
+
+        [hashtable]$PublicationSourceHealth
     )
+
+    if ($PublicationRunId -and -not $PSBoundParameters.ContainsKey('PublicationStartedOnUtc')) {
+        throw 'Dashboard publication requires the invocation start time.'
+    }
 
     Write-Output "`nUploading results to blob storage..."
 
@@ -1336,6 +1440,7 @@ function Export-ToBlobStorage {
         $recoveryPrefix = '_publication/recovery/' + [guid]::NewGuid().ToString('N') + '/'
         $priorRoots = @{}
         $rootETags = @{}
+        $verifiedRoots = @{}
         $uploadedRoots = [System.Collections.Generic.List[string]]::new()
         $candidateRootNames = @($dashboardFiles | Where-Object { $_.BlobName -in $Script:DashboardTrackedBlobNames } | ForEach-Object { $_.BlobName })
         $publicationLock = Start-DashboardPublicationLock -AccountName $AccountName -StorageToken $StorageToken -RootNames $candidateRootNames
@@ -1404,14 +1509,41 @@ function Export-ToBlobStorage {
                 $verifiedAssetCount++
             }
             if ($verifiedAssetCount -ne $manifestAssets.Count) { throw 'Staged asset manifest count mismatch.' }
+            if ($PublicationRunId) {
+                $export = Get-ExportPublicationSnapshot -AccountName $AccountName -StorageToken $StorageToken
+                if (-not $Script:CommittedExportGeneration -or $null -eq $export.Manifest -or $export.Manifest.Generation -cne $Script:CommittedExportGeneration -or
+                    -not (Register-DashboardPublicationAttempt -Lock $publicationLock -ExistingNames $existingNames -WorkPath $backupRoot -RunId $PublicationRunId -StartedOnUtc $PublicationStartedOnUtc)) {
+                    $Script:DashboardPublicationOutcome = 'DashboardPublicationSuperseded'
+                    throw 'Dashboard publication was superseded by a newer export generation or pipeline invocation.'
+                }
+            }
             foreach ($dashboardFile in ($dashboardFiles | Where-Object { $_.BlobName -in $Script:DashboardTrackedBlobNames } | Sort-Object @{ Expression = { if ($_.BlobName -eq $Script:HostedDashboardBlobName) { 1 } else { 0 } } })) {
                 Assert-DashboardPublicationLock -Lock $publicationLock
                 $uploadedRoots.Add($dashboardFile.BlobName)
                 Set-BlobContent -AccountName $AccountName -Container $Script:BlobContainers.Dashboards -BlobName $dashboardFile.BlobName -SourcePath $dashboardFile.FullName -StorageToken $StorageToken -ContentType 'text/html' -AccessTier $Script:BlobAccessTiers.Dashboards -Conditions @{'If-Match' = $rootETags[$dashboardFile.BlobName]; 'x-ms-lease-id' = $publicationLock.LeaseId}
                 Get-BlobContent -AccountName $AccountName -Container $Script:BlobContainers.Dashboards -BlobName $dashboardFile.BlobName -DestinationPath (Join-Path $backupRoot 'verified-root') -StorageToken $StorageToken
-                if ((Get-FileSha256Hex -Path (Join-Path $backupRoot 'verified-root')) -ne (Get-FileSha256Hex -Path $dashboardFile.FullName)) { throw 'Published root hash mismatch.' }
+                $rootHash = Get-FileSha256Hex -Path $dashboardFile.FullName
+                if ((Get-FileSha256Hex -Path (Join-Path $backupRoot 'verified-root')) -ne $rootHash) { throw 'Published root hash mismatch.' }
+                $verifiedRoots[$dashboardFile.BlobName] = $rootHash
             }
             $Script:DashboardPublicationOutcome = 'DashboardPublished'
+            if ($PublicationRunId) {
+                try {
+                    $receipt = @{
+                        runId = $PublicationRunId
+                        startedOnUtc = $PublicationStartedOnUtc.ToString('o')
+                        publishedOnUtc = [datetime]::UtcNow.ToString('o')
+                        exportGeneration = $Script:CommittedExportGeneration
+                        sourceHealth = $PublicationSourceHealth
+                        rootSha256 = $verifiedRoots
+                    }
+                    Write-DashboardPublicationReceipt -Lock $publicationLock -ExistingNames $existingNames -WorkPath $backupRoot -Receipt $receipt
+                }
+                catch {
+                    $Script:DashboardPublicationOutcome = 'DashboardPublishedReceiptFailed'
+                    Write-Warning "Dashboard roots were verified but the publication receipt could not be recorded: $_"
+                }
+            }
             try {
                 foreach ($blobName in $existingNames) {
                     if (@($Script:DashboardTrackedAssetDirectories | Where-Object { $blobName.StartsWith("$_/", [System.StringComparison]::Ordinal) }).Count -eq 0) { continue }
@@ -1446,7 +1578,9 @@ function Export-ToBlobStorage {
                 }
                 catch { $rollbackErrors.Add($_.Exception) }
             }
-            $Script:DashboardPublicationOutcome = if ($rollbackErrors.Count) { 'DashboardPublicationIndeterminate' } else { 'DashboardPublicationFailedBeforeCommitOrRestored' }
+            if ($Script:DashboardPublicationOutcome -ne 'DashboardPublicationSuperseded') {
+                $Script:DashboardPublicationOutcome = if ($rollbackErrors.Count) { 'DashboardPublicationIndeterminate' } else { 'DashboardPublicationFailedBeforeCommitOrRestored' }
+            }
             if ($rollbackErrors.Count) {
                 $rollbackErrors.Insert(0, $publicationError.Exception)
                 throw [System.AggregateException]::new("DashboardPublicationIndeterminate; durable recovery retained at $recoveryPrefix", $rollbackErrors.ToArray())
@@ -2374,7 +2508,10 @@ try {
         -LegacyVulnerabilityBlobNames $legacyVulnerabilityBlobs `
         -UseGzip $useGzip `
         -ExportSnapshot $exportSnapshot `
-        -UseBoundedPublicationMetadataReader $UseBoundedPublicationMetadataReader
+        -UseBoundedPublicationMetadataReader $UseBoundedPublicationMetadataReader `
+        -PublicationRunId $Script:PipelineRunId `
+        -PublicationStartedOnUtc $Script:PipelineStartedOnUtc `
+        -PublicationSourceHealth $dataQualityMeta
 
     Set-PipelineExecutionStage -Stage 'Completed' -Message 'Pipeline completed successfully.'
     $publishedArtifactSha256 = @{}

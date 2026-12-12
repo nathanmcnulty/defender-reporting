@@ -41,7 +41,7 @@ if ($LASTEXITCODE -ne 0) { throw 'The configured jq executable could not run.' }
 $parseErrors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($RunbookSourcePath, [ref]$null, [ref]$parseErrors)
 if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
-foreach ($name in @('Export-ToBlobStorage', 'Get-DashboardBlobContentType', 'Compress-GzipFile',
+foreach ($name in @('Export-ToBlobStorage', 'Register-DashboardPublicationAttempt', 'Write-DashboardPublicationReceipt', 'Get-DashboardBlobContentType', 'Compress-GzipFile',
     'Write-PipelineExecutionStatus', 'Get-PipelineMemorySnapshot', 'Add-PipelineMemorySample', 'Get-PipelineMemorySummary', 'Resolve-PipelineExecutionHostDescriptor')) {
     $definition = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $true)
     . ([scriptblock]::Create($definition.Extent.Text))
@@ -123,6 +123,23 @@ function Publish-ExportGeneration {
     $script:ExportTransactionCalls++
     return ('a' * 32)
 }
+$script:ActiveExportGeneration = 'a' * 32
+$script:FailReceipt = $false
+function Get-ExportPublicationSnapshot {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', '', Justification = 'Publication pointer mock.')]
+    param([string]$AccountName, [string]$StorageToken)
+    return [pscustomobject]@{ Manifest = [pscustomobject]@{ Generation = $script:ActiveExportGeneration } }
+}
+function Get-PipelineStatusSnapshot {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', '', Justification = 'In-memory status snapshot.')]
+    param([string]$AccountName, [string]$StorageToken)
+    $bytes = $script:Blobs[$Script:PipelineStatusBlobName]
+    if (-not $bytes) { return @{ ETag = $null; Status = $null } }
+    return @{
+        ETag = Get-BlobHash $bytes
+        Status = [Text.Encoding]::UTF8.GetString($bytes) | ConvertFrom-Json -AsHashtable -DateKind String
+    }
+}
 function Get-BlobList {
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', '', Justification = 'Scoped mock uses the production Blob signature.')]
     param($AccountName, $Container, $StorageToken)
@@ -144,6 +161,9 @@ function Set-BlobContent {
     param($AccountName, $Container, $BlobName, $SourcePath, $StorageToken, $ContentType, $AccessTier, $Conditions = @{})
     if ($Container -ne 'dashboards') { return }
     if ($Conditions['If-None-Match'] -eq '*' -and $script:Blobs.ContainsKey($BlobName)) { throw '412 immutable blob exists' }
+    if ($BlobName -like '_publication/dashboard.*.json' -and $Conditions.ContainsKey('If-Match') -and
+        $Conditions['If-Match'] -cne (Get-BlobHash $script:Blobs[$BlobName])) { throw '412 stale publication record ETag' }
+    if ($script:FailReceipt -and $BlobName -eq '_publication/dashboard.receipts.json') { throw 'Injected receipt upload failure' }
     if ($BlobName -in $Script:DashboardTrackedBlobNames) {
         if ($Conditions['x-ms-lease-id'] -ne 'fixture-lease' -or -not $script:LockHeld) { throw '412 stale root lease' }
         if ($Conditions['If-Match'] -ne (Get-BlobHash $script:Blobs[$BlobName])) { throw '412 stale root ETag' }
@@ -435,8 +455,12 @@ try {
             $versions += [pscustomobject]@{ Root = $root; Generation = $generation }
         }
         $publish = {
-            param($Root, [bool]$ExplicitRoot = $true, [bool]$UseBoundedPublicationMetadataReader = $true)
+            param($Root, [bool]$ExplicitRoot = $true, [bool]$UseBoundedPublicationMetadataReader = $true, [string]$RunId, [datetime]$StartedOnUtc)
             $rootParameter = @{}
+            if ($RunId) {
+                $rootParameter.PublicationRunId = $RunId
+                $rootParameter.PublicationStartedOnUtc = $StartedOnUtc
+            }
             if ($ExplicitRoot) { $rootParameter.DashboardRootPath = $Root }
             # Omit the flag for the default (bounded) reader; pass false only to exercise the legacy opt-out.
             if (-not $UseBoundedPublicationMetadataReader) { $rootParameter.UseBoundedPublicationMetadataReader = $false }
@@ -616,6 +640,38 @@ try {
             Assert-True (@($script:Blobs.Keys | Where-Object { $_ -like "*/generations/$($versions[1].Generation)/*" }).Count -eq 8) 'Previous complete generation was not retained.'
         }
         foreach ($reference in $untouchedReferences) { Assert-True ($script:Blobs.ContainsKey($reference)) 'Untouched compressed root PDF or conservative legacy dependency was pruned.' }
+        # The embedded fixture has no generation-specific assets, so give the competing roots distinct bytes.
+        Add-Content -LiteralPath (Join-Path $versions[1].Root $rootName) -Value '<!-- alternate publication fixture -->'
+        # Replay an older candidate against both a changed export generation and the same one.
+        $script:Blobs = $prior.Clone()
+        $started = [datetime]'2026-08-02T00:00:00Z'
+        & $publish $versions[2].Root $true $true ('3' * 32) $started
+        Assert-True ($Script:DashboardPublicationOutcome -eq 'DashboardPublished') 'Qualified publication did not succeed.'
+        $recordName = '_publication/dashboard.receipts.json'
+        $record = [Text.Encoding]::UTF8.GetString($script:Blobs[$recordName]) | ConvertFrom-Json
+        Assert-True ($record.receipts.Count -eq 1 -and $record.receipts[0].runId -ceq ('3' * 32)) 'Successful run did not get a durable receipt.'
+        $expectedRoot = Get-BlobHash $script:Blobs[$rootName]
+        Assert-True ($record.receipts[0].rootSha256.$rootName -eq $expectedRoot) 'Receipt does not identify verified roots.'
+        foreach ($activeGeneration in ('b' * 32), ('a' * 32)) {
+            $script:ActiveExportGeneration = $activeGeneration
+            $script:Uploads.Clear()
+            $failed = $false
+            try { & $publish $versions[1].Root $true $true ('2' * 32) $started.AddDays(-1) }
+            catch { $failed = $_.Exception.Message -like '*superseded*' }
+            Assert-True ($failed -and $Script:DashboardPublicationOutcome -eq 'DashboardPublicationSuperseded') 'Older writer was not fenced.'
+            Assert-True (@($script:Uploads | Where-Object { $_ -in $Script:DashboardTrackedBlobNames }).Count -eq 0) 'Older writer attempted to upload a root.'
+            Assert-True ((Get-BlobHash $script:Blobs[$rootName]) -ceq $expectedRoot) 'Older writer changed the committed root.'
+            # Rewind staged assets to reproduce each race independently.
+            $script:Blobs = $script:Blobs.Clone()
+            foreach ($name in @($script:Blobs.Keys | Where-Object { $_ -like "*/generations/$($versions[1].Generation)/*" })) {
+                $script:Blobs.Remove($name)
+            }
+        }
+        $script:FailReceipt = $true
+        & $publish $versions[1].Root $true $true ('4' * 32) $started.AddDays(1)
+        $script:FailReceipt = $false
+        Assert-True ($Script:DashboardPublicationOutcome -eq 'DashboardPublishedReceiptFailed') 'Receipt failure was mislabeled.'
+        Assert-True ((Get-BlobHash $script:Blobs[$rootName]) -ne $expectedRoot) 'Receipt failure restored the prior verified root.'
         # Exercise the production status writer against the existing latest path.
         foreach ($statement in $ast.EndBlock.Statements) {
             if ($statement -is [System.Management.Automation.Language.AssignmentStatementAst] -and $statement.Left.Extent.Text -like '$Script:Pipeline*') {
@@ -636,6 +692,10 @@ try {
             Assert-True ($status.version -eq 2 -and $status.runId -ceq $Script:PipelineRunId -and $status.automationJobId -ceq 'runtime-id') 'Latest status identity changed.'
             Assert-True ($status.exportGeneration -ceq ('a' * 32) -and $status.publicationOutcome -ceq $Script:DashboardPublicationOutcome) 'Terminal status lost a committed generation or dashboard outcome.'
         }
+        $newerStatus = Get-BlobHash $script:Blobs[$Script:PipelineStatusBlobName]
+        $Script:PipelineStartedOnUtc = $Script:PipelineStartedOnUtc.AddMinutes(-1)
+        Assert-True (Write-PipelineExecutionStatus -AccountName fixture -StorageToken fixture -Status 'failed') 'Superseded status was not handled.'
+        Assert-True ((Get-BlobHash $script:Blobs[$Script:PipelineStatusBlobName]) -ceq $newerStatus) 'Older status replaced the latest run.'
         foreach ($finalStatusUploaded in @($true, $false)) {
             $Script:DashboardPublicationOutcome = 'DashboardPublished'
             $failed = $false

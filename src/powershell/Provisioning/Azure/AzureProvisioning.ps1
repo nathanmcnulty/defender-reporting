@@ -115,6 +115,239 @@ function Test-AzurePublishedDashboardEvidence {
     }
 }
 
+function Get-AzureDashboardRefreshHealth {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][ValidatePattern('^[a-z0-9]{3,24}$')][string]$AccountName,
+        [Parameter(Mandatory)][ValidateSet('SelfContained','Hosted','Dual')][string]$DashboardDeliveryMode,
+        [ValidateRange(1, 8760)][int]$MaximumRefreshAgeHours = 30,
+        [ValidateRange(1, 8760)][int]$MaximumSourceAgeHours = 48,
+        [string]$ServedDashboardPath,
+        [string]$ExpectedExecutionHost,
+        [hashtable]$Schedule
+    )
+
+    $issues = [System.Collections.Generic.List[string]]::new()
+    $headers = Get-StorageBlobRestHeaderSet
+    $endpoint = "https://$AccountName.blob.core.windows.net"
+    $readRecord = {
+        param([string]$Path)
+        $response = Invoke-WebRequest -Uri "$endpoint/$Path" -Headers $headers -SkipHttpErrorCheck -ErrorAction Stop
+        if ($response.StatusCode -eq 404) { return $null }
+        if ($response.StatusCode -ne 200) { throw "Could not read publication metadata '$Path' (HTTP $($response.StatusCode))." }
+        $response.Content | ConvertFrom-Json -AsHashtable -Depth 24 -DateKind String
+    }
+
+    $history = & $readRecord 'dashboards/_publication/dashboard.receipts.json'
+    $status = & $readRecord 'dashboards/_diagnostics/ExportAndGenerate.status.json'
+    $export = & $readRecord 'exports/_publication/exports.current.json'
+    $attempt = & $readRecord 'dashboards/_publication/dashboard.latest-attempt.json'
+    $roots = @('VulnerabilityDashboard.html')
+    if ($DashboardDeliveryMode -eq 'Dual') { $roots += 'VulnerabilityDashboard.Hosted.html' }
+    $rootHashes = @{}
+    foreach ($root in $roots) {
+        $response = Invoke-WebRequest -Uri "$endpoint/dashboards/$root" -Method Head -Headers $headers -SkipHttpErrorCheck -ErrorAction Stop
+        if ($response.StatusCode -notin 200, 404) { throw "Could not inspect dashboard root '$root' (HTTP $($response.StatusCode))." }
+        $hash = [string]($response.Headers['x-ms-meta-sha256'] | Select-Object -First 1)
+        if ($response.StatusCode -eq 200 -and $hash -cmatch '^[0-9a-f]{64}$') { $rootHashes[$root] = $hash }
+        else { $issues.Add("Missing verified digest for $root.") }
+    }
+
+    $latest = $null
+    if ($null -ne $history) {
+        if ($history.version -ne 1 -or $history.receipts -isnot [array] -or $history.receipts.Count -gt 16) { throw 'Invalid dashboard receipt history.' }
+        if ($history.receipts.Count -gt 0) { $latest = $history.receipts[0] }
+    }
+    $now = [datetimeoffset]::UtcNow
+    $sourceDate = $null
+    if ($null -eq $latest) { $issues.Add('No dashboard publication receipt is available.') }
+    else {
+        foreach ($root in $roots) {
+            if (-not $latest.rootSha256 -or -not $rootHashes.ContainsKey($root) -or $latest.rootSha256[$root] -cne $rootHashes[$root]) {
+                $issues.Add("Current $root differs from the latest verified publication.")
+            }
+        }
+        if ($latest.publishedOnUtc -and [datetimeoffset]$latest.publishedOnUtc -lt $now.AddHours(-$MaximumRefreshAgeHours)) {
+            $issues.Add('The most recent verified dashboard exceeded the refresh interval.')
+        }
+        if ($null -eq $export -or $latest.exportGeneration -cne $export.generation) {
+            $issues.Add('The current export generation differs from the dashboard receipt.')
+        }
+        if ($null -ne $attempt -and $attempt.runId -cne $latest.runId) {
+            $issues.Add('The most recent dashboard publication attempt has no matching verified receipt.')
+        }
+        $sourceDate = if ($latest.sourceHealth) { $latest.sourceHealth.vulnerabilitySnapshotDate }
+        if ($sourceDate -cnotmatch '^\d{4}-\d{2}-\d{2}$') { $issues.Add('The vulnerability snapshot date is unknown.') }
+        elseif ([datetimeoffset]($sourceDate + 'T00:00:00Z') -lt $now.AddHours(-$MaximumSourceAgeHours)) {
+            $issues.Add('The vulnerability snapshot exceeded the source age threshold.')
+        }
+    }
+
+    $outcome = if ($status) { $status['publicationOutcome'] }
+    if ($null -eq $status) { $issues.Add('Latest pipeline execution status is missing.') }
+    elseif ($status.status -ne 'succeeded' -or $outcome -ne 'DashboardPublished') {
+        $issues.Add("Latest execution outcome is $($status.status) / $outcome.")
+    }
+    elseif ($null -ne $latest -and $status.runId -cne $latest.runId) {
+        $issues.Add('Latest execution status did not confirm the most recent dashboard receipt.')
+    }
+    if ($ExpectedExecutionHost -and $status -and $status.executionHost -ne $ExpectedExecutionHost) {
+        $issues.Add('Latest execution used a different publisher than expected.')
+    }
+    if ($Schedule -and -not $Schedule.Ready) { $issues.Add($Schedule.Message) }
+
+    $serving = 'Not checked'
+    if ($ServedDashboardPath) {
+        $servedRoot = $roots[-1]
+        $servedHash = (Get-FileHash -LiteralPath $ServedDashboardPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($rootHashes[$servedRoot] -ceq $servedHash) { $serving = 'Matches published root' }
+        else {
+            $serving = 'Stale or different'
+            $issues.Add('The served dashboard differs from the published root.')
+        }
+    }
+
+    [pscustomobject]@{
+        Healthy = $issues.Count -eq 0
+        Issues = $issues.ToArray()
+        LatestRunId = if ($status) { $status.runId }
+        LatestStatus = if ($status) { $status.status }
+        LatestOutcome = $outcome
+        VerifiedRunId = if ($latest) { $latest.runId }
+        VerifiedOnUtc = if ($latest) { $latest.publishedOnUtc }
+        ExportGeneration = if ($export) { $export.generation }
+        DashboardExportGeneration = if ($latest) { $latest.exportGeneration }
+        VulnerabilitySnapshotDate = $sourceDate
+        RootSha256 = $rootHashes
+        Schedule = $Schedule
+        Serving = $serving
+    }
+}
+
+function Get-AzureDashboardPublisherSchedule {
+    [CmdletBinding()]
+    [OutputType([hashtable])]
+    param(
+        [Parameter(Mandatory)][string]$SubscriptionId,
+        [Parameter(Mandatory)][string]$ResourceGroupName,
+        [Parameter(Mandatory)][ValidateSet('AutomationAccount','FunctionApp')][string]$ComputeType,
+        [Parameter(Mandatory)][string]$ComputeName,
+        [Parameter(Mandatory)][string]$AccountName
+    )
+
+    $base = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroupName/providers"
+    if ($ComputeType -eq 'FunctionApp') {
+        $api = '?api-version=2024-04-01'
+        $site = "$base/Microsoft.Web/sites/$ComputeName"
+        $app = Invoke-ArmApi -Path "$site$api" -Method GET -Description 'Read Function App state'
+        $functions = Invoke-ArmApi -Path "$site/functions$api" -Method GET -Description 'Read Function App timer'
+        $ready = Test-AzureDashboardFunctionTimer -State $app.properties.state -Functions $functions.value -ExpectedDisabled $false
+        return @{ Ready = $ready; Message = if ($ready) { 'ExportAndGenerate timer active.' } else { 'The expected Function timer is not registered and enabled.' } }
+    }
+
+    $api = '?api-version=2023-11-01'
+    $account = "$base/Microsoft.Automation/automationAccounts/$ComputeName"
+    $scheduleName = 'DashboardPipeline-Daily'
+    $schedule = Invoke-ArmApi -Path "$account/schedules/$scheduleName$api" -Method GET -Description 'Read daily schedule'
+    $links = Invoke-ArmApi -Path "$account/jobSchedules$api" -Method GET -Description 'Read runbook schedule links'
+    $matching = @($links.value | Where-Object {
+        $_.properties.schedule.name -eq $scheduleName -and $_.properties.runbook.name -eq 'Invoke-DashboardPipeline' -and
+            $_.properties.parameters.StorageAccountName -eq $AccountName
+    })
+    $ready = $schedule.properties.isEnabled -and $matching.Count -eq 1
+    return @{
+        Ready = $ready
+        NextRun = $schedule.properties.nextRun
+        Message = if ($ready) { 'Daily schedule enabled and linked.' } else { 'The daily schedule is disabled or its runbook and storage link is missing or ambiguous.' }
+    }
+}
+
+function Assert-AzureDashboardPublisherCutover {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$SubscriptionPath,
+        [Parameter(Mandatory)][string]$ResourceGroupName,
+        [Parameter(Mandatory)][ValidateSet('AutomationAccount','FunctionApp')][string]$ComputeType,
+        [Parameter(Mandatory)][string]$AutomationAccountName,
+        [Parameter(Mandatory)][string]$FunctionAppName
+    )
+
+    $base = "$SubscriptionPath/resourceGroups/$ResourceGroupName/providers"
+    if ($ComputeType -eq 'FunctionApp') {
+        $automation = "$base/Microsoft.Automation/automationAccounts/$AutomationAccountName"
+        $api = '?api-version=2023-11-01'
+        $next = "$automation/jobSchedules$api"
+        while ($next) {
+            $links = Invoke-ArmApi -Path $next -Method GET -Description 'Check previous Automation schedule links'
+            foreach ($link in $links.value) {
+                if ($link.properties.runbook.name -ne 'Invoke-DashboardPipeline') { continue }
+                $name = [uri]::EscapeDataString($link.properties.schedule.name)
+                $schedule = Invoke-ArmApi -Path "$automation/schedules/$name$api" -Method GET -Description 'Check previous Automation schedule state'
+                if ($schedule.properties.isEnabled) {
+                    throw "Disable Automation schedule '$name' and let active jobs finish before enabling the Function timer."
+                }
+            }
+            $next = if ($links.PSObject.Properties['nextLink']) { $links.nextLink }
+        }
+    }
+    else {
+        $site = "$base/Microsoft.Web/sites/$FunctionAppName"
+        $settings = Invoke-ArmApi -Path "$site/config/appsettings/list?api-version=2024-04-01" -Method POST -Description 'Check previous Function timer settings'
+        $disabled = $settings.properties.PSObject.Properties['AzureWebJobs.ExportAndGenerate.Disabled']
+        if ($null -eq $disabled -or [string]$disabled.Value -notin 'true','1') {
+            throw "Disable ExportAndGenerate on Function App '$FunctionAppName' and let active runs finish before enabling the Automation schedule."
+        }
+    }
+}
+
+function Get-AzureDashboardRetentionInventory {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][ValidatePattern('^[a-z0-9]{3,24}$')][string]$AccountName)
+
+    $headers = Get-StorageBlobRestHeaderSet
+    $base = "https://$AccountName.blob.core.windows.net"
+    $response = Invoke-WebRequest -Uri "$base/exports/_publication/exports.current.json" -Headers $headers -SkipHttpErrorCheck -ErrorAction Stop
+    if ($response.StatusCode -notin 200,404) { throw "Could not read the export pointer (HTTP $($response.StatusCode))." }
+    $manifest = if ($response.StatusCode -eq 200) { $response.Content | ConvertFrom-Json -AsHashtable }
+    $current = if ($manifest) { $manifest['generation'] }
+    if ($manifest -and $current -cnotmatch '^[0-9a-f]{32}$') { throw 'The export pointer does not identify a valid generation.' }
+
+    $groups = @{}
+    foreach ($prefix in '_generations/', '_publication/recovery/', 'VulnerabilityDashboard.assets/generations/', 'VulnerabilityDashboard.Hosted.assets/generations/') {
+        $container = if ($prefix -eq '_generations/') { 'exports' } else { 'dashboards' }
+        $marker = ''
+        do {
+            $uri = "$base/${container}?restype=container&comp=list&prefix=$([uri]::EscapeDataString($prefix))&marker=$([uri]::EscapeDataString($marker))"
+            [xml]$page = (Invoke-WebRequest -Uri $uri -Headers $headers -ErrorAction Stop).Content
+            foreach ($blob in $page.SelectNodes('/EnumerationResults/Blobs/Blob')) {
+                $name = $blob.SelectSingleNode('Name').InnerText
+                $separator = $name.IndexOf('/', $prefix.Length)
+                if ($separator -lt 0) { continue }
+                $generation = $name.Substring($prefix.Length, $separator - $prefix.Length)
+                if ($generation -cnotmatch '^[0-9a-f]{32}$') { continue }
+                $key = "$container/$prefix$generation"
+                if (-not $groups.ContainsKey($key)) {
+                    $groups[$key] = [pscustomobject]@{
+                        Container = $container
+                        Prefix = "$prefix$generation/"
+                        BlobCount = 0
+                        Bytes = [long]0
+                        LatestModifiedUtc = [datetimeoffset]::MinValue
+                        Disposition = if ($container -eq 'exports' -and $generation -ceq $current) { 'Active export' } else { 'Review references before removal' }
+                    }
+                }
+                $group = $groups[$key]
+                $group.BlobCount++
+                $group.Bytes += [long]$blob.SelectSingleNode('Properties/Content-Length').InnerText
+                $modified = [datetimeoffset]::Parse($blob.SelectSingleNode('Properties/Last-Modified').InnerText, [cultureinfo]::InvariantCulture)
+                if ($modified -gt $group.LatestModifiedUtc) { $group.LatestModifiedUtc = $modified }
+            }
+            $marker = [string]$page.SelectSingleNode('/EnumerationResults/NextMarker').InnerText
+        } while ($marker)
+    }
+    $groups.Values | Sort-Object Container, Prefix
+}
+
 function Resolve-AzureValidationExpectedRowCount {
     [CmdletBinding()]
     [OutputType([int])]
