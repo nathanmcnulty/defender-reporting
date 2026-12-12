@@ -87,6 +87,7 @@ $sharedHelperRegressionTests = @(
     @{ Name = 'Test-PublishVulnerabilityHistoryStoreAllowsExplicitDownloadedLegacyFilesAfterCutoff'; SuccessMessage = 'Explicit vulnerability snapshot import cutoff checks passed.' }
     @{ Name = 'Test-BulkSnapshotImportSmoke'; SuccessMessage = 'Bulk snapshot import smoke checks passed.' }
     @{ Name = 'Test-BulkSnapshotImportSingleSnapshot'; SuccessMessage = 'Single-snapshot vulnerability import checks passed.' }
+    @{ Name = 'Test-BulkSnapshotSelectedCleanup'; SuccessMessage = 'Selected multipart snapshot cleanup and retry checks passed.' }
     @{ Name = 'Test-BulkSnapshotImportMultipartSnapshot'; SuccessMessage = 'Multipart vulnerability import checks passed.' }
     @{ Name = 'Test-BulkSnapshotImportMergesIntoExistingCanonicalStore'; SuccessMessage = 'Existing-store vulnerability merge checks passed.' }
     @{ Name = 'Test-HttpRetryDelayHelperBehavior'; SuccessMessage = 'Retry delay helper checks passed.' }

@@ -818,6 +818,46 @@ function Test-BulkSnapshotImportSingleSnapshot {
     }
 }
 
+function Test-BulkSnapshotSelectedCleanup {
+    $root = Join-Path ([IO.Path]::GetTempPath()) ('selected-snapshots-' + [guid]::NewGuid().ToString('N'))
+    [void][IO.Directory]::CreateDirectory($root)
+    try {
+        $selected = @()
+        foreach ($part in 0..3) {
+            $date = if ($part -eq 3) { '2026-05-02' } else { '2026-05-01' }
+            $path = Join-Path $root "VulnExport_1_${date}_part_$part.json"
+            $row = Get-TestVulnRow -Id "selected-$part" -CveId "CVE-2026-000$part" -SnapshotDate $date -Version '1'
+            [IO.File]::WriteAllText($path, ($row | ConvertTo-Json -Depth 8 -Compress))
+            if ($part -lt 2) { $selected += $path }
+        }
+        $pins = @(Get-VulnLegacySnapshotFile -BasePath $root | Get-FileHash)
+        $failed = $false
+        try {
+            & {
+                function Publish-StoreFilesTransactional { throw 'injected raw publish failure' }
+                Publish-VulnStoreFromBulkSnapshot -BasePath $root -SnapshotFilePaths $selected -RemoveSnapshotFiles
+            }
+        }
+        catch { $failed = $_.Exception.Message -like '*injected raw publish failure*' }
+        Assert-True $failed 'Expected publication failure before cleanup.'
+        foreach ($pin in $pins) {
+            Assert-True ((Get-FileHash -LiteralPath $pin.Path).Hash -eq $pin.Hash) 'Failed import changed an input.'
+        }
+
+        $result = Publish-VulnStoreFromBulkSnapshot -BasePath $root -SnapshotFilePaths $selected -RemoveSnapshotFiles
+        Assert-True ($result.CurrentRows -eq 2 -and $result.DownloadedFiles -eq 2) 'Expected both selected parts on retry.'
+        foreach ($pin in $pins) {
+            if ($pin.Path -in $selected) {
+                Assert-True (-not (Test-Path -LiteralPath $pin.Path)) 'Selected input survived successful cleanup.'
+            }
+            else {
+                Assert-True ((Get-FileHash -LiteralPath $pin.Path).Hash -eq $pin.Hash) 'Unselected snapshot changed.'
+            }
+        }
+    }
+    finally { Remove-Item -LiteralPath $root -Recurse -Force }
+}
+
 function Test-BulkSnapshotImportMultipartSnapshot {
     [CmdletBinding()]
     param()
