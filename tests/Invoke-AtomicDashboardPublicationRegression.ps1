@@ -70,7 +70,7 @@ foreach ($branch in $readerBranches) {
     if ($branch.Clauses[0].Item2.Extent.Text -notlike '*Get-DashboardReferenceHtmlFromPath -Path*' -or $branch.ElseClause.Extent.Text -notlike '*Get-Content -LiteralPath* -Raw*') { throw 'Metadata reader branch must keep the bounded reader with a legacy whole-HTML opt-out.' }
 }
 $publisherCalls = @($ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq 'Export-ToBlobStorage' }, $true))
-if ($publisherCalls.Count -ne 3 -or @($publisherCalls | Where-Object { $_.Extent.Text -notlike '*-UseBoundedPublicationMetadataReader $UseBoundedPublicationMetadataReader*' }).Count) { throw 'Pipeline export calls must forward the reader flag.' }
+if ($publisherCalls.Count -ne 1 -or @($publisherCalls | Where-Object { $_.Extent.Text -notlike '*-UseBoundedPublicationMetadataReader $UseBoundedPublicationMetadataReader*' }).Count) { throw 'Pipeline export calls must forward the reader flag.' }
 $Script:BlobContainers = @{ Exports = 'exports'; Dashboards = 'dashboards' }
 $Script:BlobAccessTiers = @{ Exports = 'Hot'; Dashboards = 'Hot' }
 $Script:DashboardBlobName = 'VulnerabilityDashboard.html'

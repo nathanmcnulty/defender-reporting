@@ -13,7 +13,13 @@ An invalid pointer, missing member or mismatched hash stops the run; it never
 combines generation files with the older root layout. A reader already holding
 the previous pointer can finish while a newer generation is being published.
 
-Publication uploads new generation files with create-only conditions and verifies
+When the complete stored inventory matches the input generation by exact
+name, length and SHA-256, the publisher verifies the existing remote members
+again and rereads the pointer. An unchanged ETag and generation allow reuse
+without member or pointer writes. A stale pointer or failed verification stops
+publication. The dashboard transaction still runs on a successful replay.
+
+For changed inventories, publication uploads new generation files with create-only conditions and verifies
 their stored bytes before committing the pointer. Pointer replacement uses the
 ETag captured before the run read its inputs. If a concurrent publisher advances
 the pointer before this export commit, the stale run stops before reaching

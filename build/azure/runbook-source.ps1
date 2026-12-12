@@ -44,7 +44,7 @@
 
 .PARAMETER Export
     Export target for the generated dashboard. Default: BlobStorage
-    Options: BlobStorage, SharePoint, StaticWebApp
+    Only BlobStorage is supported. Other destinations fail before processing.
 
 .NOTES
     Author: Nathan McNulty
@@ -83,7 +83,7 @@ param(
     [bool]$UseCompiledNormalization = $true,
 
     [Parameter(Mandatory = $false)]
-    [ValidateSet('BlobStorage', 'SharePoint', 'StaticWebApp')]
+    [ValidateSet('BlobStorage')]
     [string]$Export = 'BlobStorage'
 )
 
@@ -186,6 +186,7 @@ $Script:PipelineControlBlobName = '_diagnostics/ExportAndGenerate.control.json'
 $Script:PipelineStatusBlobName = '_diagnostics/ExportAndGenerate.status.json'
 $Script:PipelineRunId = [guid]::NewGuid().ToString('N')
 $Script:DashboardPublicationOutcome = 'NotAttempted'
+$Script:CommittedExportGeneration = $null
 $Script:PipelineStartedOnUtc = [datetime]::UtcNow
 $Script:PipelineArchitectureVersion = 'monolithic-v1'
 $Script:PipelineArchitectureTrack = 'stage0-observability'
@@ -483,6 +484,8 @@ function Write-PipelineExecutionStatus {
         }
 
         if ($Status -ne 'running') {
+            $statusDocument.exportGeneration = $Script:CommittedExportGeneration
+            $statusDocument.publicationOutcome = $Script:DashboardPublicationOutcome
             $statusDocument.completedOnUtc = ([datetime]::UtcNow).ToString('o')
         }
 
@@ -1146,15 +1149,16 @@ function Get-ExportPublicationSnapshot {
 
 function Receive-ExportGeneration {
     [CmdletBinding()]
-    param([string]$AccountName, [string]$StorageToken, [Parameter(Mandatory)]$Snapshot, [string]$DestinationPath)
+    param([string]$AccountName, [string]$StorageToken, [Parameter(Mandatory)]$Snapshot, [string]$DestinationPath, [switch]$VerifyOnly)
 
     Assert-ExportGenerationManifest -Manifest $Snapshot.Manifest
     foreach ($file in $Snapshot.Manifest.Files) {
-        $path = Join-Path $DestinationPath $file.Name
+        $path = if ($VerifyOnly) { Join-Path $DestinationPath verify-replay } else { Join-Path $DestinationPath $file.Name }
         Get-BlobContent -AccountName $AccountName -Container $Script:BlobContainers.Exports -BlobName $file.BlobName -DestinationPath $path -StorageToken $StorageToken
         if ((Get-Item -LiteralPath $path).Length -ne $file.Length -or (Get-FileSha256Hex -Path $path) -cne $file.Sha256) {
             throw 'Export generation verification failed; no legacy fallback is permitted.'
         }
+        if ($VerifyOnly) { Remove-Item -LiteralPath $path -Force }
     }
 }
 
@@ -1168,6 +1172,13 @@ function Publish-ExportGeneration {
     try {
         $files = [System.Collections.Generic.List[object]]::new()
         $names = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        $sources = @{}
+        $previous = [System.Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+        if ($null -ne $Snapshot.Manifest) {
+            Assert-ExportGenerationManifest -Manifest $Snapshot.Manifest
+            foreach ($member in $Snapshot.Manifest.Files) { $previous.Add($member.Name, $member) }
+        }
+        $identical = $previous.Count -gt 0
         foreach ($name in @(Get-ExportTransferArtifactNames -BasePath $ExportsPath)) {
             $sourcePath = Join-Path $ExportsPath $name
             $storedName = $name
@@ -1186,7 +1197,26 @@ function Publish-ExportGeneration {
                 Sha256 = Get-FileSha256Hex -Path $sourcePath
                 Length = (Get-Item -LiteralPath $sourcePath).Length
             }
-            $contentType = if ($storedName -like '*.gz') { 'application/gzip' } else { 'application/json' }
+            $files.Add($file)
+            $sources[$storedName] = $sourcePath
+            if (-not $previous.ContainsKey($storedName) -or $previous[$storedName].Length -ne $file.Length -or $previous[$storedName].Sha256 -cne $file.Sha256) {
+                $identical = $false
+            }
+        }
+        if ($files.Count -eq 0) { throw 'Cannot publish an empty export generation.' }
+        if ($identical -and $files.Count -eq $previous.Count) {
+            # Verify stored bytes one member at a time. The final pointer read
+            # is the no-write equivalent of the changed generation's CAS.
+            Receive-ExportGeneration -AccountName $AccountName -StorageToken $StorageToken -Snapshot $Snapshot -DestinationPath $scratch -VerifyOnly
+            $current = Get-ExportPublicationSnapshot -AccountName $AccountName -StorageToken $StorageToken
+            if ($null -eq $current.Manifest -or $current.ETag -cne $Snapshot.ETag -or $current.Manifest.Generation -cne $Snapshot.Manifest.Generation) {
+                throw 'Export generation changed during replay.'
+            }
+            return $Snapshot.Manifest.Generation
+        }
+        foreach ($file in $files) {
+            $sourcePath = $sources[$file.Name]
+            $contentType = if ($file.Name -like '*.gz') { 'application/gzip' } else { 'application/json' }
             try {
                 Set-BlobContent -AccountName $AccountName -Container $Script:BlobContainers.Exports -BlobName $file.BlobName -SourcePath $sourcePath -StorageToken $StorageToken -ContentType $contentType -AccessTier $Script:BlobAccessTiers.Exports -Conditions @{ 'If-None-Match' = '*' }
             }
@@ -1205,11 +1235,8 @@ function Publish-ExportGeneration {
             $check = Join-Path $scratch 'verify-upload'
             Get-BlobContent -AccountName $AccountName -Container $Script:BlobContainers.Exports -BlobName $file.BlobName -DestinationPath $check -StorageToken $StorageToken
             if ((Get-Item -LiteralPath $check).Length -ne $file.Length -or (Get-FileSha256Hex -Path $check) -cne $file.Sha256) { throw 'Export upload verification failed.' }
-            $files.Add($file)
             Remove-Item -LiteralPath $check -Force
-            if ($sourcePath -cne (Join-Path $ExportsPath $name)) { Remove-Item -LiteralPath $sourcePath -Force }
         }
-        if ($files.Count -eq 0) { throw 'Cannot publish an empty export generation.' }
         $manifest = [pscustomobject]@{ Version = 1; Generation = $generation; Files = $files.ToArray() }
         Assert-ExportGenerationManifest -Manifest $manifest
         $manifestPath = Join-Path $scratch 'manifest.json'
@@ -1228,6 +1255,7 @@ function Publish-ExportGeneration {
             }
             catch { throw $publicationError }
         }
+        return $generation
         # Old generations and legacy canonical files deliberately remain intact:
         # a reader holding an older snapshot must be able to finish safely.
     }
@@ -1281,7 +1309,7 @@ function Export-ToBlobStorage {
         if ($null -eq $ExportSnapshot) {
             throw 'Export publication requires the snapshot captured before reading export inputs.'
         }
-        Publish-ExportGeneration -AccountName $AccountName -StorageToken $StorageToken -ExportsPath $ExportsPath -Snapshot $ExportSnapshot -UseGzip $UseGzip
+        $Script:CommittedExportGeneration = Publish-ExportGeneration -AccountName $AccountName -StorageToken $StorageToken -ExportsPath $ExportsPath -Snapshot $ExportSnapshot -UseGzip $UseGzip
     }
 
     # Upload dashboard output bundle
@@ -1432,38 +1460,6 @@ function Export-ToBlobStorage {
 
         Write-Output "  Dashboard uploaded to '$($Script:BlobContainers.Dashboards)/$($Script:DashboardBlobName)'"
     }
-}
-
-function Export-ToSharePoint {
-    <#
-    .SYNOPSIS
-        Uploads dashboard to SharePoint Online. (Not yet implemented)
-    #>
-    [CmdletBinding()]
-    param(
-        [string]$DashboardPath
-    )
-
-    Write-Warning "SharePoint export is not yet implemented."
-    Write-Output "  To implement: Upload via Microsoft Graph API using Sites.ReadWrite.All permission."
-    Write-Output "  The Managed Identity would need the Sites.ReadWrite.All app role on the Microsoft Graph SP."
-    $null = $DashboardPath
-}
-
-function Export-ToStaticWebApp {
-    <#
-    .SYNOPSIS
-        Deploys dashboard to Azure Static Web Apps. (Not yet implemented)
-    #>
-    [CmdletBinding()]
-    param(
-        [string]$DashboardPath
-    )
-
-    Write-Warning "Static Web App export is not yet implemented."
-    Write-Output "  To implement: Use the SWA CLI (swa deploy) with a deployment token."
-    Write-Output "  Note: Azure Automation sandboxes do not have Node.js; consider a Hybrid Runbook Worker."
-    $null = $DashboardPath
 }
 
 # =============================================================================
@@ -2354,53 +2350,18 @@ try {
     [void](Write-PipelineExecutionStatus -AccountName $StorageAccountName -StorageToken $storageToken -Status 'running')
     Write-Output "`n--- Stage E: Export ($Export) ---"
 
-    switch ($Export) {
-        'BlobStorage' {
-            Export-ToBlobStorage `
-                -AccountName $StorageAccountName `
-                -StorageToken $storageToken `
-                -ExportsPath $tempExports `
-                -DashboardPath $dashboardStatusOutputPath `
-                -DashboardRootPath $tempDashboards `
-                -LegacyMachineBlobNames $legacyMachineBlobs `
-                -LegacyAdvancedHuntingBlobNames $legacyAdvancedHuntingBlobs `
-                -LegacyVulnerabilityBlobNames $legacyVulnerabilityBlobs `
-                -UseGzip $useGzip `
-                -ExportSnapshot $exportSnapshot `
-                -UseBoundedPublicationMetadataReader $UseBoundedPublicationMetadataReader
-        }
-        'SharePoint' {
-            # Still upload to blob as primary, then also to SharePoint
-            Export-ToBlobStorage `
-                -AccountName $StorageAccountName `
-                -StorageToken $storageToken `
-                -ExportsPath $tempExports `
-                -DashboardPath $dashboardStatusOutputPath `
-                -DashboardRootPath $tempDashboards `
-                -LegacyMachineBlobNames $legacyMachineBlobs `
-                -LegacyAdvancedHuntingBlobNames $legacyAdvancedHuntingBlobs `
-                -LegacyVulnerabilityBlobNames $legacyVulnerabilityBlobs `
-                -UseGzip $useGzip `
-                -ExportSnapshot $exportSnapshot `
-                -UseBoundedPublicationMetadataReader $UseBoundedPublicationMetadataReader
-            Export-ToSharePoint -DashboardPath $dashboardStatusOutputPath
-        }
-        'StaticWebApp' {
-            Export-ToBlobStorage `
-                -AccountName $StorageAccountName `
-                -StorageToken $storageToken `
-                -ExportsPath $tempExports `
-                -DashboardPath $dashboardStatusOutputPath `
-                -DashboardRootPath $tempDashboards `
-                -LegacyMachineBlobNames $legacyMachineBlobs `
-                -LegacyAdvancedHuntingBlobNames $legacyAdvancedHuntingBlobs `
-                -LegacyVulnerabilityBlobNames $legacyVulnerabilityBlobs `
-                -UseGzip $useGzip `
-                -ExportSnapshot $exportSnapshot `
-                -UseBoundedPublicationMetadataReader $UseBoundedPublicationMetadataReader
-            Export-ToStaticWebApp -DashboardPath $dashboardStatusOutputPath
-        }
-    }
+    Export-ToBlobStorage `
+        -AccountName $StorageAccountName `
+        -StorageToken $storageToken `
+        -ExportsPath $tempExports `
+        -DashboardPath $dashboardStatusOutputPath `
+        -DashboardRootPath $tempDashboards `
+        -LegacyMachineBlobNames $legacyMachineBlobs `
+        -LegacyAdvancedHuntingBlobNames $legacyAdvancedHuntingBlobs `
+        -LegacyVulnerabilityBlobNames $legacyVulnerabilityBlobs `
+        -UseGzip $useGzip `
+        -ExportSnapshot $exportSnapshot `
+        -UseBoundedPublicationMetadataReader $UseBoundedPublicationMetadataReader
 
     Set-PipelineExecutionStage -Stage 'Completed' -Message 'Pipeline completed successfully.'
     $publishedArtifactSha256 = @{}
