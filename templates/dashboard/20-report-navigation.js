@@ -2,6 +2,8 @@
 // EVENT HANDLERS
 // =============================================================================
 
+let reportSwitchGeneration = 0;
+
 /**
  * Handle report view change from toolbar report controls.
  */
@@ -13,45 +15,41 @@ async function handleReportChange() {
     }
 
     const selectedReport = selector.value;
+    const generation = ++reportSwitchGeneration;
+    const isCurrent = () => generation === reportSwitchGeneration && selector.value === selectedReport && !pdfExportInProgress;
     if (reportRequiresChartRuntime(selectedReport) && typeof Chart === 'undefined') {
         const loadStatusMessage = `Loading chart runtime for ${REPORT_LABELS[selectedReport] || 'report'}...`;
         setDashboardStatus(loadStatusMessage);
         try {
             await ensureChartJsLoaded();
         } catch (error) {
+            if (!isCurrent()) return;
             console.error('Failed to load chart runtime:', error);
-            setDashboardStatus('Failed to load chart runtime. Please refresh and try again.', 'error');
+            selector.value = activeReportId;
+            syncReportNavigationUi();
+            syncUrlViewState();
+            // A filter may have committed while rendering was blocked by the pending switch.
+            scheduleVisibleReportRender(activeReportId, dirtyReports.has(activeReportId));
+            setDashboardStatus('Chart runtime failed to load. Select the report again to retry.', 'error');
             return;
-        } finally {
-            const status = document.getElementById('dashboardStatus');
-            if (status && status.textContent === loadStatusMessage && status.dataset.statusKind !== 'error') {
-                clearDashboardStatus();
-            }
         }
     }
 
-    if (pdfExportInProgress || selector.value !== selectedReport) {
-        return;
-    }
-
-    activeReportId = selectedReport;
-
-    // Hide all report sections
-    document.querySelectorAll('.report-section').forEach(section => {
-        section.classList.remove('active');
-    });
-
-    // Show selected report section
-    const activeSection = document.getElementById(selectedReport + '-section');
-    if (activeSection) {
-        activeSection.classList.add('active');
-    }
-
-    updateRemediationReportModeUi(selectedReport);
-    syncReportNavigationUi();
+    if (!isCurrent()) return;
+    clearDashboardStatus();
+    activateReport(selectedReport);
     syncUrlViewState();
     publishDashboardDiagnostics();
     scheduleVisibleReportRender(selectedReport);
+}
+
+function activateReport(reportId) {
+    activeReportId = reportId;
+    document.querySelectorAll('.report-section').forEach(section => {
+        section.classList.toggle('active', section.id === reportId + '-section');
+    });
+    updateRemediationReportModeUi(reportId);
+    syncReportNavigationUi();
 }
 
 function handleReportSelectorButtonClick(event) {

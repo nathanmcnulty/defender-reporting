@@ -116,8 +116,9 @@ __CSS_BLOCK__
         <div id="active-vulnerabilities-section" class="report-section active">
             <!-- Chart -->
             <div class="chart-container">
-                <canvas id="vulnerabilityChart"></canvas>
+                <canvas id="vulnerabilityChart" role="img" aria-labelledby="vulnerabilityChartSummary"></canvas>
             </div>
+            <p class="chart-summary" id="vulnerabilityChartSummary"></p>
 
             <!-- Remediation Table -->
             <div class="table-container">
@@ -150,8 +151,9 @@ __CSS_BLOCK__
         <div id="remediation-activity-section" class="report-section">
             <!-- Remediation Chart -->
             <div class="chart-container">
-                <canvas id="remediationChart"></canvas>
+                <canvas id="remediationChart" role="img" aria-labelledby="remediationChartSummary"></canvas>
             </div>
+            <p class="chart-summary" id="remediationChartSummary"></p>
 
             <!-- Remediation Details Table -->
             <div class="table-container">
@@ -182,8 +184,9 @@ __CSS_BLOCK__
         <div id="impact-analysis-section" class="report-section">
             <!-- Impact Analysis Chart -->
             <div class="chart-container">
-                <canvas id="impactChart"></canvas>
+                <canvas id="impactChart" role="img" aria-labelledby="impactChartSummary"></canvas>
             </div>
+            <p class="chart-summary" id="impactChartSummary"></p>
 
             <!-- Impact Analysis Table -->
             <div class="table-container">

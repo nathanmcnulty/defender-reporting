@@ -37,18 +37,34 @@ async function init() {
     updateDataQualitySummary();
     initializeReportNavigationControls();
     applyUrlViewState();
-    activeReportId = getCurrentReportId();
-    syncReportNavigationUi();
+    activateReport(getCurrentReportId());
     if (reportRequiresChartRuntime(activeReportId)) {
         await ensureChartJsLoaded();
     }
     attachEventListeners();
     setupInfiniteScroll();
     updateViewShareButtonVisibility();
-    updateRemediationReportModeUi(activeReportId);
     initialReportStart = initStart;
     initialPaintOpportunityStart = initStart;
     scheduleApplyFilters(true);
+}
+
+function prepareReportChart(canvas, instance) {
+    const available = Boolean(filterState.startDate && filterState.endDate);
+    canvas.parentElement.hidden = !available;
+    if (!available) {
+        instance?.destroy();
+        document.getElementById(canvas.id + 'Summary').textContent =
+            'Choose both a start and end date to display the chart.';
+    }
+    return available;
+}
+
+function describeReportChart(canvas, summary) {
+    const projection = filterState.endDate > mostRecentLastSeenDate && mostRecentLastSeenDate
+        ? ` Latest activity was ${mostRecentLastSeenDate}. Later dates have no observations.` : '';
+    document.getElementById(canvas.id + 'Summary').textContent =
+        `${formatDateBounds(filterState)}. ${summary}${projection}`;
 }
 
 function assertReportChartRendered(canvasId, instance) {

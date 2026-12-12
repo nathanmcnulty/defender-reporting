@@ -258,7 +258,9 @@ function getProvenRemediationRows() {
     }
 
     cache.provenRemediationRowsKey = cacheKey;
-    cache.provenRemediationRows = filteredData.filter(v => Boolean(v._remediationDate));
+    const { startDate, endDate } = filterState;
+    cache.provenRemediationRows = filteredData.filter(({ _remediationDate: date }) =>
+        date && (!startDate || date >= startDate) && (!endDate || date <= endDate));
     return cache.provenRemediationRows;
 }
 

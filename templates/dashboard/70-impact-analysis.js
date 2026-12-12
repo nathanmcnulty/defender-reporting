@@ -140,14 +140,13 @@ function renderImpactChart() {
     const canvas = document.getElementById('impactChart');
     if (!canvas) return;
     
-    const context = canvas.getContext('2d');
-    
     const { startDate, endDate } = filterState;
-    
-    if (!startDate || !endDate) {
-        logDebug('No date range selected for impact chart');
+    if (!prepareReportChart(canvas, impactChartInstance)) {
+        impactChartInstance = null;
         return;
     }
+    const context = canvas.getContext('2d');
+
     const {
         sortedDates,
         currentSeverityCounts,
@@ -157,6 +156,7 @@ function renderImpactChart() {
     } = getImpactChartData();
     
     // Find the index where we transition from actual data to projected (dashed) data
+    describeReportChart(canvas, `Final day findings total ${currentTotalCounts.at(-1)}, or ${projectedTotalCounts.at(-1)} after the top remediations.`);
     const cutoffIndex = sortedDates.findIndex(date => date > mostRecentLastSeenDate);
     const impactDataArrays = [
         currentSeverityCounts.Critical, currentSeverityCounts.High, currentSeverityCounts.Medium, currentSeverityCounts.Low, currentTotalCounts,

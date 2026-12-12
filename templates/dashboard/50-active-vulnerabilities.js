@@ -9,14 +9,13 @@ function renderChart() {
     const canvas = document.getElementById('vulnerabilityChart');
     if (!canvas) return;
     
-    const context = canvas.getContext('2d');
-    
     const { startDate, endDate } = filterState;
-    
-    if (!startDate || !endDate) {
-        logDebug('No date range selected');
+    if (!prepareReportChart(canvas, chartInstance)) {
+        chartInstance = null;
         return;
     }
+    const context = canvas.getContext('2d');
+
 
     // Check chart data cache — reuse sweep-line result when filter state is unchanged
     const cacheKey = filterState.key + '|' + mostRecentLastSeenDate;
@@ -36,6 +35,7 @@ function renderChart() {
         deviceCounts = chartDataCache.deviceCounts;
     }
 
+    describeReportChart(canvas, `Active findings started at ${totalCounts[0]} and ended at ${totalCounts.at(-1)} across ${deviceCounts.at(-1)} devices on the final day.`);
     const cutoffIndex = sortedDates.findIndex(date => date > mostRecentLastSeenDate);
     const dataArrays = [severityCounts.Critical, severityCounts.High, severityCounts.Medium, severityCounts.Low, totalCounts, deviceCounts];
     const tooltipFooter = tooltipItems => {

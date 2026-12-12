@@ -885,7 +885,14 @@ function formatDateLabel(state = filterState) {
     if (state.datePreset && DATE_PRESET_CONFIG[state.datePreset]) {
         return DATE_PRESET_CONFIG[state.datePreset];
     }
-    return 'Custom';
+    return formatDateBounds(state);
+}
+
+function formatDateBounds({ startDate, endDate }) {
+    if (startDate && endDate) return `${startDate} to ${endDate}`;
+    if (startDate) return `From ${startDate} onward`;
+    if (endDate) return `Through ${endDate}`;
+    return 'No date limits';
 }
 
 function isDateFilterDefault(state = filterState) {
@@ -1304,6 +1311,9 @@ function getRemediationReportModeSummaryText(state = filterState) {
         return `Showing only vulnerabilities still open on ${snapshotDate}. Resolved items from earlier in the range are excluded.`;
     }
 
+    if (!state.startDate || !state.endDate) {
+        return `Including vulnerabilities observed in the selected window, including resolved items. ${formatDateBounds(state)}.`;
+    }
     const rangeStart = formatDateYMD(state.startDate) || snapshotDate;
     const rangeEnd = formatDateYMD(state.endDate) || snapshotDate;
     return `Including vulnerabilities observed from ${rangeStart} through ${rangeEnd}, even if they were resolved before ${snapshotDate}.`;

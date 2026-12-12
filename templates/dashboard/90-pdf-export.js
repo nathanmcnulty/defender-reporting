@@ -9,10 +9,11 @@ function capturePdfReportSnapshot(selectedReport) {
     const section = document.getElementById(selectedReport + '-section');
     if (!section) throw new Error('The selected report is unavailable.');
     const stats = document.querySelector('.container').querySelector('.stats-summary');
-    const canvas = section.querySelector('.chart-container canvas');
+    let canvas = filterState.startDate && filterState.endDate ? section.querySelector('.chart-container canvas') : null;
     if (canvas && typeof Chart !== 'undefined' && typeof Chart.getChart === 'function') {
         const chart = Chart.getChart(canvas);
-        if (chart) {
+        if (!chart) canvas = null;
+        else {
             // Finish the selected chart at its current data, including a first
             // render whose animation has not reached its final frame yet.
             chart.stop();
@@ -871,9 +872,7 @@ async function exportToPDF() {
         updateProgress(5, 'Loading libraries...');
         button.textContent = '📄 Loading libraries...';
         setDashboardStatus('Preparing PDF export...');
-        const startDate = filterState.startDate;
-        const endDate = filterState.endDate;
-        const dateRangeText = formatDateLabel(filterState);
+        const dateRangeText = formatDateBounds(filterState);
         const deviceGroupsText = getExportFilterText('filterRbacGroup', 'All Groups');
         const deviceTagsText = getExportFilterText('filterDeviceTags', 'All Tags');
         const deviceNamesText = getExportFilterText('filterDeviceName', 'All Devices');
@@ -929,26 +928,15 @@ async function exportToPDF() {
             margin: [0, 10, 0, 5]
         });
         
-        if (startDate && endDate) {
-            filterContent.push({
-                text: [
-                    { text: 'Date Range: ', bold: true },
-                    { text: `${startDate} to ${endDate}` }
-                ],
-                margin: [0, 2, 0, 2],
-                fontSize: 10
-            });
-        } else {
-            filterContent.push({
-                text: [
-                    { text: 'Date Range: ', bold: true },
-                    { text: dateRangeText }
-                ],
-                margin: [0, 2, 0, 2],
-                fontSize: 10
-            });
-        }
-        
+        filterContent.push({
+            text: [
+                { text: 'Date Range: ', bold: true },
+                { text: dateRangeText }
+            ],
+            margin: [0, 2, 0, 2],
+            fontSize: 10
+        });
+
         if (remediationModeSummary !== null) {
             filterContent.push({
                 text: [

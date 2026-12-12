@@ -9,18 +9,18 @@ function renderRemediationChart() {
     const canvas = document.getElementById('remediationChart');
     if (!canvas) return;
     
-    const context = canvas.getContext('2d');
-    
     const { startDate, endDate } = filterState;
-    
-    if (!startDate || !endDate) {
-        logDebug('No date range selected for remediation chart');
+    if (!prepareReportChart(canvas, remediationChartInstance)) {
+        remediationChartInstance = null;
         return;
     }
+    const context = canvas.getContext('2d');
+
     const chartData = getRemediationChartData();
     const { sortedDates, severityCounts, totalRemediationCounts, deviceCounts } = chartData;
     
     // Find the index where we transition from actual data to projected (dashed) data
+    describeReportChart(canvas, `Remediation events totaled ${totalRemediationCounts.reduce((sum, value) => sum + value, 0)}.`);
     const cutoffIndex = sortedDates.findIndex(date => date > mostRecentLastSeenDate);
     const remDataArrays = [severityCounts.Critical, severityCounts.High, severityCounts.Medium, severityCounts.Low, totalRemediationCounts, deviceCounts];
 

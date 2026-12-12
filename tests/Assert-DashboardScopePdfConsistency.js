@@ -315,9 +315,18 @@ module.exports = { handleReportChange, handleExportPdfClick, exportToPDF, lockDa
     document.elements.set('active-vulnerabilities-section', element('', { '.chart-container canvas': chartCanvas }));
     // Canvas clone is irrelevant to the copied chart image; emulate DOM cloneNode.
     chartCanvas.cloneNode = () => element();
-    const snapshotHarness = loadDashboardHarness('module.exports = { capturePdfReportSnapshot };', {
+    const snapshotHarness = loadDashboardHarness(`
+        module.exports = { capturePdfReportSnapshot, dates(startDate, endDate) {
+            filterState = finalizeFilterState({startDate, endDate});
+        } };`, {
         document, Chart: { getChart: () => ({ stop() { events.push('stop'); }, update(mode) { events.push(mode); } }) }
     });
+    for (const bounds of [['', ''], ['2026-09-15', ''], ['', '2026-09-17']]) {
+        snapshotHarness.dates(...bounds);
+        assert.strictEqual(snapshotHarness.capturePdfReportSnapshot('active-vulnerabilities').chartImage, null);
+    }
+    assert.deepStrictEqual(events, [], 'Incomplete ranges never touch the previous chart');
+    snapshotHarness.dates('2026-09-15', '2026-09-17');
     const snapshot = snapshotHarness.capturePdfReportSnapshot('active-vulnerabilities');
     assert.strictEqual(snapshot.chartImage, png);
     assert.deepStrictEqual(events, ['stop', 'none', 'image'], 'chart final data must paint before snapshot');
