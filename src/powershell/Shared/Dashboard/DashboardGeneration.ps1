@@ -5527,7 +5527,7 @@ function Get-NormalizedVulnColumnCacheFingerprint {
             return $null
         }
 
-        return (Get-FileSetFingerprint -Version 'dashboard-vuln-column-cache-v1' -Files @($files) -MetadataLines @(
+        return (Get-FileSetFingerprint -Version 'dashboard-vuln-column-cache-v2' -Files @($files) -MetadataLines @(
                 ('SkipObservedWindowMerge=' + ($SkipObservedWindowMerge -eq $true))
             ))
 }
@@ -5718,7 +5718,7 @@ function Publish-NormalizedVulnColumnCache {
         }
 
         $manifest = [ordered]@{
-            Version = 'dashboard-vuln-column-cache-v1'
+            Version = 'dashboard-vuln-column-cache-v2'
             Fingerprint = $fingerprint
             GeneratedOnUtc = (Get-Date).ToUniversalTime().ToString('o')
             VulnCount = $VulnCount
@@ -5744,7 +5744,7 @@ function Get-DashboardPayloadCacheVersion {
     [OutputType([string])]
     param()
 
-    return 'dashboard-payload-cache-v9'
+    return 'dashboard-payload-cache-v10'
 }
 
 function Get-DashboardPayloadCacheFingerprint {
@@ -6567,16 +6567,22 @@ function Restore-ContentStoreNormalizedLookupsFromColumnCache {
         }
     }
 
+    # The device store may be write-only. Retain just one ID per interned device for the inventory join.
+    $inventoryDeviceIds = [System.Collections.Generic.List[string]]::new()
     Read-VulnContentDictionaryArrayEntries -Path $dictionaryPath -PropertyName 'deviceProfiles' | ForEach-Object {
         $deviceProfile = $_
-        Add-NormalizedDevice `
-            -DeviceId ([string](Get-VulnPropertyValue -InputObject $deviceProfile -Name 'id')) `
+        $deviceId = [string](Get-VulnPropertyValue -InputObject $deviceProfile -Name 'id')
+        $index = Add-NormalizedDevice `
+            -DeviceId $deviceId `
             -DeviceName ([string](Get-VulnPropertyValue -InputObject $deviceProfile -Name 'n')) `
             -GroupName ([string](Get-VulnPropertyValue -InputObject $deviceProfile -Name 'g')) `
             -OsPlatform ([string](Get-VulnPropertyValue -InputObject $deviceProfile -Name 'o')) `
             -OsVersion ([string](Get-VulnPropertyValue -InputObject $deviceProfile -Name 'ov')) `
             -MachineTags @(Get-StringArray -Value (Get-VulnPropertyValue -InputObject $deviceProfile -Name 't')) `
-            -Context $context | Out-Null
+            -Context $context
+        if ($AdvancedHuntingInventoryData.Count -gt 0 -and $index -eq $inventoryDeviceIds.Count) {
+            $inventoryDeviceIds.Add($deviceId)
+        }
     }
 
     Read-VulnContentDictionaryArrayEntries -Path $dictionaryPath -PropertyName 'contentTemplates' | ForEach-Object {
@@ -6617,6 +6623,7 @@ function Restore-ContentStoreNormalizedLookupsFromColumnCache {
         Quality = [PSCustomObject]@{
             FirstLastSwappedCount = 0
         }
+        InventoryDeviceIds = $inventoryDeviceIds
         Context = $context
     }
 }
@@ -6710,12 +6717,8 @@ function Restore-NormalizedVulnColumnPathsFromCache {
             $softwareName = ''
             $softwareVersion = ''
 
-            if ($null -ne $deviceValueState.Value) {
-                $deviceIndex = [int]$deviceValueState.Value
-                if ($deviceIndex -ge 0 -and $deviceIndex -lt $lookups.devices.Count) {
-                    $deviceEntry = $lookups.devices[$deviceIndex]
-                    $deviceId = if ($deviceEntry.PSObject.Properties['id']) { [string]$deviceEntry.id } else { $null }
-                }
+            if ($currentInventoryTupleCount -gt 0 -and $null -ne $deviceValueState.Value) {
+                $deviceId = $RestoredLookupsResult.InventoryDeviceIds[[int]$deviceValueState.Value]
             }
 
             if ($null -ne $softwareValueState.Value) {
@@ -9855,6 +9858,10 @@ function ConvertTo-NormalizedData {
         [Parameter(Mandatory = $false)]
         [switch]$DirectMergeDeviceLookup,
 
+        # Local generation caches reusable columns whenever the in-process contract allows them.
+        [Parameter(Mandatory = $false)]
+        [switch]$PreferVulnColumns,
+
         # Opts out of the default compiled normalizer and forces the legacy in-process streaming normalizer when the content cardinality allows it.
         [Parameter(Mandatory = $false)]
         [switch]$DisableCompiledContentNormalization
@@ -9873,7 +9880,11 @@ function ConvertTo-NormalizedData {
         $compiledPayloadSupported = $false
     }
     $executionPlan = Get-NormalizationExecutionPlan -Path $DataPath -CompiledPayloadSupported:$compiledPayloadSupported
-    if ($executionPlan.ContentNormalizationMode -eq 'compiled-bounded-standard-payload') {
+    if ($PreferVulnColumns -and $executionPlan.CompiledPayloadContract -ne 'high-cardinality-compact') {
+        $PayloadOutputPath = $null
+        $ConsumeLookupsOnPayloadClose = $false
+    }
+    elseif ($executionPlan.ContentNormalizationMode -eq 'compiled-bounded-standard-payload') {
         if ([string]::IsNullOrWhiteSpace($PayloadOutputPath) -or -not $ConsumeLookupsOnPayloadClose) { throw 'Compiled bounded content normalization requires direct payload output and lookup consumption.' }
         if ($DirectMergeDeviceLookup) { throw 'Experimental direct-merge device lookup requires in-process normalization; high-cardinality content requires a preloaded machine lookup.' }
         if ($DisableCompiledContentNormalization) { throw 'Compiled content normalization cannot be disabled for high-cardinality content.' }

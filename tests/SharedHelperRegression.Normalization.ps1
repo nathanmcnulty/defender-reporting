@@ -1445,7 +1445,7 @@ function Test-NormalizedPayloadPreservesSingletonLookupArray {
             Assert-True ($cve.as -is [array] -and $cve.as.Count -eq 1) 'Serialized singleton affected-software indices must remain an array.'
             Assert-True ($payload.lookups.affSoftware[$cve.as[0]] -ceq 'Contoso: Legacy Agent') 'Serialized affected software must retain its source content.'
         }
-        Assert-True ((Get-DashboardPayloadCacheVersion) -eq 'dashboard-payload-cache-v9') 'Invalidate normalized payloads after compiled normalization semantic fixes.'
+        Assert-True ((Get-DashboardPayloadCacheVersion) -eq 'dashboard-payload-cache-v10') 'Invalidate normalized payloads after compiled normalization semantic fixes.'
     }
     finally {
         if (Test-Path -LiteralPath $tempRoot) { Remove-Item -LiteralPath $tempRoot -Recurse -Force }
@@ -2136,7 +2136,7 @@ function Test-NormalizedPayloadCacheVersionPreservesSourceData {
 
         $expectedVersion = Get-DashboardPayloadCacheVersion
         $expectedFingerprint = Get-FileSetFingerprint -Version $expectedVersion -Files @(Get-VulnerabilityPayloadFingerprintSourceFileSet -BasePath $tempRoot) -MetadataLines @('SkipObservedWindowMerge=False')
-        Assert-True ($expectedVersion -eq 'dashboard-payload-cache-v9') 'Expected the normalization semantics change to advance the payload cache version.'
+        Assert-True ($expectedVersion -eq 'dashboard-payload-cache-v10') 'Expected the normalization semantics change to advance the payload cache version.'
         Assert-True ($cacheEntry.Manifest.Version -eq $expectedVersion) 'Expected the payload manifest and cache fingerprint to share one version source.'
         Assert-True ($cacheEntry.Fingerprint -eq $expectedFingerprint) 'Expected the payload cache fingerprint to incorporate the current cache version.'
         Assert-True ((Test-Path -LiteralPath $currentPath -PathType Leaf) -and ((Get-FileSha256Hex -Path $currentPath) -eq $sourceSha256Before)) 'Expected replacing a stale payload cache to preserve source export bytes.'
