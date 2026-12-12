@@ -526,13 +526,6 @@ function buildDenseDetailRow(v, includeEvidenceColumn) {
 function hasAnyEvidence(vulnerabilities) {
     for (let i = 0; i < vulnerabilities.length; i++) {
         const vulnerability = vulnerabilities[i];
-        // Lazy rows may not have expanded their paths yet. Check the raw indices
-        // before deciding whether the modal needs an evidence column.
-        const index = vulnerability._index;
-        if (!vulnerability._mat && Number.isInteger(index) && index >= 0 && index < getRawVulnCount()) {
-            const record = getRawVulnRecord(index);
-            if (record?.[8]?.length || record?.[9]?.length) return true;
-        }
         if ((vulnerability.DiskPaths && vulnerability.DiskPaths.length > 0) ||
             (vulnerability.RegistryPaths && vulnerability.RegistryPaths.length > 0) ||
             hasDeferredEvidence(vulnerability)) {
