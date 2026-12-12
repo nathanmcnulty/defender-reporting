@@ -81,6 +81,38 @@ Sizes are relative engineering effort. **M** spans several paths or test scenari
 | **Remediation queue and CSV handoff** · M | Scope to a group, prioritize actionable findings using available exploitability, known-exploited, age and support signals, and send stable device, finding and advisory identities to the team doing the work. [Existing enrichment fields](../templates/dashboard/08-data-loading.js#L503) | The queue, evidence view and CSV reconcile under one scope. Test missing enrichment, repeated observations, duplicate device names and spreadsheet-safe values. |
 | **Period comparison and recurring review links** · M–L | Compare two dates, explain newly observed, continuing, inferred resolved and reappearing findings, and share fixed-date or rolling views. [Existing shared-view state](../templates/dashboard/00-core.js#L663) | Movement counts reconcile with observations. Offboarding, missing snapshots and scope changes are visible. Fixed links preserve dates, and rolling links advance predictably. |
 
+## Qualification results · December 12, 2026
+
+| Area | Verified result |
+| --- | --- |
+| Reporting semantics | Archived reports opened at their last vulnerability observations. Inferred resolution, missing activity and inactivity cases passed, along with date-boundary and time-zone checks. |
+| Azure | Fresh and repeat installs completed for Automation and Function App on separate lab stores. Each produced the same two-row normalized payload. Every publish verified ten dashboard artifacts and nine export members. |
+| Publication | Interrupted or superseded writers preserved the verified root in the regression matrix. Live synthetic publications reconciled the export pointer, run status and verified root receipts. |
+| Hosting | An unchanged 60-poll serving fixture avoided repeated artifact downloads. Interrupted sync kept the previous dashboard. Anonymous requests to the lab's existing Hosted root and eight dependencies reached Easy Auth. |
+| PDF and evidence | All five report families produced real PDFs in guarded tests. The Windows control reached the first, middle and last pages of a 130-row evidence table by keyboard at 200% zoom. |
+
+### Browser support envelope
+
+Windows Chrome for Testing **159.0.8154.59**, Hosted, completed three cold and
+reload tours with **118,583 normalized rows**, **1,500 devices**, **2,000 CVEs**,
+four synthetic snapshots and history across five calendar quarters. The default
+scope selected **95,288 rows**. Every load exercised all five reports, details
+and ten bounded PDF buffers. Total sampled process-family peaks ranged from
+**1.75 to 1.95 GB** under the existing **2 GiB** cap. Median browser readiness
+was **3.06 s cold** and **2.94 s on reload**. This fixture used worker decoding
+for both loads. Small payloads retained IndexedDB reuse.
+
+The **1,484,239-row**, **50,000-device** Hosted fixture completed the five
+first-load report switches. It crossed the same cap during scoped administrator
+exercise and cleaned up its processes. Full-scale browser qualification remains
+open. The larger Firefox, Edge and SelfContained workload envelopes also remain
+open. The Linux full-scale candidate did not clear host memory admission.
+
+Authorized end-user Easy Auth sign-in, a screen-reader walkthrough and longer
+live serving qualification remain release checks. The synthetic Azure results
+cover the release package and both compute paths. The previous scheduled lab
+refresh remains the evidence for fresh Defender collection.
+
 ## Using the review workflows
 
 The remediation worklist uses the dashboard's device, group, platform, severity
