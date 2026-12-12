@@ -129,10 +129,16 @@ async function assertSnapshotAndEmptyPdf() {
     const fonts = process.env.PDFMAKE_TEST_FONTS;
     assert.strictEqual(Boolean(library), Boolean(fonts), 'supply both real pdfmake and font paths');
     if (library) {
-        assert.strictEqual(crypto.createHash('sha256').update(fs.readFileSync(library)).digest('hex'),
-            '2cbaf08351e7fdbcd657e3a81f11430d7a89357ba8f02da6dd0b54a0c29b785f', 'expected pinned pdfmake 0.2.7');
-        assert.strictEqual(crypto.createHash('sha256').update(fs.readFileSync(fonts)).digest('hex'),
-            '845bef69547f3aabfa0441ab2547f20c04efd82188bd794ebdf74157467e4315', 'expected pinned pdfmake fonts');
+        const librarySha256 = crypto.createHash('sha256').update(fs.readFileSync(library)).digest('hex');
+        const fontsSha256 = crypto.createHash('sha256').update(fs.readFileSync(fonts)).digest('hex');
+        const pinnedFontSha256ByLibrary = new Map([
+            // Previously captured fixture bytes.
+            ['2cbaf08351e7fdbcd657e3a81f11430d7a89357ba8f02da6dd0b54a0c29b785f', '845bef69547f3aabfa0441ab2547f20c04efd82188bd794ebdf74157467e4315'],
+            // The pdfmake.min.js and vfs_fonts.min.js 0.2.7 CDN pair used by the dashboard generator.
+            ['21af5bb8ba1561f9f99d4125aa6d3cd08fa6d2351eaf4ec8d1097e69ecc00828', '013e0685371286f9d55a5c5e732c20e263736e999efd1a555bcbe451814941bc']
+        ]);
+        assert.ok(pinnedFontSha256ByLibrary.has(librarySha256), 'expected pinned pdfmake 0.2.7');
+        assert.strictEqual(fontsSha256, pinnedFontSha256ByLibrary.get(librarySha256), 'expected the corresponding pinned pdfmake fonts');
         const pdfmake = require(require('path').resolve(library));
         pdfmake.vfs = require(require('path').resolve(fonts)).pdfMake.vfs;
         for (const definition of definitions) {
