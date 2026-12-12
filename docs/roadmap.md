@@ -1,82 +1,100 @@
-# Roadmap
+# Defender Reporting roadmap
 
-The goal is a simple, clean, efficient vulnerability-reporting experience for admins. An admin should be able to deploy the pipeline in their own Azure environment, open a self-contained HTML report or use the hosted dashboard, narrow the view to the question they need to answer, and export that view to PDF.
+## Definition of done
 
-This is a priority order, not a release schedule. Finish the current work and its review before starting the next improvement. There are no target dates or commitments to a framework rewrite.
+A Defender administrator can deploy a versioned release in their tenant, schedule collection, verify the first report, and recover a previous good report after a failed refresh. An analyst can tell how current and complete the data is, identify the affected devices and available remediation evidence, and share a view or PDF whose scope matches the report. Supported workload limits are documented by browser and delivery mode.
 
-The [December 2026 review backlog](review-backlog.md) turns the four Astra 6.3 reviews into implementation work with acceptance checks.
+SelfContained HTML supports direct-open use. Hosted assets sit behind tenant authentication. Dual produces both from the same normalized data. Authorization applies to the whole hosted dataset, including its assets. Filters help authorized readers work within that dataset.
 
-## What stays
+## Baseline reviewed
 
-- Self-contained HTML, hosted split assets, and Dual packaging remain supported. The hosted app should not become a requirement for opening an offline report.
-- Filtering and flexible reporting are core features. PDF export should use the selected report and page filters, including the date window.
-- Keep the optimized pipeline and existing data contracts unless evidence supports a focused change. A working pipeline does not need a new architecture to improve the dashboard.
-- The owner's public lab data and CI-generated demo PDFs are intentional demonstrations. That does not make another admin's tenant data public by default.
-- Keep deployment, routine operation, and troubleshooting understandable without requiring admins to learn the repository's internal test machinery.
+Astra 6.3 reviewed the integrated worktree at `fea63db` against public main at `626b913`. The lab package used product source `f4dd4b0`. The integration branch also contains the regenerated Azure runbook and qualification receipts in the review backlog. The upstream branch still needs the integrated fixes. [GitHub main](https://github.com/nathanmcnulty/defender-reporting/commit/626b913448ec2469c682bc0a687f97c1d3bfa463) · [Implementation and measurements](review-backlog.md)
 
-## 1. Finish current work and review the baseline
+The review was static. The lab's fresh scheduled Automation refresh and Caddy verification passed. Synthetic checks covered the five report families and real PDF generation. The 1,484,239-row native Windows tour exceeded the 2 GiB process-family cap. The Linux Impact profiles isolated aggregation cost. In a Windows 118,583-row diagnostic, verified cache hits took a median 7.75 seconds to reach readiness versus 5.84 seconds with the lookup bypassed. [Azure and browser evidence](review-backlog.md#scheduled-azure-refresh)
 
-**Outcome:** A clear starting point with completed work, verified defects, and remaining acceptance gates recorded separately.
+## Before the next supported release
 
-- Finish and reconcile in-flight work before adding features. Review the exact resulting revision rather than treating an older report or an unmerged branch as current behavior.
-- The four pipeline and dashboard reviews are complete. Their backlog records reproduced defects, the affected revision and bounded acceptance checks for implementation.
-- Performance issues [#67](https://github.com/nathanmcnulty/defender-reporting/issues/67), [#69](https://github.com/nathanmcnulty/defender-reporting/issues/69), and [#70](https://github.com/nathanmcnulty/defender-reporting/issues/70) are closed. #69 was resolved by the compiled-normalization default in [#121](https://github.com/nathanmcnulty/defender-reporting/pull/121), which met the tested memory and wall-time targets with identical output. Reopen for a measured regression or materially different workload; pursue further savings as separate profiled work.
-- The PowerShell 7.6 Function App smoke passed and [#92 closed](https://github.com/nathanmcnulty/defender-reporting/issues/92#issuecomment-7158142678). Live Automation on that runtime and large-dataset acceptance for future performance-sensitive changes still need their own evidence.
-- [PR #98](https://github.com/nathanmcnulty/defender-reporting/pull/98) merged the owner-demo publication changes. The owner-demo admission rules apply to the named repository and tenant.
+Bring `astra/review-implementation` through normal upstream review. Regenerate the Azure package from the exact proposed source, check the shipped runtime and generated files in CI, and attach the source revision, package checksums, and qualification receipts to the release. Publish a support envelope that matches the passing workloads. The lab deployment and the published release have separate evidence. [Release packaging](../.github/workflows/release-azure-package.yml) · [Performance gates](performance-gate-playbook.md)
 
-**Current status (December 2026):** [#121](https://github.com/nathanmcnulty/defender-reporting/pull/121) made the compiled normalizer the default and resolved [#69](https://github.com/nathanmcnulty/defender-reporting/issues/69). On the 50k-device replay, Dual dropped from 531 s and 708 MB to 171 s and 324 MB, and Hosted from 408 s and 408 MB to 273 s and 330 MB, with identical payloads. Seven alternating fresh-export runs per lane showed a 99 s vs. 130 s Dual median and max working sets of 356 MB vs. 361 MB; two slow branch runs were worker queue/startup outliers. [#70](https://github.com/nathanmcnulty/defender-reporting/issues/70) was closed as not planned. The 10-second worker timeout falls back to the main thread without a correctness loss. The validated parts of draft PR [#117](https://github.com/nathanmcnulty/defender-reporting/pull/117) landed in [#118](https://github.com/nathanmcnulty/defender-reporting/pull/118) and [#119](https://github.com/nathanmcnulty/defender-reporting/pull/119); the rest stays available through the closed PR. The dated snapshots below are historical.
+Sizes are relative engineering effort. **M** spans several paths or test scenarios. **L** requires substantial design or qualification.
 
-**Completion check:** Each current item has a verified result or an explicit remaining gate. Merging, deploying, and running live acceptance remain separate decisions.
+### 1. Make remediation language match the evidence · M
 
-## 2. Make the hosted dashboard feel fast
+**Finding.** Later machine activity can set the inferred patch flag and assign the last vulnerable observation as the remediation date. The interface labels the results “Devices Patched” and “Patched Vulnerabilities.” Later device activity supports inferred resolution. A specific patch and installation date require installation evidence. [Inference](../templates/dashboard/40-selection-and-activity.js#L343) · [Modal labels](../templates/dashboard/85-modals.js#L691)
 
-**Outcome:** Admins can load a dashboard, change filters, switch reports, and open details without unexplained pauses.
+**Deliver.** Describe inferred resolution and expose the last vulnerable observation and subsequent device activity in details. Distinguish inactivity and insufficient data from resolution. Apply the same language to charts, tables, details and PDFs. Preserve current counts and historical behavior while the terminology and evidence rules are made explicit.
 
-The hosted app is the main improvement area. Start with measurements of the current implementation, then change the slowest meaningful part.
+**Accept when** fixtures for later activity, missing machine data, 30-day inactivity, reappearance and repeated observations produce the same evidence classification across all reports.
 
-- Record cold and warm loading, first completed report, filter-to-result time, report switching, detail opening, PDF preparation, and browser memory on representative small and large datasets.
-- Separate transfer, decompression, worker messaging, row materialization, filtering, aggregation, and rendering. A worker timeout or a slow page is a starting observation, not proof of one cause.
-- Prefer small changes that avoid repeated scans, unnecessary row expansion, duplicate allocations, or excessive DOM work. Keep optional PDF libraries off the initial load path.
-- Show useful loading, empty-result, failure, and retry states. Rapid filter changes, report switches, and cancelled work should not leave stale results or a stuck interface.
-- Reuse the existing browser checks and performance guidance rather than introducing a second benchmark system.
+### 2. Anchor the default report to the available data · M
 
-**Completion check:** A proposed change has comparable before/after measurements, unchanged report semantics, no new browser errors, and working self-contained and hosted outputs. Set specific latency targets after measuring the current baseline. Existing regression thresholds in the [performance gate playbook](performance-gate-playbook.md) remain the review bar, not a promise that every dashboard loads within one universal time.
+**Finding.** The default week is based on the browser clock. An older offline artifact can open to an empty or misleading period. Generation time and machine activity cannot establish when vulnerabilities or optional enrichment were collected. [Default date logic](../templates/dashboard/00-core.js#L659) · [Report summary](../templates/dashboard/30-filters-and-stats.js#L573)
 
-## 3. Make filtering and PDF output predictable
+**Deliver.** Default to a period ending on the latest trustworthy vulnerability observation. Preserve explicitly selected dates and fixed-date shared links. Carry source observation dates, generation time, machine coverage and enrichment disposition into a compact summary that the page and PDF can explain. Old payloads can show unknown coverage.
 
-**Outcome:** An admin can tell exactly which devices and vulnerabilities a report covers, and produce a readable PDF of that scope.
+**Accept when** reopening a 60-day-old artifact shows its intended period, a new generation from old inputs visibly reports their age, and date tests cover inclusive boundaries, month-end, leap day and browser time zones. A genuine zero-result view and missing inputs have distinct states.
 
-- Review the existing filter behavior against common tasks: scope to a group or tag, find a device, focus on severity or platform, compare a date window, and identify remediation work.
-- Make selected filters, reset actions, date semantics, and no-result states easy to understand. Preserve the difference between current activity, historical overlap, and remediation evidence.
-- Revisit the [filter interaction options](filter-redesign-spikes.md) using the current code and measured interaction cost. Choose the simpler model when a more complex one has no clear usability benefit.
-- Keep one consistent report/filter state across the page, hosted view links, and PDF export. Verify all five existing report families, including the device/remediation views.
-- Expand PDF checks around filtered content and totals, long tables, charts, pagination, and readable headings. Exercise cancellation, failure, retry, and restoration of the original page state.
-- Keep CI-generated demo PDFs useful as examples of the real export path. Validate them against a known demo scope, and distinguish demo generation from regression tests using deterministic synthetic fixtures.
-- Keep remediation claims within the available evidence. Advisory and patch-reference summaries can improve without claiming a latest or minimum sufficient patch that the data does not establish. See the [remediation data boundary](remediation-rollup-spike.md).
+### 3. Make Setup verify the first usable report · M
 
-**Completion check:** The same known filter state produces matching report scope and totals in the browser and exported PDF. Export does not silently reset filters or leave the page changed, and the PDFs remain readable beyond a small happy-path example.
+**Finding.** Normal Automation validation can stop at a completed job. The Function branch prints deployment success after warning about app state, missing registration or a failed listing. Those paths do not establish that a usable report was published. [Setup validation](../Setup-AzureResources.ps1#L1973) · [Function registration](../Setup-AzureResources.ps1#L2040)
 
-## 4. Simplify deployment and routine operation
+**Deliver.** Surface provisioning, registration, first refresh, artifact verification and hosted availability as separate outcomes. Reuse the published-artifact verifier for normal tenant data. If the first scheduled run is pending, tell the operator how to verify it. Tailor handoff instructions to SelfContained, Hosted and Dual. Verify an authorized analyst's access and denial of both entrypoint and dependency requests for unauthorized users. [Azure setup](azure-setup.md)
 
-**Outcome:** An admin can choose a delivery mode, deploy it, confirm that it works, and diagnose a failed refresh with a short, clear path.
+**Accept when** missing registration, stale artifacts, a completed job without a dashboard, missing Hosted dependencies and legitimate empty output return accurate states. Run a fresh install and repeat deployment on both supported Azure compute paths using the release package.
 
-- Make the setup guide lead with the choices an admin actually needs: their Azure environment, self-contained versus hosted delivery, and the supported runtime.
-- Explain the required permissions, expected resources and costs, refresh schedule, output locations, and how to confirm the first successful run.
-- Make last successful refresh, source freshness, missing optional enrichment, and failure state understandable. Treat missing data differently from a healthy report with no findings.
-- Document update, rollback, and retry procedures using the existing pipeline controls. Preserve transactional publication so a failed refresh does not replace a good dashboard with a partial result.
-- Keep private tenant output separate from the explicitly approved public demo. A private repository alone does not secure a separately public hosting or storage destination.
-- Use separately approved live Azure checks to validate the documented path, including repeat deployment and failure recovery. Preserve the existing performance and memory limits when testing.
+### 4. Give unattended refreshes a reliable handoff · L
 
-**Completion check:** A fresh deployment walkthrough reaches the expected report using the documented steps, and an admin can identify and recover from a failed refresh without guessing which outputs are trustworthy. Mark untested deployment options clearly.
+**Finding.** Exports and dashboards use separate commit points. An earlier run that committed exports can finish its dashboard after a newer run. The shared status document provides limited history for diagnosing which generation is served. The ordering risk is documented and needs a coordinated live reproduction. [Publication protocol](export-generation-publication.md#L31) · [Status writer](../build/azure/runbook-source.ps1#L487)
 
-## Later decisions
+**Deliver.** Designate one recurring publisher per deployment and make cutover and rollback explicit. Fence the dashboard commit against superseded generations, including identical-generation replays. Keep bounded per-run completion receipts. Provide a read-only health command that reconciles the expected schedule, most recent good run, export and served generations, source age and sync failures. Alert on missed or degraded refreshes while continuing to serve the last verified report.
 
-These are options to evaluate after the work above, not selected implementations.
+**Accept when** an older writer cannot replace a newer verified dashboard in an interleaved run. Exercise missed refresh, status-upload failure, ambiguous publication, stale serving content, migration and rollback. Operators can tell which generation is served and recover a complete previous one.
 
-- **Dashboard framework:** React is an option if a small, measured comparison shows a worthwhile improvement in maintainability or interaction design. It is not a prerequisite for performance work. Any migration must preserve filtering, PDF behavior, offline HTML, hosted packaging, and the existing data contract.
-- **Larger pipeline changes:** Keep the [current pipeline architecture decision](pipeline-architecture-review.md). Consider sharding or new resumability machinery only when measured limits or a concrete operational requirement justify it.
-- **Richer remediation guidance:** Add patch lineage or minimum/latest-fix claims only with a reliable supporting data source.
-- **Azure deployment wrapper:** Review the separate wrapper after the standalone pipeline and dashboard work is settled. Keep wrapper changes out of this roadmap's initial implementation work.
+### 5. Qualify the browser by workload · L
+
+**Finding.** Impact Analysis already collects detailed references after ranking. Its earlier pass allocates five row-length arrays and builds collections across the candidate families. Samples from the full-scale Linux fixture put about 10 seconds and 211–227 MiB of sampled JavaScript heap growth in bucket construction. Its score multiplies distinct device and CVE counts. That score differs from a count of observed device–CVE pairs. [Impact aggregation and ranking](../templates/dashboard/50-active-vulnerabilities.js#L442) · [Measured profile](review-backlog.md#follow-up-browser-measurements)
+
+**Deliver.** Use compact keys during exact ranking and format only the winners. Preserve current ranking and report semantics during the performance change. Label the existing score and show an actual affected-finding count. Measure retained report state across switches. Compare an expanded IndexedDB cache with the normal compressed-worker path before changing cache policy.
+
+**Accept when** smaller workloads retain parity and stay within existing regression tolerances. Aim for at least 40% lower incremental Impact heap and a median aggregation time below six seconds on the measured Linux fixture. Qualify large-tenant claims with three matched Windows tours below the existing 2 GiB cap, including all report switches, evidence and a bounded real PDF. Publish the largest repeatedly passing workload, with browser, delivery mode, row count, device count and history depth. [Browser acceptance](../tests/README.md#explicit-launch-bound-native-qualification) · [Performance gates](performance-gate-playbook.md)
+
+### 6. Bound PDF export and finish accessible evidence navigation · M–L
+
+**Finding.** PDF generation expands and clones report DOM before building output. This adds work as reports grow. Virtualized evidence swaps rendered rows while scrolling. Its effect on focus and assistive technology needs direct testing. [PDF capture and expansion](../templates/dashboard/90-pdf-export.js#L8) · [Evidence virtualization](../templates/dashboard/07-modal-virtualization.js#L63)
+
+**Deliver.** Build tables and cards from the same scoped report data as the screen. Retain chart snapshots, ordering, scope and data quality context. Give users actionable narrowing guidance before an export exceeds a tested bound. Provide explicit navigation for dense evidence if virtualization cannot reliably preserve focus and reach.
+
+**Accept when** real PDFs for all five reports reconcile scope, counts and ordering across empty, wrapped and multipage cases. Cancellation, errors and retry preserve the report state. A keyboard and screen-reader user can reach the first, middle and last evidence at 200% zoom. Check the same workflow by touch.
+
+### 7. Bound hosting transfer and storage growth · M
+
+**Finding.** Caddy's sync downloads the root and every dependency on each 60-second pass, including an unchanged generation. The publisher intentionally retains old and abandoned export generations. [Caddy sync](../src/powershell/Shared/Dashboard/DashboardGeneration.ps1#L3361) · [Export retention](export-generation-publication.md#L53)
+
+**Deliver.** Check the previously verified root conditionally and reuse verified immutable assets. Handle a missing or corrupt local file with a full verification path. Bound local retention with a reader grace window. Inventory cloud generations and recovery records and make cloud cleanup a coordinated, dry-run-first maintenance operation.
+
+**Accept when** an unchanged one-hour serving test transfers no repeated full payloads, a changed generation is served within two successful polls, and interrupted sync leaves the prior report available. A multi-generation soak proves bounded local storage and accurate retained-cloud-data accounting.
+
+## Add after the report semantics are stable
+
+| Addition | What the administrator can do | Acceptance |
+| --- | --- | --- |
+| **Remediation queue and CSV handoff** · M | Scope to a group, prioritize actionable findings using available exploitability, known-exploited, age and support signals, and send stable device, finding and advisory identities to the team doing the work. [Existing enrichment fields](../templates/dashboard/08-data-loading.js#L503) | The queue, evidence view and CSV reconcile under one scope. Test missing enrichment, repeated observations, duplicate device names and spreadsheet-safe values. |
+| **Period comparison and recurring review links** · M–L | Compare two dates, explain newly observed, continuing, inferred resolved and reappearing findings, and share fixed-date or rolling views. [Existing shared-view state](../templates/dashboard/00-core.js#L663) | Movement counts reconcile with observations. Offboarding, missing snapshots and scope changes are visible. Fixed links preserve dates, and rolling links advance predictably. |
+
+## Sequencing
+
+Start **remediation evidence and source dates** together. **First-run verification and operating health** can progress in parallel. Apply the browser qualifications once the semantics are stable. A supported core includes the accessible reporting journey, predictable hosting costs and a tested recovery path. The first addition after that is the remediation queue, followed by period comparison.
+
+Defer framework migration, distributed ingestion, additional publication targets, and a longer IndexedDB deadline until measured constraints justify them. Evaluate ticket-system integrations after the handoff export proves useful. Require a dependable external evidence source for patch lineage or minimum-fix claims. [Remediation data boundary](remediation-rollup-spike.md) · [Architecture decision](pipeline-architecture-review.md)
+
+## Historical context
+
+GitHub issue #68 is closed. The owner approved public demo data for the named lab and retained the published release tags. The decision and its scope are recorded in the issue. [Owner decision](https://github.com/nathanmcnulty/defender-reporting/issues/68#issuecomment-7176300401)
+
+Use the [December review backlog](review-backlog.md) for earlier defects, implementation and lab receipts. The earlier triage below is preserved as a dated record.
+
+<details>
+<summary>November review and earlier planning notes</summary>
 
 ## Triage snapshot, November 24, 2026
 
@@ -135,3 +153,5 @@ and #92 runtime acceptance remain separate work with their existing gates.
 Use issues for concrete work and this document for order and product direction. Link verified review findings as they arrive; do not turn every idea into a promised feature. Update the roadmap when a decision or accepted result changes the next useful step.
 
 Planning snapshot: current main `69e5cfd53e5f1e6c8b762c86cb5b3967b3359e98`, open issues #67/#68/#69/#70/#92, and draft PR #98. The [October import/Dual measurements](archive/import-dual-measurements-2026-10-28.md), [dashboard review](dashboard-performance-review.md), and [test guide](../tests/README.md) provide context with their own evidence limits. Older observations are not current performance guarantees, and this roadmap does not close any issue.
+
+</details>
