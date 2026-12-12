@@ -3178,7 +3178,7 @@ function Test-CompiledBoundedContentNormalizationExpandedParity {
     finally { if (Test-Path -LiteralPath $tempRoot) { Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue } }
 }
 
-function Test-NormalizationRejectsInvalidContentReferences {
+function Test-NormalizationRejectsInvalidContentReference {
     [CmdletBinding()]
     param()
     $root = [IO.Directory]::CreateTempSubdirectory().FullName
@@ -3234,4 +3234,48 @@ function Test-NormalizationRejectsInvalidContentReferences {
         }
     }
     finally { Remove-Item $root -Recurse -Force }
+}
+
+function Test-NormalizationNewestWindowEvidence {
+    [CmdletBinding()]
+    param()
+    $rows = foreach ($case in @(
+        @('01','10','NEW'), @('03','06','OLD'),
+        @('14','19','EARLY'), @('17','21','LATER'), @('18','21','TIE-A'), @('18','21','TIE-B'),
+        @('26','27','FINAL-A'), @('26','27','FINAL-B')
+    )) {
+        $row = Get-TestVulnRow -Id 'merged' -CveId 'CVE-2026-1234' -SnapshotDate "2026-05-$($case[0])" -Version '1'
+        $row.LastSeenTimestamp = "2026-05-$($case[1])"
+        $row.RecommendedSecurityUpdate = $case[2]
+        $row.RecommendedSecurityUpdateId = if ($case[2] -like 'FINAL*') { 'same' } else { $case[2] }
+        $row
+    }
+    $expected = $null
+    foreach ($order in @(0..7),@(7..0),@(2,6,0,3,7,1,5,4)) {
+        $orderedRows = $rows[$order]
+        $merged = @(Merge-VulnObservedWindowRows -Rows $orderedRows)
+        $summary = ($merged | ForEach-Object { "$($_.FirstSeenTimestamp)/$($_.LastSeenTimestamp)/$($_.RecommendedSecurityUpdate)" }) -join ','
+        Assert-True ($summary -cmatch '^2026-05-01/2026-05-10/NEW,2026-05-14/2026-05-21/TIE-B,2026-05-26/2026-05-27/FINAL-[AB]$') "Wrong window evidence. $summary"
+        if (!$expected) { $expected = $summary }
+        Assert-True ($summary -ceq $expected) 'Row metadata changed with source order.'
+
+        $root = [IO.Directory]::CreateTempSubdirectory().FullName
+        try {
+            Write-NdjsonRecordsFile -Path (Get-VulnCurrentPath $root) -Records @($orderedRows[0])
+            Write-NdjsonRecordsFile -Path (Get-VulnHistoryRowsPath -BasePath $root -PeriodKey '2026Q2') -Records $orderedRows[1..7]
+            Publish-VulnContentStoreUnlocked -BasePath $root
+            foreach ($disable in $false,$true) {
+                $path = "$root/payload-$disable.json.gz"
+                $result = ConvertTo-NormalizedData -DataPath $root -VulnOutputPath "$root/rows.json" -PayloadOutputPath $path -ConsumeLookupsOnPayloadClose -Machines @{} -AdvancedHuntingData @{} -DisableCompiledContentNormalization:$disable
+                Assert-True ($result.VulnCount -eq 3) 'Expected three disjoint intervals.'
+                if (!$disable) { Assert-True ($null -ne $result.CompiledMemoryTelemetry) 'Expected compiled projection.' }
+                $payload = Read-GzipTextFile $path | ConvertFrom-Json -DateKind String
+                $actual = ($payload.vulns | ForEach-Object {
+                    "$($payload.lookups.dates[$_[4]])/$($payload.lookups.dates[$_[5]])/$($payload.lookups.updates[$_[7]].n)"
+                } | Sort-Object) -join ','
+                Assert-True ($actual -ceq $expected) "Unexpected payload evidence. Expected $expected, got $actual"
+            }
+        }
+        finally { Remove-Item $root -Recurse -Force }
+    }
 }

@@ -10,13 +10,14 @@ $repo = Split-Path $PSScriptRoot -Parent
 $generator = "$repo/Generate-VulnerabilityDashboard.ps1"
 
 function Invoke-LocalGenerator {
-    param([string]$Root, [string]$Mode)
+    param([string]$Root, [string]$Mode, [switch]$SkipObservedWindowMerge)
     [array]$options = switch ($Mode) {
         NormalizeOnly { '-NormalizeOnly', '-NormalizedPayloadOutputPath', "$Root/result.json.gz" }
         Hosted { '-SplitAssets' }
         Dual { '-DualPackage', '-HostedOutputPath', "$Root/hosted.html" }
     }
-    $log = & pwsh -NoProfile -File $generator '-ExportMachineData:$false' -DirectoryPath $Root -SkipObservedWindowMerge -OutputPath "$Root/report.html" -DiagnosticPhaseLogPath "$Root/log.tsv" @options 2>&1 | Out-String
+    if ($SkipObservedWindowMerge) { $options += '-SkipObservedWindowMerge' }
+    $log = & pwsh -NoProfile -File $generator '-ExportMachineData:$false' -DirectoryPath $Root -OutputPath "$Root/report.html" -DiagnosticPhaseLogPath "$Root/log.tsv" @options 2>&1 | Out-String
     if ($LASTEXITCODE) { throw $log }
     $peaks = [regex]::Matches((Get-Content "$Root/log.tsv" -Raw), '"process_peak_working_set_bytes":(\d+)')
     $peak = ($peaks | ForEach-Object { [long]$_.Groups[1].Value } | Measure-Object -Maximum).Maximum
@@ -27,7 +28,9 @@ function Invoke-LocalGenerator {
 function Test-InventoryRefresh {
     param([string]$WorkPath)
     $root = (New-Item "$WorkPath/inventory" -ItemType Directory).FullName
-    $rows = foreach ($id in 'device-001','device-002') {
+    # Independent cold processes must produce the same merged reference order.
+    $rows = foreach ($number in 1..16) {
+        $id = 'device-' + $number.ToString('D3')
         $row = Get-TestVulnRow -Id $id -CveId 'CVE-2026-0001' -SnapshotDate '2026-05-01' -Version '1'
         $row.DeviceId = $id
         $row
@@ -63,8 +66,8 @@ function Test-InventoryRefresh {
                 Assert-True ($log -match 'Refreshed cached inventory column' -and $log -notmatch 'falling back') "Expected column refresh on $phase."
             }
             $data = Read-GzipTextFile "$path/result.json.gz" | ConvertFrom-Json -DateKind String
-            Assert-True ($data.lookups.inventory.Count -eq $inventory.Count -and $data.vulns.d.Count -eq 2) "Wrong inventory count on $phase."
-            foreach ($i in 0,1) {
+            Assert-True ($data.lookups.inventory.Count -eq $inventory.Count -and $data.vulns.d.Count -eq $rows.Count) "Wrong inventory count on $phase."
+            foreach ($i in 0..($rows.Count - 1)) {
                 $id = $data.lookups.devices[$data.vulns.d[$i]].id
                 $index = $data.vulns.iv[$i]
                 if (!$inventory.ContainsKey($id)) {
@@ -96,7 +99,7 @@ try {
             $root = "$work/$count-$mode"
             Copy-Item $source $root -Recurse
             Initialize-RegressionDashboardLibraryCache -BasePath $root
-            $cold = Invoke-LocalGenerator $root $mode
+            $cold = Invoke-LocalGenerator $root $mode -SkipObservedWindowMerge
             Assert-True ($cold -notmatch 'Reusing cached normalized') 'Expected cold generation.'
             $entry = Get-NormalizedPayloadCacheEntry -BasePath $root -SkipObservedWindowMerge
             Assert-True ($entry.Manifest.VulnCount -eq $count -and $entry.Manifest.CveCount -eq $count -and $entry.Manifest.DeviceCount -eq 1) 'Unexpected manifest counts.'
@@ -119,7 +122,7 @@ try {
                     Assert-True ($inspection.PayloadRowCount -eq $count -and $inspection.PayloadSha256 -eq $hash) "Payload mismatch in $file"
                 }
             }
-            $warm = Invoke-LocalGenerator $root NormalizeOnly
+            $warm = Invoke-LocalGenerator $root NormalizeOnly -SkipObservedWindowMerge
             Assert-True ($warm -match 'Reusing cached normalized payload' -and (Get-FileSha256Hex "$root/result.json.gz") -eq $hash) 'Failed warm payload reuse.'
         }
     }

@@ -5059,10 +5059,20 @@ function Write-MergedVulnContentStoreRefs {
 
     # Validate even references that would be absorbed by a newer observation.
     $dictionaryPath = Get-VulnContentDictionaryPath -BasePath $BasePath
-    $deviceCount = 0
-    $templateCount = 0
-    Read-VulnContentDictionaryArrayEntries -Path $dictionaryPath -PropertyName deviceProfiles | ForEach-Object { $deviceCount++ }
-    Read-VulnContentDictionaryArrayEntries -Path $dictionaryPath -PropertyName contentTemplates | ForEach-Object { $templateCount++ }
+    # Tie-breakers must survive dictionary reindexing. Retain only the update ID
+    # and fixed-size digests of the v1 projections, never the expanded records.
+    $deviceDigests = [System.Collections.Generic.List[byte[]]]::new()
+    $templateDigests = [System.Collections.Generic.List[byte[]]]::new()
+    $updateIds = [System.Collections.Generic.List[string]]::new()
+    Read-VulnContentDictionaryArrayEntries -Path $dictionaryPath -PropertyName deviceProfiles | ForEach-Object {
+        $deviceDigests.Add([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($_.ToString([Newtonsoft.Json.Formatting]::None))))
+    }
+    Read-VulnContentDictionaryArrayEntries -Path $dictionaryPath -PropertyName contentTemplates | ForEach-Object {
+        $templateDigests.Add([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($_.ToString([Newtonsoft.Json.Formatting]::None))))
+        $updateIds.Add([string]$_['rid'])
+    }
+    $deviceCount = $deviceDigests.Count
+    $templateCount = $templateDigests.Count
 
     $partitionDir = Join-Path ([System.IO.Path]::GetTempPath()) ('owref-' + [System.Guid]::NewGuid().ToString('N'))
     [void](New-Item -ItemType Directory -Path $partitionDir -Force)
@@ -5156,13 +5166,17 @@ function Write-MergedVulnContentStoreRefs {
             }
 
             foreach ($identityKey in @($refsByIdentity.psbase.Keys)) {
-                $items = @($refsByIdentity[$identityKey] | Sort-Object { [string]$_[3] }, { [string]$_[4] })
+                $items = @($refsByIdentity[$identityKey])
                 foreach ($mergedRef in @(Merge-VulnObservedWindowSequence `
                         -Items $items `
                         -AllowedGapDays $AllowedGapDays `
                         -GetWindow {
                             param($item)
                             Get-NormalizedVulnSeenWindow -FirstSeenValue ([string]$item[3]) -LastSeenValue ([string]$item[4])
+                        } `
+                        -GetTieKey {
+                            param($item)
+                            $updateIds[$item[2]] + [char]0 + [Convert]::ToHexString($templateDigests[$item[2]]) + [Convert]::ToHexString($deviceDigests[$item[1]])
                         } `
                         -CreateItem {
                             param($item)
@@ -5174,12 +5188,6 @@ function Write-MergedVulnContentStoreRefs {
                             $merged[3] = $firstSeenTimestamp
                             $merged[4] = $lastSeenTimestamp
                             $merged
-                        } `
-                        -FinalizeItem {
-                            param($item, $window)
-                            $item[3] = $window.FirstSeenTimestamp
-                            $item[4] = $window.LastSeenTimestamp
-                            $item
                         })) {
                     ,$mergedRef
                 }
@@ -9399,13 +9407,13 @@ function Merge-VulnObservedWindowSequence {
         [scriptblock]$GetWindow,
 
         [Parameter(Mandatory = $true)]
+        [scriptblock]$GetTieKey,
+
+        [Parameter(Mandatory = $true)]
         [scriptblock]$CreateItem,
 
         [Parameter(Mandatory = $true)]
         [scriptblock]$CreateMergedItem,
-
-        [Parameter(Mandatory = $true)]
-        [scriptblock]$FinalizeItem,
 
         [Parameter(Mandatory = $false)]
         [ValidateRange(0, 30)]
@@ -9423,31 +9431,39 @@ function Merge-VulnObservedWindowSequence {
         return @($singleItemList)
     }
 
+    # Sort normalized bounds so reversed timestamps cannot split a connected interval.
+    $observations = @(foreach ($item in $itemArray) {
+        $window = & $GetWindow $item
+        [PSCustomObject]@{ Item = $item; Window = $window }
+    })
+    $observations = @($observations | Sort-Object { $_.Window.FirstSeenTimestamp }, { $_.Window.LastSeenTimestamp })
     $mergedItems = [System.Collections.Generic.List[object]]::new()
-    $current = & $CreateItem $itemArray[0]
-    $currentWindow = & $GetWindow $current
+    $winner = $observations[0]
+    $currentWindow = $winner.Window
 
-    for ($index = 1; $index -lt $itemArray.Count; $index++) {
-        $candidate = $itemArray[$index]
-        $candidateWindow = & $GetWindow $candidate
-
+    for ($index = 1; $index -lt $observations.Count; $index++) {
+        $candidate = $observations[$index]
+        $candidateWindow = $candidate.Window
         if (Test-VulnObservedWindowMergeable -CurrentWindow $currentWindow -CandidateWindow $candidateWindow -AllowedGapDays $AllowedGapDays) {
-            $mergedFirstSeen = Get-MinVulnDate -Primary $currentWindow.FirstSeenTimestamp -Secondary $candidateWindow.FirstSeenTimestamp
-            $mergedLastSeen = Get-MaxVulnDate -Primary $currentWindow.LastSeenTimestamp -Secondary $candidateWindow.LastSeenTimestamp
-            $current = & $CreateMergedItem $candidate $mergedFirstSeen $mergedLastSeen
+            # Rank original evidence by last day, then first day. Exact ties use
+            # ordinal update ID and stable content/device digests, never source order.
+            $rank = [string]::CompareOrdinal($candidateWindow.LastSeenTimestamp, $winner.Window.LastSeenTimestamp)
+            if ($rank -eq 0) { $rank = [string]::CompareOrdinal($candidateWindow.FirstSeenTimestamp, $winner.Window.FirstSeenTimestamp) }
+            if ($rank -eq 0) { $rank = [string]::CompareOrdinal((& $GetTieKey $candidate.Item), (& $GetTieKey $winner.Item)) }
+            if ($rank -gt 0) { $winner = $candidate }
             $currentWindow = [PSCustomObject]@{
-                FirstSeenTimestamp = $mergedFirstSeen
-                LastSeenTimestamp = $mergedLastSeen
+                FirstSeenTimestamp = $currentWindow.FirstSeenTimestamp
+                LastSeenTimestamp = $winner.Window.LastSeenTimestamp
             }
             continue
         }
 
-        $mergedItems.Add((& $FinalizeItem $current $currentWindow))
-        $current = & $CreateItem $candidate
+        $mergedItems.Add((& $CreateMergedItem $winner.Item $currentWindow.FirstSeenTimestamp $currentWindow.LastSeenTimestamp))
+        $winner = $candidate
         $currentWindow = $candidateWindow
     }
 
-    $mergedItems.Add((& $FinalizeItem $current $currentWindow))
+    $mergedItems.Add((& $CreateMergedItem $winner.Item $currentWindow.FirstSeenTimestamp $currentWindow.LastSeenTimestamp))
     return @($mergedItems)
 }
 
@@ -9481,7 +9497,7 @@ function Merge-VulnObservedWindowRows {
 
     $mergedRows = [System.Collections.Generic.List[object]]::new()
     foreach ($identityKey in @($rowsByIdentity.Keys | Sort-Object)) {
-        $items = @($rowsByIdentity[$identityKey] | Sort-Object FirstSeenTimestamp, LastSeenTimestamp)
+        $items = @($rowsByIdentity[$identityKey])
         if ($items.Count -eq 0) { continue }
 
         foreach ($mergedRow in @(Merge-VulnObservedWindowSequence `
@@ -9493,6 +9509,14 @@ function Merge-VulnObservedWindowRows {
                         -FirstSeenValue (Get-VulnPropertyValue -InputObject $item -Name 'FirstSeenTimestamp') `
                         -LastSeenValue (Get-VulnPropertyValue -InputObject $item -Name 'LastSeenTimestamp')
                 } `
+                -GetTieKey {
+                    param($item)
+                    $template = ConvertTo-VulnContentTemplate -Row $item
+                    $device = ConvertTo-VulnDeviceProfileTemplate -Row $item
+                    $templateHash = [Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $template -Compress -Depth 20)))
+                    $deviceHash = [Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $device -Compress -Depth 20)))
+                    $template.rid + [char]0 + [Convert]::ToHexString($templateHash) + [Convert]::ToHexString($deviceHash)
+                } `
                 -CreateItem {
                     param($item)
                     Copy-VulnRecord -Record $item
@@ -9503,10 +9527,6 @@ function Merge-VulnObservedWindowRows {
                     $merged.FirstSeenTimestamp = $firstSeenTimestamp
                     $merged.LastSeenTimestamp = $lastSeenTimestamp
                     $merged
-                } `
-                -FinalizeItem {
-                    param($item)
-                    $item
                 })) {
             $mergedRows.Add($mergedRow)
         }
