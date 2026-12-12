@@ -899,38 +899,34 @@ function isDateFilterDefault(state = filterState) {
     return state.datePreset === '1w';
 }
 
-function getDeviceSelectionLabelCount(state = filterState) {
-    return state.deviceNames.length;
-}
-
 function formatFilterSelectionProgress(selectedCount, totalCount) {
     return `${selectedCount.toLocaleString()} of ${totalCount.toLocaleString()} selected`;
 }
 
 function getScopedFilterOptionCount(filterKey, state = filterState) {
-    return getScopedFilterOptions(filterKey, state).length;
+    return filterKey === 'filterDeviceName'
+        ? getScopedDeviceKeys(state).size
+        : getScopedFilterOptions(filterKey, state).length;
 }
 
-function getFilterSelectionCount(filterKey, state = filterState, totalCount = null) {
-    const config = FILTER_POPOVER_CONFIG[filterKey];
-    if (!config || !config.stateKey || filterKey === 'date') {
-        return 0;
-    }
+function formatDevicePill(state) {
+    const values = state.deviceNames;
+    const search = state.deviceSearch ? `Search “${state.deviceSearch}”` : '';
+    if (!state.hasDeviceNames) return search ? `None · ${search}` : 'None';
 
-    if (!state[config.hasAnyKey]) {
-        return 0;
-    }
+    // When opening the picker its sorted records already describe this scope.
+    const pickerOpen = activeFilterPopoverKey === 'filterDeviceName' && state === filterState;
+    const keys = pickerOpen ? null : getScopedDeviceKeys(state);
+    const total = pickerOpen ? activeFilterPopoverOptions.length : keys.size;
+    if (!values.length) return search || `All (${total.toLocaleString()})`;
 
-    const values = state[config.stateKey] || [];
-    if (values.length > 0) {
-        return values.length;
-    }
-
-    if (typeof totalCount === 'number') {
-        return totalCount;
-    }
-
-    return getScopedFilterOptionCount(filterKey, state);
+    const visible = pickerOpen
+        ? activeFilterPopoverOptions.reduce((n, option) => n + Number(state.deviceNameSet.has(option.value)), 0)
+        : values.reduce((n, value) => n + Number(keys.has(value)), 0);
+    const hidden = values.length - visible;
+    const selection = values.length === 1 ? getFilterOptionLabel('filterDeviceName', values[0])
+        : `${values.length.toLocaleString()} selected`;
+    return [selection, hidden ? `${hidden} outside scope` : '', search].filter(Boolean).join(' · ');
 }
 
 function getFilterPillValue(filterKey, state = filterState) {
@@ -938,15 +934,7 @@ function getFilterPillValue(filterKey, state = filterState) {
         return formatDateLabel(state);
     }
 
-    if (filterKey === 'filterDeviceName') {
-        const totalCount = getScopedFilterOptionCount(filterKey, state);
-        const selectedCount = getFilterSelectionCount(filterKey, state, totalCount);
-        if (selectedCount === totalCount && totalCount > 0) {
-            return `All (${totalCount.toLocaleString()})`;
-        }
-
-        return formatFilterSelectionProgress(selectedCount, totalCount);
-    }
+    if (filterKey === 'filterDeviceName') return formatDevicePill(state);
 
     const config = FILTER_POPOVER_CONFIG[filterKey];
     const values = config && config.stateKey ? state[config.stateKey] : [];
@@ -963,6 +951,7 @@ function getFilterPillValue(filterKey, state = filterState) {
 }
 
 function isFilterActive(filterKey, state = filterState) {
+    if (filterKey === 'filterDeviceName' && state.deviceSearch) return true;
     if (filterKey === 'date') {
         return !isDateFilterDefault(state);
     }

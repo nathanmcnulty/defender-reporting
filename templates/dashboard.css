@@ -150,6 +150,12 @@ body {
     color: var(--color-critical);
 }
 
+.scope-summary, .chart-summary, #emptyReport {
+    color: var(--color-text-secondary);
+    margin: var(--spacing-md) 0;
+    overflow-wrap: anywhere;
+}
+
 /* Stats Summary */
 .stats-summary {
     display: grid;

@@ -641,6 +641,7 @@ function getRemediationTablePager() {
             containerId: 'remediationTableBody',
             scrollInfoId: 'remediationScrollInfo',
             pageSize: TABLE_PAGE_SIZE,
+            emptyStateHtml: '<tr><td colspan="8">No matching results.</td></tr>',
             allItemsLabel: 'rows',
             appendRange: appendRemediationRows
         });

@@ -5,6 +5,8 @@
 /**
  * Initialize the dashboard on page load
  */
+let dashboardDataLoaded = false;
+
 async function init() {
     const initStart = performance.now();
     console.time('[perf] init total');
@@ -34,6 +36,7 @@ async function init() {
         buildDeviceFilterCatalog();
         populateFilters();
     }
+    dashboardDataLoaded = true;
     updateDataQualitySummary();
     initializeReportNavigationControls();
     applyUrlViewState();
@@ -103,6 +106,7 @@ function renderRemediationsByDeviceReport() {
 }
 
 function renderReport(reportId, force = false) {
+    if (reportId === activeReportId) updateStats(reportId);
     if (!force && !dirtyReports.has(reportId) && initializedReports.has(reportId)) {
         publishDashboardDiagnostics();
         return;

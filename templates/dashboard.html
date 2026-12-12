@@ -10,6 +10,7 @@ __CSS_BLOCK__
     <main class="container" id="dashboardMain">
         <div id="dashboardStatus" class="dashboard-status" role="status" aria-live="polite" hidden></div>
 
+        <p id="scopeSummary" class="scope-summary" role="status"></p>
         <!-- Stats Summary -->
         <div class="stats-summary" id="statsSummary" aria-live="polite" aria-label="Vulnerability statistics">
             <div class="stat-card critical">
@@ -112,6 +113,10 @@ __CSS_BLOCK__
             </div>
         </div>
 
+        <div id="emptyReport" role="status" hidden>
+            <span id="emptyReportMessage"></span>
+            <button type="button" class="clear-filters-btn" id="resetEmptyReport">Reset filters</button>
+        </div>
         <!-- Active Vulnerabilities Report Section -->
         <div id="active-vulnerabilities-section" class="report-section active">
             <!-- Chart -->

@@ -272,6 +272,20 @@ function getScopedFilterOptions(filterKey, state = filterState) {
     return options;
 }
 
+function getScopedDeviceKeys(state) {
+    // Match the picker scope without generating labels, search strings or sorted records.
+    const scoped = state.deviceSearchNormalized ? { ...state, deviceSearchNormalized: '' } : state;
+    const keys = new Set();
+    for (let index = 0; index < vulnerabilityData.length; index++) {
+        const row = vulnerabilityData[index];
+        if (!keys.has(row._deviceFilterKey) && matchesFilterStateDate(row, scoped)
+            && matchesFilterStateNonDate(row, scoped, 'filterDeviceName')) {
+            keys.add(row._deviceFilterKey);
+        }
+    }
+    return keys;
+}
+
 function computeScopedFilterOptions(filterKey, scopedState) {
 
     if (filterKey === 'filterDeviceName') {
@@ -379,6 +393,7 @@ function getDraftSelectedCount(filterKey) {
 }
 
 function isFilterDefaultState(filterKey, state = filterState) {
+    if (filterKey === 'filterDeviceName' && state.deviceSearch) return false;
     if (filterKey === 'date') {
         return isDateFilterDefault(state);
     }
@@ -399,6 +414,7 @@ function isActiveFilterPopoverDirty() {
             || filterPopoverDraftState.endDate !== filterState.endDate;
     }
 
+    if (activeFilterPopoverKey === 'filterDeviceName' && filterState.deviceSearch !== filterPopoverDraftState.deviceSearch) return true;
     const config = FILTER_POPOVER_CONFIG[activeFilterPopoverKey];
     return filterPopoverDraftState[config.hasAnyKey] !== filterState[config.hasAnyKey]
         || !areStringArraysEqual(filterPopoverDraftState[config.stateKey], filterState[config.stateKey]);
@@ -662,7 +678,11 @@ function updateFilterPopoverSummary() {
     const totalCount = activeFilterPopoverOptions.length;
     const selectedCount = getDraftSelectedCount(activeFilterPopoverKey);
     if (subtitle) {
-        subtitle.textContent = formatFilterSelectionProgress(selectedCount, totalCount);
+        const hidden = filterPopoverDraftState.deviceNames.length - selectedCount;
+        const search = filterPopoverDraftState.deviceSearch;
+        subtitle.textContent = [formatFilterSelectionProgress(selectedCount, totalCount),
+            hidden > 0 ? `${hidden} outside scope` : '',
+            search ? `Saved search “${search}” applies. Reset Filter clears it.` : ''].filter(Boolean).join(' · ');
     }
 
     if (!summary) {
@@ -991,6 +1011,10 @@ function attachEventListeners() {
     document.getElementById('copyViewLinkButton')?.addEventListener('click', handleCopyViewLinkClick);
     document.querySelectorAll('.report-mode-button').forEach(button => {
         button.addEventListener('click', handleRemediationReportModeChange);
+    });
+    document.getElementById('resetEmptyReport')?.addEventListener('click', () => {
+        handleClearAllFilters();
+        document.getElementById('filterPillDate').focus();
     });
     document.getElementById('clearAllFiltersButton')?.addEventListener('click', handleClearAllFilters);
     document.querySelectorAll('.filter-pill').forEach(button => {

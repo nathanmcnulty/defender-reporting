@@ -182,6 +182,7 @@ function getRemediationDetailsPager() {
             containerId: 'remediationDetailsTableBody',
             scrollInfoId: 'remediationDetailsScrollInfo',
             pageSize: TABLE_PAGE_SIZE,
+            emptyStateHtml: '<tr><td colspan="6">No matching results.</td></tr>',
             allItemsLabel: 'rows',
             appendRange: appendRemediationDetailsRows
         });

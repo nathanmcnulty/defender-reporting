@@ -23,8 +23,19 @@ function capturePdfReportSnapshot(selectedReport) {
     return {
         section: section.cloneNode(true),
         stats: stats.cloneNode(true),
+        scope: document.getElementById('scopeSummary')?.textContent,
         chartImage: canvas ? canvas.toDataURL('image/png') : null
     };
+}
+
+function appendPdfStats(headerDiv, snapshot) {
+    const statsClone = snapshot.stats;
+    if (snapshot.scope) {
+        const scope = document.createElement('p');
+        scope.textContent = snapshot.scope;
+        headerDiv.appendChild(scope);
+    }
+    headerDiv.appendChild(statsClone);
 }
 
 async function capturePdfHeaderImage(headerDiv) {
@@ -270,8 +281,7 @@ async function exportCardBasedReportToPdf(selectedReport, reportName, snapshot =
     title.style.marginBottom = '20px';
     headerDiv.appendChild(title);
     
-    const statsClone = snapshot.stats;
-    headerDiv.appendChild(statsClone);
+    appendPdfStats(headerDiv, snapshot);
     
     const headerImg = await capturePdfHeaderImage(headerDiv);
     
@@ -504,8 +514,7 @@ async function exportTableBasedReportToPdf(selectedReport, reportName, snapshot 
     title.style.marginBottom = '20px';
     headerDiv.appendChild(title);
     
-    const statsClone = snapshot.stats;
-    headerDiv.appendChild(statsClone);
+    appendPdfStats(headerDiv, snapshot);
     
     const headerImg = await capturePdfHeaderImage(headerDiv);
     
