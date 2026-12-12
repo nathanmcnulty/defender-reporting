@@ -846,6 +846,8 @@ function Test-BulkSnapshotSelectedCleanup {
 
         $result = Publish-VulnStoreFromBulkSnapshot -BasePath $root -SnapshotFilePaths $selected -RemoveSnapshotFiles
         Assert-True ($result.CurrentRows -eq 2 -and $result.DownloadedFiles -eq 2) 'Expected both selected parts on retry.'
+        $skipped = Publish-VulnStoreFromBulkSnapshot -BasePath $root -SnapshotFilePaths @($pins[2].Path) -RemoveSnapshotFiles
+        Assert-True (-not $skipped.RemovedSnapshotFiles) 'Skipped same-date input should not be removed.'
         foreach ($pin in $pins) {
             if ($pin.Path -in $selected) {
                 Assert-True (-not (Test-Path -LiteralPath $pin.Path)) 'Selected input survived successful cleanup.'
@@ -893,6 +895,29 @@ function Test-BulkSnapshotImportMultipartSnapshot {
 
         Assert-True (Test-IsLegacyVulnSnapshotFileName -Name 'VulnExport_1_2026-01-01_part_0.json.gz') 'Expected multipart legacy snapshot names to be recognized.'
         Assert-True (Test-IsLegacyVulnSnapshotFileName -Name 'VulnExport_1_2026-01-02.json.gz') 'Expected legacy single-part snapshot names to remain recognized.'
+
+        $pins = @(Get-VulnLegacySnapshotFile -BasePath $tempRoot | Get-FileHash)
+        $failed = $false
+        try {
+            & {
+                function Publish-VulnContentStoreUnlocked { throw 'injected post-raw failure' }
+                Publish-VulnStoreFromBulkSnapshot -BasePath $tempRoot -RemoveSnapshotFiles
+            }
+        }
+        catch { $failed = $_.Exception.Message -like '*injected post-raw failure*' }
+        Assert-True $failed 'Expected interruption after multi-date raw commit.'
+        foreach ($pin in $pins) {
+            Assert-True ((Get-FileHash -LiteralPath $pin.Path).Hash -eq $pin.Hash) 'Multi-date failure changed a source file.'
+        }
+        # A changed older input is a backfill, not the pending retry.
+        $older = $pins[0].Path
+        $bytes = [IO.File]::ReadAllBytes($older)
+        [IO.File]::AppendAllText($older, ' ')
+        $rejected = $false
+        try { Publish-VulnStoreFromBulkSnapshot -BasePath $tempRoot -RemoveSnapshotFiles }
+        catch { $rejected = $_.Exception.Message -like '*older than*' }
+        Assert-True $rejected 'Changed input bypassed the backfill guard.'
+        [IO.File]::WriteAllBytes($older, $bytes)
 
         $publishResult = Publish-VulnStoreFromBulkSnapshot -BasePath $tempRoot -RemoveSnapshotFiles
         $storeRows = @(Read-VulnStoreRow -BasePath $tempRoot)
