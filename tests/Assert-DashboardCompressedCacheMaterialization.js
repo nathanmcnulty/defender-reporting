@@ -4,8 +4,8 @@ const { createDocumentStub, loadDashboardHarness } = require('./helpers/dashboar
 function assertDerivedDateParity() {
     const dashboard = loadDashboardHarness(`module.exports = {
         formatDateYMD, applyDerivedVulnerabilityFields, getFirstSeenDate, getLastSeenDate,
-        getMachineLastSeenDate, getRowLatestActivityDate, hasKnownPatchEvidence,
-        getEffectiveOpenEndDate, getRemediationDate, buildRemediationString,
+        getMachineLastSeenDate, getRowLatestActivityDate, hasInferredResolution,
+        getEffectiveOpenEndDate, getInferredResolutionObservationDate, buildRemediationString,
         quality: () => dataQualitySummary, latest: () => mostRecentLastSeenDate
     };`);
     for (const [input, expected] of [
@@ -45,8 +45,8 @@ function assertDerivedDateParity() {
         row('cached-date', { _firstSeenDate: '2026-02-15', _lastSeenDate: '2026-02-16', MachineInfo: { lastSeen: '2026-02-17' } })];
     const temporal = rows.map(value => ({
         first: dashboard.getFirstSeenDate(value), machine: dashboard.getMachineLastSeenDate(value),
-        latest: dashboard.getRowLatestActivityDate(value), patch: dashboard.hasKnownPatchEvidence(value),
-        end: dashboard.getEffectiveOpenEndDate(value), remediation: dashboard.getRemediationDate(value),
+        latest: dashboard.getRowLatestActivityDate(value), patch: dashboard.hasInferredResolution(value),
+        end: dashboard.getEffectiveOpenEndDate(value), remediation: dashboard.getInferredResolutionObservationDate(value),
         text: dashboard.buildRemediationString(value)
     }));
     const source = JSON.stringify(rows.map(value => [value.FirstSeenTimestamp, value.LastSeenTimestamp, value.MachineInfo, value.CveId, value.SoftwareVendor, value.SoftwareName, value.SoftwareVersion]));

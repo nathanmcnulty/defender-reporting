@@ -316,7 +316,7 @@ function getRemediationDetailsData() {
     if (cache.remediationDetailsData) return cache.remediationDetailsData;
 
     const remediationByDate = {};
-    const remediationRows = getProvenRemediationRows();
+    const remediationRows = getInferredResolutionRows();
 
     remediationRows.forEach(v => {
         const lastSeenDate = v._remediationDate;
@@ -383,7 +383,7 @@ function getRemediationChartData() {
     const deviceCounts = [];
     const remediationIndex = new Map();
 
-    getProvenRemediationRows().forEach(v => {
+    getInferredResolutionRows().forEach(v => {
         const lastSeenDate = v._remediationDate;
         if (!remediationIndex.has(lastSeenDate)) remediationIndex.set(lastSeenDate, []);
         remediationIndex.get(lastSeenDate).push(v);

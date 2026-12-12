@@ -72,7 +72,7 @@ __CSS_BLOCK__
                     </div>
                     <select id="reportSelector" class="report-selector-native" aria-label="Report" hidden>
                         <option value="active-vulnerabilities">Active Vulnerabilities</option>
-                        <option value="remediation-activity">Remediation Activity</option>
+                        <option value="remediation-activity">Inferred Remediation Activity</option>
                         <option value="impact-analysis">Impact Analysis</option>
                         <option value="devices-by-remediation">Devices by Remediation</option>
                         <option value="remediations-by-device">Remediations by Device</option>
@@ -160,17 +160,19 @@ __CSS_BLOCK__
             </div>
             <p class="chart-summary" id="remediationChartSummary"></p>
 
+            <p id="remediationEvidenceNote" class="chart-summary"></p>
+
             <!-- Remediation Details Table -->
             <div class="table-container">
                 <table id="remediationDetailsTable">
                     <thead>
                         <tr>
-                            <th scope="col" aria-sort="none"><button type="button" class="sort-button" data-sort-table="remediation-details" data-column-index="0">Date</button></th>
+                            <th scope="col" aria-sort="none"><button type="button" class="sort-button" data-sort-table="remediation-details" data-column-index="0">Last Vulnerable Observation</button></th>
                             <th scope="col" aria-sort="none"><button type="button" class="sort-button" data-sort-table="remediation-details" data-column-index="1">Remediation</button></th>
                             <th scope="col" class="update-details-column" aria-sort="none"><button type="button" class="sort-button" data-sort-table="remediation-details" data-column-index="2">Update Details</button></th>
-                            <th scope="col" aria-sort="none"><button type="button" class="sort-button" data-sort-table="remediation-details" data-column-index="3">Assets Remediated</button></th>
-                            <th scope="col" aria-sort="none"><button type="button" class="sort-button" data-sort-table="remediation-details" data-column-index="4">Vulnerabilities Remediated</button></th>
-                            <th scope="col" aria-sort="none"><button type="button" class="sort-button" data-sort-table="remediation-details" data-column-index="5">Total Vulnerabilities Remediated</button></th>
+                            <th scope="col" aria-sort="none"><button type="button" class="sort-button" data-sort-table="remediation-details" data-column-index="3">Devices with Inferred Resolutions</button></th>
+                            <th scope="col" aria-sort="none"><button type="button" class="sort-button" data-sort-table="remediation-details" data-column-index="4">Distinct CVEs</button></th>
+                            <th scope="col" aria-sort="none"><button type="button" class="sort-button" data-sort-table="remediation-details" data-column-index="5">Inferred Resolutions</button></th>
                         </tr>
                     </thead>
                     <tbody id="remediationDetailsTableBody">
@@ -247,7 +249,7 @@ __DATA_QUALITY_SECTION__
                 <button id="copyViewLinkButton" type="button" class="footer-action-button" hidden>Copy View Link</button>
                 <div id="remediationReportToolbar" class="report-mode-toolbar" hidden>
                     <div class="report-mode-group" role="group" aria-labelledby="remediationModeLabel">
-                        <span id="remediationModeLabel" class="report-mode-label">Include resolved vulnerabilities</span>
+                        <span id="remediationModeLabel" class="report-mode-label">Include historical findings</span>
                         <div class="report-mode-buttons">
                             <button id="remediationModeRangeButton" type="button" class="report-mode-button" data-remediation-report-mode="range" aria-pressed="false">Yes</button>
                             <button id="remediationModeSnapshotButton" type="button" class="report-mode-button is-active" data-remediation-report-mode="snapshot" aria-pressed="true">No</button>

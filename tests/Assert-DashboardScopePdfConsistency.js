@@ -152,7 +152,7 @@ async function assertSnapshotAndEmptyPdf() {
 }
 
 async function assertCapturedRemediationMode() {
-    for (const report of ['devices-by-remediation', 'remediations-by-device', 'active-vulnerabilities']) {
+    for (const report of ['devices-by-remediation', 'remediations-by-device', 'active-vulnerabilities', 'remediation-activity']) {
         for (const mode of ['snapshot', 'range']) for (const hasWindow of [true, false]) {
             const document = createDocumentStub();
             const button = createStubElement();
@@ -192,8 +192,16 @@ module.exports = { exportToPDF, originalSummary };
             });
             await dashboard.exportToPDF();
             assert.ok(definition, 'Mode disclosure export must reach document generation.');
-            const modeLine = definition.content.find(item => item.text?.[0]?.text === 'Include resolved vulnerabilities: ');
-            if (report === 'active-vulnerabilities') {
+            const modeLine = definition.content.find(item => item.text?.[0]?.text === 'Include historical findings: ');
+            const evidenceNote = definition.content.find(item => typeof item.text === 'string'
+                && item.text.startsWith('Resolution is inferred'));
+            if (report === 'remediation-activity') {
+                assert.match(evidenceNote.text, /last vulnerable observation date/);
+                assert.match(evidenceNote.text, /30 days and is excluded from inferred resolutions/);
+            } else {
+                assert.strictEqual(evidenceNote, undefined);
+            }
+            if (report === 'active-vulnerabilities' || report === 'remediation-activity') {
                 assert.strictEqual(modeLine, undefined, 'A device-report mode must not be attached to unrelated reports.');
                 continue;
             }
@@ -201,7 +209,7 @@ module.exports = { exportToPDF, originalSummary };
             assert.ok(definition.content.some(item => item.text === dashboard.originalSummary), 'PDF must reuse the captured UI scope explanation.');
             assert.ok(!JSON.stringify(definition).includes('2099'), 'Asynchronous mode/date mutation must not change the scope labels.');
             if (!hasWindow) assert.ok(dashboard.originalSummary.includes('No date range is selected') && dashboard.originalSummary.includes('2026-01-02'));
-            else if (mode === 'snapshot') assert.ok(dashboard.originalSummary.includes('Resolved items from earlier in the range are excluded'));
+            else if (mode === 'snapshot') assert.ok(dashboard.originalSummary.includes('Findings no longer treated as open on that date are excluded'));
             else assert.ok(dashboard.originalSummary.includes('Including vulnerabilities observed from 2026-01-01 through 2026-01-02'));
         }
     }

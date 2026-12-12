@@ -6,6 +6,8 @@
  * Render remediation chart with custom styling
  */
 function renderRemediationChart() {
+    const note = document.getElementById('remediationEvidenceNote');
+    if (note) note.textContent = INFERRED_RESOLUTION_NOTE;
     const canvas = document.getElementById('remediationChart');
     if (!canvas) return;
     
@@ -20,7 +22,7 @@ function renderRemediationChart() {
     const { sortedDates, severityCounts, totalRemediationCounts, deviceCounts } = chartData;
     
     // Find the index where we transition from actual data to projected (dashed) data
-    describeReportChart(canvas, `Remediation events totaled ${totalRemediationCounts.reduce((sum, value) => sum + value, 0)}.`);
+    describeReportChart(canvas, `Inferred resolutions totaled ${totalRemediationCounts.reduce((sum, value) => sum + value, 0)}.`);
     const cutoffIndex = sortedDates.findIndex(date => date > mostRecentLastSeenDate);
     const remDataArrays = [severityCounts.Critical, severityCounts.High, severityCounts.Medium, severityCounts.Low, totalRemediationCounts, deviceCounts];
 
@@ -88,7 +90,7 @@ function renderRemediationChart() {
                         segment: createSegmentStyle(cutoffIndex)
                     },
                     {
-                        label: 'Total Remediations',
+                        label: 'Total Inferred Resolutions',
                         data: totalRemediationCounts,
                         borderColor: '#9c27b0',
                         backgroundColor: 'rgba(156, 39, 176, 0.3)',
@@ -126,7 +128,7 @@ function renderRemediationChart() {
                 plugins: {
                     title: {
                         display: true,
-                        text: 'Remediation Activity Over Time',
+                        text: 'Inferred Resolutions by Last Vulnerable Observation',
                         font: { size: 16 }
                     },
                     legend: {
@@ -143,7 +145,7 @@ function renderRemediationChart() {
                         stacked: false,
                         title: {
                             display: true,
-                            text: 'Remediations'
+                            text: 'Inferred Resolutions'
                         },
                         position: 'left'
                     },
@@ -215,7 +217,7 @@ function createRemediationDetailsRow(data, index) {
     const row = document.createElement('tr');
     row.dataset.rowIndex = String(index);
     row.innerHTML = `
-        <td><button type="button" class="detail-button" aria-haspopup="dialog" aria-label="Details for ${escapeHtml(data.date)} · ${escapeHtml(data.remediation)}">${escapeHtml(data.date)}</button></td>
+        <td><button type="button" class="detail-button" aria-haspopup="dialog" aria-label="Inferred resolution details for ${escapeHtml(data.date)} · ${escapeHtml(data.remediation)}">${escapeHtml(data.date)}</button></td>
         <td>${data.remediationHtml}</td>
         <td class="update-details-column">${data.updateHtml}</td>
         <td>${data.devices.size}</td>

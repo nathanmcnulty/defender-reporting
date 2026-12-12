@@ -31,7 +31,7 @@ module.exports = {
     applyDerivedVulnerabilityFields,
     matchesFilterState,
     getPointInTimeActiveRows,
-    getProvenRemediationRows,
+    getInferredResolutionRows,
     getRemediationChartData,
     getRemediationDetailsData,
     getReportScope,
@@ -108,7 +108,7 @@ module.exports = {
     ]) {
         const state = dashboard.finalizeFilterState({ startDate, endDate });
         dashboard.setDashboardState(state, events, '2025-09-20');
-        assert.deepStrictEqual(Array.from(dashboard.getProvenRemediationRows(), row => row._remediationDate), expected);
+        assert.deepStrictEqual(Array.from(dashboard.getInferredResolutionRows(), row => row._remediationDate), expected);
         const details = dashboard.getRemediationDetailsData();
         assert.deepStrictEqual(Array.from(details, group => group.date).sort(), expected);
         assert.ok(details.every(group => group.details.every(row => row._remediationDate === group.date)));
@@ -118,6 +118,23 @@ module.exports = {
             assert.equal(dashboard.getReportScope('devices-by-remediation').rows.length, 2);
         }
     }
+
+    const evidenceRows = [
+        createTestRow({ _index: 0, DeviceId: 'observed', MachineInfo: { ls: '2025-09-22' } }),
+        createTestRow({ _index: 1, DeviceId: 'inactive', MachineInfo: { ls: '2025-09-20' } }),
+        createTestRow({ _index: 2, DeviceId: 'missing-machine', MachineInfo: null }),
+        createTestRow({ _index: 3, DeviceId: 'observed', FirstSeenTimestamp: '2025-11-01',
+            LastSeenTimestamp: '2025-11-02', MachineInfo: { ls: '2025-11-02' } })
+    ];
+    dashboard.applyDerivedVulnerabilityFields(evidenceRows);
+    const evidenceRange = dashboard.finalizeFilterState({ startDate: '2025-09-15', endDate: '2025-11-02' });
+    dashboard.setDashboardState(evidenceRange, evidenceRows, '2025-11-02');
+    assert.deepStrictEqual(Array.from(dashboard.getInferredResolutionRows(), row =>
+        [row.DeviceId, row._remediationDate, row._machineLastSeenDate]),
+    [['observed', '2025-09-20', '2025-09-22']]);
+    assert.strictEqual(dashboard.getRemediationDetailsData().length, 1);
+    assert.strictEqual(dashboard.getRemediationChartData().totalRemediationCounts.reduce((sum, count) => sum + count), 1);
+    assert.strictEqual(dashboard.getPointInTimeActiveRows().length, 1, 'Reappearance still counts as open.');
 
     const repeatedObservationRows = [
         createTestRow({

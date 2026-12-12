@@ -154,7 +154,7 @@ function buildDeviceBubbleHtml(v) {
         if (mi.dv)  tooltipContent += `<br><span class="tooltip-label">Value:</span> ${escapeHtml(mi.dv)}`;
         if (mi.mb)  tooltipContent += `<br><span class="tooltip-label">Managed By:</span> ${escapeHtml(mi.mb)}`;
         if (mi.aad != null) tooltipContent += `<br><span class="tooltip-label">AAD Joined:</span> ${mi.aad ? 'Yes' : 'No'}`;
-        if (mi.ls)  tooltipContent += `<br><span class="tooltip-label">Last Seen:</span> ${escapeHtml(formatDateYMD(mi.ls))}`;
+        if (mi.ls)  tooltipContent += `<br><span class="tooltip-label">Latest device activity</span> ${escapeHtml(formatDateYMD(mi.ls))}`;
         if (mi.fs)  tooltipContent += `<br><span class="tooltip-label">First Seen:</span> ${escapeHtml(formatDateYMD(mi.fs))}`;
     }
     return `<span class="evidence-cell device-bubble-wrapper">` +
@@ -515,6 +515,7 @@ function buildDenseDetailRow(v, includeEvidenceColumn) {
         (includeEvidenceColumn ? buildEvidenceHtml(v) : '') +
         '<td class="modal-date-col">' + escapeHtml(publishedDisplay) + '</td>' +
         '<td class="modal-date-col">' + escapeHtml(firstSeenDisplay) + '</td>' +
+        '<td class="modal-date-col">' + escapeHtml(getMachineLastSeenDate(v) || 'Unknown') + '</td>' +
         '</tr>';
     }
 
@@ -688,7 +689,7 @@ function buildDetailsModalSections(remediationData) {
 
 function buildGroupedRemediationDetailsModalSections(remediationData, modalCache) {
     const { groups, includeEvidenceColumn } = modalCache;
-    const parts = ['<br>', '<h3>Devices Patched</h3>'];
+    const parts = ['<br>', '<h3>Devices with Inferred Resolutions</h3>'];
     const vtRowData = {};
 
     for (let gi = 0; gi < groups.length; gi++) {
@@ -729,13 +730,13 @@ function buildDenseRemediationDetailsModalSections(remediationData, modalCache) 
     const { includeEvidenceColumn, deviceRows } = modalCache;
     const parts = [
         '<br>',
-        '<h3>Devices Patched</h3>',
+        '<h3>Devices with Inferred Resolutions</h3>',
         '<p class="modal-summary-text">Large result set detected. Showing a virtualized flat view to keep this modal responsive.</p>'
     ];
     const vtRowData = {};
 
     parts.push('<div class="modal-table-container"><table class="detail-table"><thead><tr>',
-        '<th>Device Name</th><th>Device ID</th><th>CVE Count</th><th>IP</th><th class="modal-date-col">Last Seen</th>',
+        '<th>Device Name</th><th>Device ID</th><th>CVE Count</th><th>IP</th><th class="modal-date-col">Last Vulnerable Observation</th>',
         '</tr></thead><tbody data-vt-id="rem_dense_devices"></tbody></table></div>');
 
     vtRowData.rem_dense_devices = {
@@ -743,11 +744,12 @@ function buildDenseRemediationDetailsModalSections(remediationData, modalCache) 
         rowBuilder: buildDenseModalDeviceRow
     };
 
-    parts.push('<h3>Patched Vulnerabilities</h3>');
+    parts.push('<h3>Findings with Inferred Resolutions</h3>');
     parts.push('<div class="modal-table-container"><table class="detail-table"><thead><tr>',
         '<th>Device Name</th><th>Device ID</th><th>CVE ID</th><th>Version</th><th>Severity</th><th>CVSS</th><th>EPSS</th>' +
         (includeEvidenceColumn ? '<th>Evidence</th>' : '') +
-        '<th class="modal-date-col">Published</th><th class="modal-date-col">Environment First Seen</th>',
+        '<th class="modal-date-col">Published</th><th class="modal-date-col">Environment First Seen</th>' +
+        '<th class="modal-date-col">Latest Device Activity</th>',
         '</tr></thead><tbody data-vt-id="rem_dense_details"></tbody></table></div>');
 
     vtRowData.rem_dense_details = {
@@ -858,7 +860,7 @@ function showRemediationDetails(data) {
     const modalBody = document.getElementById('modalBody');
     
     beginModalContentRender();
-    modalTitle.textContent = `Remediation on ${data.date}: ${data.remediation}`;
+    modalTitle.textContent = `Inferred resolution · last observed ${data.date} · ${data.remediation}`;
     modalBody.innerHTML = '<p class="loading">Loading details...</p>';
     lastFocusedElementBeforeModal = (typeof HTMLElement !== 'undefined' && document.activeElement instanceof HTMLElement) ? document.activeElement : null;
     modal.classList.add('active');
@@ -877,11 +879,11 @@ function showRemediationDetails(data) {
             : buildRemediationUpdateEntriesFromDetails(data.details);
 
         const parts = [];
-        parts.push('<h3>Summary</h3>',
+        parts.push('<h3>Summary</h3>', '<p class="modal-summary-text">', INFERRED_RESOLUTION_NOTE, '</p>',
             '<div class="modal-table-container"><table class="detail-table"><tr>',
-            '<td><strong>Date:</strong> ', escapeHtml(data.date), '</td>',
-            '<td><strong>Assets Remediated:</strong> ', String(data.devices.size), '</td>',
-            '<td><strong>Vulnerabilities Remediated:</strong> ', String(data.vulnerabilities.size), '</td>',
+            '<td><strong>Last vulnerable observation:</strong> ', escapeHtml(data.date), '</td>',
+            '<td><strong>Devices:</strong> ', String(data.devices.size), '</td>',
+            '<td><strong>Distinct CVEs:</strong> ', String(data.vulnerabilities.size), '</td>',
             '</tr></table></div>');
 
         const updateLinksHtml = buildRemediationModalUpdateLinksHtml(updateEntries);

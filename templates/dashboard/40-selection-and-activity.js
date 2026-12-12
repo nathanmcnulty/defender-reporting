@@ -250,18 +250,18 @@ function getRemediationReportRows() {
     return cache.remediationReportRows;
 }
 
-function getProvenRemediationRows() {
+function getInferredResolutionRows() {
     const cache = getAggregateCache();
     const cacheKey = filterState.key;
-    if (cache.provenRemediationRowsKey === cacheKey && cache.provenRemediationRows) {
-        return cache.provenRemediationRows;
+    if (cache.inferredResolutionRowsKey === cacheKey && cache.inferredResolutionRows) {
+        return cache.inferredResolutionRows;
     }
 
-    cache.provenRemediationRowsKey = cacheKey;
+    cache.inferredResolutionRowsKey = cacheKey;
     const { startDate, endDate } = filterState;
-    cache.provenRemediationRows = filteredData.filter(({ _remediationDate: date }) =>
+    cache.inferredResolutionRows = filteredData.filter(({ _remediationDate: date }) =>
         date && (!startDate || date >= startDate) && (!endDate || date <= endDate));
-    return cache.provenRemediationRows;
+    return cache.inferredResolutionRows;
 }
 
 /**
@@ -340,7 +340,7 @@ function getRowLatestActivityDate(v) {
     return machineLastSeen > vulnLastSeen ? machineLastSeen : vulnLastSeen;
 }
 
-function hasKnownPatchEvidence(v) {
+function hasInferredResolution(v) {
     const vulnLastSeen = getLastSeenDate(v);
     const latestActivity = getRowLatestActivityDate(v);
     return Boolean(vulnLastSeen && latestActivity && latestActivity > vulnLastSeen);
@@ -358,8 +358,8 @@ function getEffectiveOpenEndDate(v) {
     return addDaysYmd(latestActivity, DEVICE_INACTIVITY_WINDOW_DAYS);
 }
 
-function getRemediationDate(v) {
-    return hasKnownPatchEvidence(v) ? getLastSeenDate(v) : '';
+function getInferredResolutionObservationDate(v) {
+    return hasInferredResolution(v) ? getLastSeenDate(v) : '';
 }
 
 function isVulnerabilityActiveOnDate(v, dateStr) {
@@ -399,17 +399,17 @@ function applyDerivedVulnerabilityFields(rows) {
         const machineLastSeenDate = getMachineLastSeenDate(v);
         const latestActivityDate = machineLastSeenDate > lastSeenDate ? machineLastSeenDate : lastSeenDate;
         if (latestActivityDate > _maxLatest) _maxLatest = latestActivityDate;
-        const remediationEvidence = Boolean(lastSeenDate && latestActivityDate && latestActivityDate > lastSeenDate);
-        const effectiveOpenEndDate = !lastSeenDate ? '' : remediationEvidence ? lastSeenDate : addDaysYmd(latestActivityDate, DEVICE_INACTIVITY_WINDOW_DAYS);
+        const inferredResolution = Boolean(lastSeenDate && latestActivityDate && latestActivityDate > lastSeenDate);
+        const effectiveOpenEndDate = !lastSeenDate ? '' : inferredResolution ? lastSeenDate : addDaysYmd(latestActivityDate, DEVICE_INACTIVITY_WINDOW_DAYS);
         const environmentFirstSeenDate = earliestEnvironmentFirstSeenByIssue.get(issueKeys[index]) || firstSeenDate;
         issueKeys[index] = null;
 
         v._firstSeenDate = firstSeenDate;
         v._machineLastSeenDate = machineLastSeenDate;
         v._latestActivityDate = latestActivityDate;
-        v._hasPatchEvidence = remediationEvidence;
+        v._hasPatchEvidence = inferredResolution;
         v._effectiveOpenEndDate = effectiveOpenEndDate;
-        v._remediationDate = remediationEvidence ? lastSeenDate : '';
+        v._remediationDate = inferredResolution ? lastSeenDate : '';
         v._remediationString = buildRemediationString(v);
         v._environmentFirstSeenDate = environmentFirstSeenDate;
         // Release scratch retained by older cache/worker rows without adding

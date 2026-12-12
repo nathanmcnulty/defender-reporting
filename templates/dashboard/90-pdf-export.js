@@ -945,7 +945,7 @@ async function exportToPDF() {
         if (remediationModeSummary !== null) {
             filterContent.push({
                 text: [
-                    { text: 'Include resolved vulnerabilities: ', bold: true },
+                    { text: 'Include historical findings: ', bold: true },
                     { text: capturedRemediationMode === REMEDIATION_REPORT_MODE_RANGE ? 'Yes' : 'No' }
                 ],
                 margin: [0, 2, 0, 2],
@@ -1002,6 +1002,13 @@ async function exportToPDF() {
             fontSize: 10
         });
         
+        if (selectedReport === 'remediation-activity') {
+            filterContent.push({
+                text: INFERRED_RESOLUTION_NOTE,
+                margin: [0, 4, 0, 2],
+                fontSize: 10
+            });
+        }
         docDefinition.content.push(...filterContent);
 
         updateProgress(80, 'Creating PDF...');

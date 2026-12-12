@@ -93,6 +93,8 @@ const NO_TAGS_ARRAY = [NO_TAGS_VALUE];
 // Constant for devices without an RBAC group
 const NO_GROUP_VALUE = '(none)';
 const DEVICE_INACTIVITY_WINDOW_DAYS = 30;
+const INFERRED_RESOLUTION_NOTE = 'Resolution is inferred when a device was active after the finding was last observed. The report uses the last vulnerable observation date. A finding without later device activity ages out after '
+    + DEVICE_INACTIVITY_WINDOW_DAYS + ' days and is excluded from inferred resolutions.';
 const VIEW_STATE_PARAM = 'view';
 
 const CASCADING_FILTER_IDS = ['filterRbacGroup', 'filterDeviceTags', 'filterDeviceName'];
@@ -1024,8 +1026,8 @@ function createEmptyAggregateCache() {
         remediationReportRowsKey: null,
         selectionSeverityCounts: null,
         selectionSeverityCountsKey: null,
-        provenRemediationRows: null,
-        provenRemediationRowsKey: null,
+        inferredResolutionRows: null,
+        inferredResolutionRowsKey: null,
         remediationChartData: null,
         remediationChartDataKey: null,
         remediationTableData: null,
@@ -1298,15 +1300,15 @@ function getRemediationReportModeSummaryText(state = filterState) {
     }
 
     if (remediationReportMode === REMEDIATION_REPORT_MODE_SNAPSHOT) {
-        return `Showing only vulnerabilities still open on ${snapshotDate}. Resolved items from earlier in the range are excluded.`;
+        return `Showing only vulnerabilities still open on ${snapshotDate}. Findings no longer treated as open on that date are excluded.`;
     }
 
     if (!state.startDate || !state.endDate) {
-        return `Including vulnerabilities observed in the selected window, including resolved items. ${formatDateBounds(state)}.`;
+        return `Including vulnerabilities observed in the selected window, including findings no longer treated as open. ${formatDateBounds(state)}.`;
     }
     const rangeStart = formatDateYMD(state.startDate) || snapshotDate;
     const rangeEnd = formatDateYMD(state.endDate) || snapshotDate;
-    return `Including vulnerabilities observed from ${rangeStart} through ${rangeEnd}, even if they were resolved before ${snapshotDate}.`;
+    return `Including vulnerabilities observed from ${rangeStart} through ${rangeEnd}, even if they were no longer treated as open on ${snapshotDate}.`;
 }
 
 function updateRemediationReportModeUi(reportId = activeReportId) {

@@ -533,7 +533,7 @@ function getStatElements() {
 
 function getReportScope(reportId) {
     if (reportId === 'remediation-activity') {
-        return { rows: getProvenRemediationRows(), label: 'Remediation events', key: 'events' };
+        return { rows: getInferredResolutionRows(), label: 'Inferred resolutions', key: 'events' };
     }
     const snapshot = !hasSelectedDateWindow()
         || (isRemediationScopeReport(reportId) && remediationReportMode === REMEDIATION_REPORT_MODE_SNAPSHOT);

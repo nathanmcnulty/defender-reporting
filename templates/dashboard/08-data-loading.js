@@ -469,7 +469,7 @@ async function denormalizeAllVulns(options = {}) {
         const latestActivity = (!machineLastSeen) ? lastSeen
             : (!lastSeen) ? machineLastSeen
             : (machineLastSeen > lastSeen ? machineLastSeen : lastSeen);
-        const hasPatchEvidence = !!(lastSeen && latestActivity && latestActivity > lastSeen);
+        const inferredResolution = !!(lastSeen && latestActivity && latestActivity > lastSeen);
         if (latestActivity > _maxLatestActivity) _maxLatestActivity = latestActivity;
         let effectiveOpenEndDate = '';
         if (lastSeen) {
@@ -529,9 +529,9 @@ async function denormalizeAllVulns(options = {}) {
             // Derived fields (inlined, using pre-computed device values)
             _machineLastSeenDate: machineLastSeen,
             _latestActivityDate: latestActivity,
-            _hasPatchEvidence: hasPatchEvidence,
+            _hasPatchEvidence: inferredResolution, // Legacy expanded-cache field name.
             _effectiveOpenEndDate: effectiveOpenEndDate,
-            _remediationDate: hasPatchEvidence ? lastSeen : '',
+            _remediationDate: inferredResolution ? lastSeen : '',
             _remediationString: getRemediationStrCached(updIdx, cve.bt),
             _deviceFilterKey: device._deviceFilterKey,
             _deviceSearchText: device._deviceSearchText,
