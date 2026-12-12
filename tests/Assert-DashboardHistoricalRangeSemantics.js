@@ -28,6 +28,11 @@ function main() {
     const dashboard = loadDashboardHarness(`
 module.exports = {
     createEmptyFilterState,
+    createDefaultFilterState,
+    getDateRangeValues,
+    getDashboardDataHealthText,
+    isReportingDate,
+    setVulnerabilitySnapshotDate(value) { dataQualityMeta.vulnerabilitySnapshotDate = value; },
     applyDerivedVulnerabilityFields,
     matchesFilterState,
     getPointInTimeActiveRows,
@@ -58,6 +63,37 @@ module.exports = {
     ];
 
     dashboard.applyDerivedVulnerabilityFields(rows);
+
+    const oldDefault = dashboard.createDefaultFilterState();
+    assert.strictEqual(oldDefault.startDate, '2025-09-14');
+    assert.strictEqual(oldDefault.endDate, '2025-09-20');
+    const newMachineActivity = [createTestRow({ MachineInfo: { ls: '2025-12-30' } })];
+    dashboard.applyDerivedVulnerabilityFields(newMachineActivity);
+    assert.strictEqual(dashboard.createDefaultFilterState().endDate, '2025-09-20',
+        'Newer machine activity must not advance the vulnerability reporting period.');
+    assert.match(dashboard.getDashboardDataHealthText(), /Latest device activity 2025-12-30/);
+    dashboard.setVulnerabilitySnapshotDate('2025-09-22');
+    assert.strictEqual(dashboard.createDefaultFilterState().endDate, '2025-09-22');
+    assert.match(dashboard.getDashboardDataHealthText(), /Vulnerability snapshot 2025-09-22/);
+    dashboard.setVulnerabilitySnapshotDate('');
+    for (const [preset, end, start] of [
+        ['1w', '2024-03-02', '2024-02-25'],
+        ['1m', '2024-03-31', '2024-03-01'],
+        ['1m', '2023-03-31', '2023-03-01'],
+        ['3m', '2024-02-29', '2023-11-30'],
+        ['12m', '2024-02-29', '2023-03-01']
+    ]) {
+        const result = dashboard.getDateRangeValues(preset, end);
+        assert.strictEqual(result.endDate, end);
+        assert.strictEqual(result.startDate, start);
+    }
+    assert.strictEqual(dashboard.isReportingDate('2023-02-29'), false);
+    assert.strictEqual(dashboard.isReportingDate('2024-02-29'), true);
+    assert.strictEqual(dashboard.isReportingDate('2025-09-20T00:00:00Z'), false);
+    dashboard.applyDerivedVulnerabilityFields([]);
+    assert.strictEqual(dashboard.createDefaultFilterState().endDate, '', 'An undated report has no guessed default dates.');
+    dashboard.applyDerivedVulnerabilityFields(rows);
+
 
     const historicalRangeState = dashboard.createEmptyFilterState();
     historicalRangeState.startDate = '2025-09-01';

@@ -1720,6 +1720,8 @@ try {
     [void](Write-PipelineExecutionStatus -AccountName $StorageAccountName -StorageToken $storageToken -Status 'running')
     Write-Output "`n--- Stage C: Export fresh MDE data ---"
 
+    $vulnerabilitySnapshotDate = $null
+    $advancedHuntingRefresh = if ($IncludeAdvancedHunting) { 'unavailable' } else { 'disabled' }
     if ($UseExistingExportsOnly) {
         Write-Output 'Skipping fresh MDE export and reusing downloaded exports.'
         $hasExistingLegacyVulnerabilitySnapshots = (@(Get-VulnLegacySnapshotFile -BasePath $tempExports).Count -gt 0)
@@ -1747,6 +1749,9 @@ try {
             if (-not (Test-Path -LiteralPath $advancedHuntingCurrentPath -PathType Leaf)) {
                 Write-Warning "IncludeAdvancedHunting is enabled, but '$($Script:AdvancedHuntingCurrentFileName)' was not found in '$tempExports'. Continuing without fresh enrichment export."
             }
+            else {
+                $advancedHuntingRefresh = 'retained'
+            }
         }
     }
     else {
@@ -1760,6 +1765,7 @@ try {
 
         Write-Output "Updating vulnerability current/history store..."
         $vulnStore = Publish-VulnStoreFromBulkSnapshot -BasePath $tempExports -RemoveSnapshotFiles
+        $vulnerabilitySnapshotDate = $vulnStore.LatestSnapshotDate
         Write-Output "  Saved vulnerability current/history store with $($vulnStore.CurrentRows) current row(s) across $($vulnStore.HistoryYears) history period file(s)"
         $bulkExport = $null
         $vulnStore = $null
@@ -1784,9 +1790,13 @@ try {
             Write-Output 'Exporting Advanced Hunting data...'
             $advancedHuntingExport = Invoke-MdeAdvancedHuntingStoreRefresh -Headers $mdeHeaders -OutputPath $tempExports -QueryUrl $Script:AdvancedHuntingUrl
             if (-not $advancedHuntingExport.Success) {
+                if (Test-Path -LiteralPath (Get-AdvancedHuntingCurrentPath -BasePath $tempExports) -PathType Leaf) {
+                    $advancedHuntingRefresh = 'retained'
+                }
                 Write-Warning 'Advanced Hunting query returned no results.'
             }
             else {
+                $advancedHuntingRefresh = if ($advancedHuntingExport.NonEmptyQueryCount -eq 3) { 'current' } else { 'partial' }
                 if ($advancedHuntingExport.MigratedLegacy) {
                     Write-Output '  Migrated legacy Advanced Hunting snapshots to current cache'
                 }
@@ -2229,6 +2239,9 @@ try {
     $dataQualityMeta = @{
         firstLastSwapped = if ($normalizedQuality) { [int]$normalizedQuality.FirstLastSwappedCount } else { 0 }
         generatedOnUtc = $generatedOnUtc
+        vulnerabilitySnapshotDate = $vulnerabilitySnapshotDate
+        collection = if ($UseExistingExportsOnly) { 'saved-exports' } else { 'fresh-mde' }
+        advancedHuntingRefresh = $advancedHuntingRefresh
     }
     $dataQualityMetaScript = '<script id="dataQualityMeta" type="application/json">' + ($dataQualityMeta | ConvertTo-Json -Compress) + '</script>'
     Write-MemoryUsage -Label "Post-Compress"

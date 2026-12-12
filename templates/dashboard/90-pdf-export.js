@@ -878,6 +878,8 @@ async function exportToPDF() {
         button.textContent = '📄 Loading libraries...';
         setDashboardStatus('Preparing PDF export...');
         const dateRangeText = formatDateBounds(filterState);
+        const dataHealthText = getDashboardDataHealthText();
+        const coverageText = getDashboardCoverageText();
         const deviceGroupsText = getExportFilterText('filterRbacGroup', 'All Groups');
         const deviceTagsText = getExportFilterText('filterDeviceTags', 'All Tags');
         const deviceNamesText = getExportFilterText('filterDeviceName', 'All Devices');
@@ -1002,6 +1004,10 @@ async function exportToPDF() {
             fontSize: 10
         });
         
+        filterContent.push(
+            { text: dataHealthText, margin: [0, 4, 0, 2], fontSize: 10 },
+            { text: coverageText, margin: [0, 2, 0, 2], fontSize: 10 }
+        );
         if (selectedReport === 'remediation-activity') {
             filterContent.push({
                 text: INFERRED_RESOLUTION_NOTE,

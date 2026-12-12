@@ -545,6 +545,35 @@ function getReportScope(reportId) {
     };
 }
 
+function getDashboardDataHealthText() {
+    const generated = Date.parse(dataQualityMeta.generatedOnUtc || '');
+    const timestamp = Number.isFinite(generated) ? new Date(generated).toISOString() : 'unknown';
+    const snapshotLabel = dataQualityMeta.vulnerabilitySnapshotDate ? 'Vulnerability snapshot' : 'Latest vulnerability observation';
+    return `Generated ${timestamp} · ${snapshotLabel} ${getReportingAnchorDate() || 'unknown'} · Latest device activity ${latestMachineActivityDate || 'unknown'}`;
+}
+
+function getDashboardCoverageText() {
+    const collectionLabels = {
+        'fresh-mde': 'Defender queried for this refresh',
+        'saved-exports': 'Packaged from saved exports',
+        'normalized-payload': 'Packaged from an existing payload'
+    };
+    const huntingLabels = {
+        current: 'refreshed',
+        partial: 'partially refreshed',
+        retained: 'retained from an earlier refresh',
+        unavailable: 'unavailable',
+        disabled: 'collection disabled for this refresh'
+    };
+    const { rowsWithMachineActivity, totalRecords } = dataQualitySummary;
+    const machineCoverage = totalRecords > 0
+        ? `${rowsWithMachineActivity.toLocaleString()} of ${totalRecords.toLocaleString()} findings with a device activity date`
+        : 'device activity coverage unavailable for an empty report';
+    const collection = collectionLabels[dataQualityMeta.collection] || 'Collection method unknown';
+    const hunting = huntingLabels[dataQualityMeta.advancedHuntingRefresh] || 'refresh status unknown';
+    return `${collection} · ${machineCoverage} · Advanced Hunting ${hunting}`;
+}
+
 function updateStats(reportId = activeReportId) {
     const cache = getAggregateCache();
     const { rows: statsRows, label, key: cacheKey } = getReportScope(reportId);
@@ -570,10 +599,8 @@ function updateStats(reportId = activeReportId) {
     els.medium.textContent = counts.Medium;
     els.low.textContent = counts.Low;
 
-    const generated = Date.parse(dataQualityMeta.generatedOnUtc || '');
-    const timestamp = Number.isFinite(generated) ? new Date(generated).toISOString() : 'unknown';
     document.getElementById('scopeSummary').textContent =
-        `Generated ${timestamp} · Latest observed activity ${mostRecentLastSeenDate || 'unknown'} · Window ${formatDateBounds(filterState)} · ${label} (${statsRows.length.toLocaleString()})`;
+        `${getDashboardDataHealthText()} · Window ${formatDateBounds(filterState)} · ${label} (${statsRows.length.toLocaleString()})`;
     document.getElementById('emptyReport').hidden = statsRows.length !== 0;
     document.getElementById('resetEmptyReport').hidden = !vulnerabilityData.length;
     document.getElementById('emptyReportMessage').textContent = vulnerabilityData.length
@@ -586,8 +613,9 @@ function updateStats(reportId = activeReportId) {
  * Render data quality summary for the loaded dataset.
  */
 function updateDataQualitySummary() {
+    const coverage = document.getElementById('dataSourceCoverage');
+    if (coverage) coverage.textContent = getDashboardCoverageText();
     if (!document.querySelector('.data-quality-panel')) return;
-    if (!Array.isArray(vulnerabilityData) || vulnerabilityData.length === 0) return;
 
     const setText = (id, value) => {
         const element = document.getElementById(id);

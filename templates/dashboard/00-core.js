@@ -56,7 +56,10 @@ const reportNavigationMode = 'popover';
 // Lookup tables and raw vulnerability array (loaded from embedded data)
 let lookups = null;
 let rawVulns = null;
-let dataQualityMeta = { firstLastSwapped: 0, generatedOnUtc: null };
+let dataQualityMeta = {
+    firstLastSwapped: 0, generatedOnUtc: null, vulnerabilitySnapshotDate: '',
+    collection: '', advancedHuntingRefresh: ''
+};
 let dataQualitySummary = createEmptyDataQualitySummary();
 
 // Denormalized vulnerability data (expanded from normalized format)
@@ -67,6 +70,8 @@ let filteredData = [];
 
 // Latest dataset boundary used by time-series charts
 let mostRecentLastSeenDate = '';
+let latestVulnerabilityObservationDate = '';
+let latestMachineActivityDate = '';
 
 // Chart instances (for cleanup on re-render)
 let chartInstance = null;
@@ -822,34 +827,35 @@ function applyUrlViewState() {
     return true;
 }
 
-function getDateRangeValues(range) {
-    const endDate = new Date();
-    const startDate = new Date();
+function isReportingDate(value) {
+    if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+    const parsed = parseYmdDateAsUtc(value);
+    return Number.isFinite(parsed.getTime()) && formatUtcDateAsYmd(parsed) === value;
+}
 
-    switch (range) {
-        case '1w':
-            startDate.setDate(startDate.getDate() - 7);
-            break;
-        case '1m':
-            startDate.setMonth(startDate.getMonth() - 1);
-            break;
-        case '3m':
-            startDate.setMonth(startDate.getMonth() - 3);
-            break;
-        case '6m':
-            startDate.setMonth(startDate.getMonth() - 6);
-            break;
-        case '12m':
-            startDate.setFullYear(startDate.getFullYear() - 1);
-            break;
-        default:
-            break;
+function getReportingAnchorDate() {
+    return dataQualityMeta.vulnerabilitySnapshotDate || latestVulnerabilityObservationDate;
+}
+
+function getDateRangeValues(range, anchor = getReportingAnchorDate()) {
+    if (!anchor) return { startDate: '', endDate: '' };
+    const endDate = parseYmdDateAsUtc(anchor);
+    const startDate = new Date(endDate);
+    const months = { '1m': 1, '3m': 3, '6m': 6, '12m': 12 }[range];
+
+    if (range === '1w') {
+        startDate.setUTCDate(startDate.getUTCDate() - 6);
+    } else if (months) {
+        // Exclude the previous period's end date. Clamp that date to the end
+        // of its month before advancing a day for an inclusive range.
+        const day = endDate.getUTCDate();
+        startDate.setUTCDate(1);
+        startDate.setUTCMonth(startDate.getUTCMonth() - months);
+        const lastDay = new Date(Date.UTC(startDate.getUTCFullYear(), startDate.getUTCMonth() + 1, 0)).getUTCDate();
+        startDate.setUTCDate(Math.min(day, lastDay) + 1);
     }
 
-    return {
-        startDate: startDate.toISOString().split('T')[0],
-        endDate: endDate.toISOString().split('T')[0]
-    };
+    return { startDate: formatUtcDateAsYmd(startDate), endDate: anchor };
 }
 
 function assignDatePreset(state, range) {
@@ -992,6 +998,7 @@ function createEmptyDataQualitySummary() {
         totalRecords: 0,
         uniqueDevices: 0,
         uniqueCves: 0,
+        rowsWithMachineActivity: 0,
         missingPublished: 0,
         nonYmdPublished: 0,
         invertedRanges: 0

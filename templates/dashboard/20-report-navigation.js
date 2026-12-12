@@ -200,7 +200,7 @@ function handleFilterChipClick(event) {
 function handleClearAllFilters() {
     if (pdfExportInProgress) return;
     closeActiveFilterPopover(false);
-    filterState = finalizeFilterState(assignDatePreset(createEmptyFilterState(), '1w'));
+    filterState = createDefaultFilterState();
     scheduleApplyFilters(true);
 }
 
@@ -758,7 +758,12 @@ function renderActiveFilterPopover() {
 
     if (activeFilterPopoverKey === 'date') {
         body.classList.add('filter-popover-body--date');
+        const anchorDate = getReportingAnchorDate();
+        const presetNote = anchorDate
+            ? `Presets end on ${anchorDate}, the reporting date for this dataset.`
+            : 'Presets require a dated vulnerability observation.';
         body.innerHTML = `
+            <p>${escapeHtml(presetNote)}</p>
             <div class="filter-popover-date-presets">
                 ${Object.entries(DATE_PRESET_CONFIG).map(([value, label]) => `
                     <button type="button" class="date-range-option${filterPopoverDraftState.datePreset === value ? ' selected' : ''}" data-date-preset="${value}" aria-pressed="${filterPopoverDraftState.datePreset === value ? 'true' : 'false'}">${label}</button>
@@ -1020,11 +1025,7 @@ function attachEventListeners() {
     });
     document.getElementById('resetEmptyReport')?.addEventListener('click', () => {
         if (pdfExportInProgress) return;
-        // A wall-clock preset can leave an older export empty after Clear All.
-        const latest = mostRecentLastSeenDate;
-        filterState = latest ? finalizeFilterState({
-            ...createEmptyFilterState(), datePreset: 'custom', startDate: addDaysYmd(latest, -6), endDate: latest
-        }) : createDefaultFilterState();
+        filterState = createDefaultFilterState();
         scheduleApplyFilters(true);
         document.getElementById('filterPillDate').focus();
     });

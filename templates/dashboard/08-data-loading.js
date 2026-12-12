@@ -147,7 +147,11 @@ async function loadData() {
             const parsedMeta = JSON.parse(metaElement.textContent);
             dataQualityMeta = {
                 firstLastSwapped: Number(parsedMeta.firstLastSwapped || 0),
-                generatedOnUtc: parsedMeta.generatedOnUtc || null
+                generatedOnUtc: typeof parsedMeta.generatedOnUtc === 'string' ? parsedMeta.generatedOnUtc : null,
+                vulnerabilitySnapshotDate: isReportingDate(parsedMeta.vulnerabilitySnapshotDate)
+                    ? parsedMeta.vulnerabilitySnapshotDate : '',
+                collection: typeof parsedMeta.collection === 'string' ? parsedMeta.collection : '',
+                advancedHuntingRefresh: typeof parsedMeta.advancedHuntingRefresh === 'string' ? parsedMeta.advancedHuntingRefresh : ''
             };
         }
     } catch (err) {
@@ -436,6 +440,8 @@ async function denormalizeAllVulns(options = {}) {
     const qualityDeviceKeys = new Set();
     const qualityCveIds = new Set();
     let _maxLatestActivity = '';
+    let maxVulnerabilityDate = '';
+    let maxMachineDate = '';
 
     for (let i = 0; i < rawCount; i++) {
         let devIdx, cveIdx, swIdx, verIdx, fsIdx, lsIdx, updIdx, invIdx;
@@ -471,6 +477,9 @@ async function denormalizeAllVulns(options = {}) {
             : (machineLastSeen > lastSeen ? machineLastSeen : lastSeen);
         const inferredResolution = !!(lastSeen && latestActivity && latestActivity > lastSeen);
         if (latestActivity > _maxLatestActivity) _maxLatestActivity = latestActivity;
+        if (lastSeen > maxVulnerabilityDate && isReportingDate(lastSeen)) maxVulnerabilityDate = lastSeen;
+        if (machineLastSeen > maxMachineDate && isReportingDate(machineLastSeen)) maxMachineDate = machineLastSeen;
+        if (machineLastSeen) qualitySummary.rowsWithMachineActivity++;
         let effectiveOpenEndDate = '';
         if (lastSeen) {
             if (latestActivity > lastSeen) {
@@ -587,6 +596,8 @@ async function denormalizeAllVulns(options = {}) {
     qualitySummary.uniqueCves = qualityCveIds.size;
     dataQualitySummary = qualitySummary;
     mostRecentLastSeenDate = _maxLatestActivity;
+    latestVulnerabilityObservationDate = maxVulnerabilityDate;
+    latestMachineActivityDate = maxMachineDate;
     if (skippedInvalidRows > 0) {
         console.warn('Skipped', skippedInvalidRows, 'vulnerability records with missing lookup references during denormalization.');
     }

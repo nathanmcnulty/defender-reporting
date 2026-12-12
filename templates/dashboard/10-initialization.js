@@ -31,8 +31,8 @@ async function init() {
     logDebug('Initializing dashboard with', vulnerabilityData.length, 'vulnerabilities');
     if (!lookups || !dashboardPayloadSummary || !dashboardConfig.payloadSummaryUrl) {
         buildDeviceFilterCatalog();
-        populateFilters();
     }
+    populateFilters();
     dashboardDataLoaded = true;
     updateDataQualitySummary();
     initializeReportNavigationControls();

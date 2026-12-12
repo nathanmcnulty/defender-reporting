@@ -72,7 +72,7 @@ __CSS_BLOCK__
                     </div>
                     <select id="reportSelector" class="report-selector-native" aria-label="Report" hidden>
                         <option value="active-vulnerabilities">Active Vulnerabilities</option>
-                        <option value="remediation-activity">Inferred Remediation Activity</option>
+                        <option value="remediation-activity">Remediation Activity</option>
                         <option value="impact-analysis">Impact Analysis</option>
                         <option value="devices-by-remediation">Devices by Remediation</option>
                         <option value="remediations-by-device">Remediations by Device</option>
@@ -243,6 +243,7 @@ __CSS_BLOCK__
         <div class="dashboard-footer-row pdf-exclude">
             <details class="data-quality-footer" aria-label="Data quality diagnostics">
                 <summary>Data Quality Diagnostics</summary>
+                <p id="dataSourceCoverage"></p>
 __DATA_QUALITY_SECTION__
             </details>
             <div class="dashboard-footer-actions">

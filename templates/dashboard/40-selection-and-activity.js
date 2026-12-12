@@ -393,12 +393,17 @@ function applyDerivedVulnerabilityFields(rows) {
     });
 
     let _maxLatest = '';
+    let maxVulnerabilityDate = '';
+    let maxMachineDate = '';
     rows.forEach((v, index) => {
         const firstSeenDate = getFirstSeenDate(v);
         const lastSeenDate = getLastSeenDate(v);
         const machineLastSeenDate = getMachineLastSeenDate(v);
         const latestActivityDate = machineLastSeenDate > lastSeenDate ? machineLastSeenDate : lastSeenDate;
         if (latestActivityDate > _maxLatest) _maxLatest = latestActivityDate;
+        if (lastSeenDate > maxVulnerabilityDate && isReportingDate(lastSeenDate)) maxVulnerabilityDate = lastSeenDate;
+        if (machineLastSeenDate > maxMachineDate && isReportingDate(machineLastSeenDate)) maxMachineDate = machineLastSeenDate;
+        if (machineLastSeenDate) qualitySummary.rowsWithMachineActivity++;
         const inferredResolution = Boolean(lastSeenDate && latestActivityDate && latestActivityDate > lastSeenDate);
         const effectiveOpenEndDate = !lastSeenDate ? '' : inferredResolution ? lastSeenDate : addDaysYmd(latestActivityDate, DEVICE_INACTIVITY_WINDOW_DAYS);
         const environmentFirstSeenDate = earliestEnvironmentFirstSeenByIssue.get(issueKeys[index]) || firstSeenDate;
@@ -438,6 +443,8 @@ function applyDerivedVulnerabilityFields(rows) {
     qualitySummary.uniqueCves = qualityCveIds.size;
     dataQualitySummary = qualitySummary;
     mostRecentLastSeenDate = _maxLatest;
+    latestVulnerabilityObservationDate = maxVulnerabilityDate;
+    latestMachineActivityDate = maxMachineDate;
 }
 
 /**
