@@ -44,7 +44,7 @@
 
 .PARAMETER Export
 	Export target for the generated dashboard. Default: BlobStorage
-	Options: BlobStorage, SharePoint, StaticWebApp
+	Only BlobStorage is supported. Other destinations fail before processing.
 
 .NOTES
 	Author: Nathan McNulty
@@ -83,7 +83,7 @@ param(
 	[bool]$UseCompiledNormalization = $true,
 
 	[Parameter(Mandatory = $false)]
-	[ValidateSet('BlobStorage', 'SharePoint', 'StaticWebApp')]
+	[ValidateSet('BlobStorage')]
 	[string]$Export = 'BlobStorage'
 )
 
@@ -186,6 +186,7 @@ $Script:PipelineControlBlobName = '_diagnostics/ExportAndGenerate.control.json'
 $Script:PipelineStatusBlobName = '_diagnostics/ExportAndGenerate.status.json'
 $Script:PipelineRunId = [guid]::NewGuid().ToString('N')
 $Script:DashboardPublicationOutcome = 'NotAttempted'
+$Script:CommittedExportGeneration = $null
 $Script:PipelineStartedOnUtc = [datetime]::UtcNow
 $Script:PipelineArchitectureVersion = 'monolithic-v1'
 $Script:PipelineArchitectureTrack = 'stage0-observability'
@@ -563,7 +564,7 @@ public static class BoundedContentNormalizer
                 {
                     var vendor = Value(item, "sv"); var name = Value(item, "sn"); var reference = Value(item, "rr");
                     var vendorIndex = Intern(vendor, vendors, vendorMap);
-                    var softwareKey = GetHashKey(vendor, name, reference);
+                    var softwareKey = GetFieldHashKey(vendor, name, reference);
                     int softwareIndex;
                     if (!softwareMap.TryGetValue(softwareKey, out softwareIndex)) {
                         softwareIndex = softwareCount++; softwareMap.Add(softwareKey, softwareIndex);
@@ -572,7 +573,7 @@ public static class BoundedContentNormalizer
                     }
 
                     var cveId = Value(item, "c"); var scoreText = inProcessCompatible ? CompatibleScoreKey(item) : Value(item, "sc"); var severity = Value(item, "sev"); var exploit = Value(item, "ex"); var url = ConvertCveUrl(Value(item, "bu")); var batch = Value(item, "bt");
-                    var cveKey = GetHashKey(cveId, scoreText, severity, exploit, url, batch);
+                    var cveKey = GetFieldHashKey(cveId, scoreText, severity, exploit, url, batch);
                     int cveIndex;
                     if (!cveMap.TryGetValue(cveKey, out cveIndex)) {
                         cveIndex = cveCount++; cveMap.Add(cveKey, cveIndex);
@@ -627,10 +628,16 @@ public static class BoundedContentNormalizer
                             using (var refDocument = JsonDocument.Parse(line))
                             {
                                 try {
-                                var values = refDocument.RootElement; if (values.ValueKind != JsonValueKind.Array || values.GetArrayLength() < 5) continue;
+                                var values = refDocument.RootElement;
+                                if (values.ValueKind != JsonValueKind.Array || values.GetArrayLength() != 5 ||
+                                    values[0].ValueKind != JsonValueKind.String || String.IsNullOrWhiteSpace(values[0].GetString()))
+                                    throw new InvalidDataException("Invalid content reference shape or identity.");
                                 var deviceIndex = values[1].GetInt32(); var templateIndex = values[2].GetInt32();
-                                if (deviceIndex < 0 || deviceIndex >= deviceOnboarded.Count || templateIndex < 0 || templateIndex >= templateList.Count || !deviceOnboarded[deviceIndex]) continue;
-                                var first = NormalizeDate(ScalarString(values[3])); var last = NormalizeDate(ScalarString(values[4]));
+                                if (deviceIndex < 0 || deviceIndex >= deviceOnboarded.Count || templateIndex < 0 || templateIndex >= templateList.Count)
+                                    throw new InvalidDataException("Content reference index outside dictionary bounds.");
+                                var firstText = values[3].GetString(); var lastText = values[4].GetString();
+                                if (!deviceOnboarded[deviceIndex]) continue;
+                                var first = NormalizeDate(firstText); var last = NormalizeDate(lastText);
                                 if (!String.IsNullOrEmpty(first) && !String.IsNullOrEmpty(last) && CompareSeenDates(first, last) > 0) { var swap = first; first = last; last = swap; swappedCount++; }
                                 var template = templateList[templateIndex];
                                 if (inProcessCompatible && template.Software >= 0 && template.Software < softwareVendorIndexes.Count) { var usedVendorIndex = softwareVendorIndexes[template.Software]; if (usedVendorIndex >= 0) usedVendorIndexes.Add(usedVendorIndex); }
@@ -715,17 +722,7 @@ public static class BoundedContentNormalizer
 
         private static Dictionary<string, int> Map() { return new Dictionary<string, int>(StringComparer.Ordinal); }
         private static UlongIndexMap HashMap(int expectedCount) { return new UlongIndexMap(expectedCount); }
-        private static HashKey GetHashKey(params string[] values)
-        {
-            const ulong offset1 = 14695981039346656037UL, offset2 = 7809847782465536322UL, prime1 = 1099511628211UL, prime2 = 14029467366897019727UL; var first = offset1; var second = offset2;
-            // Hashes the same character sequence as the in-process "a|b|c" lookup key so pipe-containing fields deduplicate identically.
-            for (var valueIndex = 0; valueIndex < values.Length; valueIndex++) {
-                if (valueIndex > 0) { first ^= '|'; first *= prime1; second ^= (ulong)'|' + 0x9e37UL; second *= prime2; }
-                var value = values[valueIndex]; if (value != null) foreach (var character in value) { first ^= character; first *= prime1; second ^= (ulong)character + 0x9e37UL; second *= prime2; }
-            }
-            return new HashKey(first, second);
-        }
-        // High-cardinality compact contract: update lookups are interned globally by exact per-field values.
+        // Field boundaries participate in both hashes, including when values contain pipes.
         private static HashKey GetFieldHashKey(params string[] values)
         {
             const ulong offset1 = 14695981039346656037UL, offset2 = 7809847782465536322UL, prime1 = 1099511628211UL, prime2 = 14029467366897019727UL; var first = offset1; var second = offset2;
@@ -1413,6 +1410,7 @@ Set-StrictMode -Version Latest
 $Script:VulnCurrentFileName = 'VulnExport_current.json.gz'
 $Script:VulnHistoryFileNamePattern = 'VulnHistory_{0}.json.gz'
 $Script:VulnHistoryRowsFileNamePattern = 'VulnHistoryRows_{0}.json.gz'
+$Script:VulnContentProvenanceFileName = 'VulnContentProvenance.json.gz'
 $Script:VulnContentDictionaryFileName = 'VulnContentDictionary.json.gz'
 $Script:VulnCurrentRefsFileName = 'VulnCurrentRefs.json.gz'
 $Script:VulnHistoryRefsFileNamePattern = 'VulnHistoryRefs_{0}.json.gz'
@@ -2752,44 +2750,85 @@ function Test-VulnStoreExistence {
 	return $historyFiles.Count -gt 0
 }
 
+function Get-VulnRawFileMap {
+	param([string]$BasePath)
+
+	$raw = @{}
+	foreach ($file in Get-ChildItem -LiteralPath $BasePath -Filter 'Vuln*.json*' -File -ErrorAction Stop) {
+		if ($file.Name -eq $Script:VulnCurrentFileName -or (Test-IsVulnHistoryFileName $file.Name) -or (Test-IsVulnHistoryRowsFileName $file.Name)) {
+			$raw[$file.Name] = $file.FullName
+		}
+		elseif ($file.Name -match '^VulnHistoryRows_(?:\d{4}Q[1-4]|\d{4})\.json$') {
+			# Plain NDJSON predates compressed row streams. Prefer gzip when both exist.
+			if (-not (Test-Path -LiteralPath ($file.FullName + '.gz') -PathType Leaf)) {
+				$raw[$file.Name] = $file.FullName
+			}
+		}
+	}
+	return $raw
+}
+
+function Read-VulnContentProvenance {
+	param([string]$BasePath)
+
+	$path = Join-Path $BasePath $Script:VulnContentProvenanceFileName
+	if (Test-Path -LiteralPath $path -PathType Leaf) {
+		try {
+			$record = Read-GzipTextFile -Path $path | ConvertFrom-Json -AsHashtable -ErrorAction Stop
+			if ($record.version -eq 1 -and $record.files -is [System.Collections.IDictionary]) {
+				return $record.files
+			}
+		}
+		catch { Write-Verbose "Cannot verify vulnerability content provenance. $_" }
+	}
+	return @{}
+}
+
+function Test-VulnHistoryMetadataOnly {
+	param([string]$Path)
+
+	# Legacy row stores use empty placeholders. Synthetic exports also carry
+	# small quarter descriptors even when the only observations are refs.
+	if ((Get-Item -LiteralPath $Path).Length -eq 0) { return $true }
+	$prefix = Read-GzipTextFilePrefix -Path $Path
+	return ([string]::IsNullOrWhiteSpace($prefix) -or $prefix -match '"snapshots"\s*:\s*\[\s*\]\s*\}\s*$')
+}
+
 function Test-VulnContentStoreExistence {
 	[CmdletBinding()]
 	[OutputType([bool])]
-	param(
-		[Parameter(Mandatory = $true)]
-		[string]$BasePath
-	)
+	param([Parameter(Mandatory = $true)][string]$BasePath)
 
-	$dictionaryPath = Get-VulnContentDictionaryPath -BasePath $BasePath
-	if (-not (Test-Path -LiteralPath $dictionaryPath -PathType Leaf)) {
-		return $false
+	if (Test-Path -LiteralPath (Get-StoreTransactionJournalPath -BasePath $BasePath -StoreName 'vuln')) { return $false }
+	$files = @{}
+	foreach ($name in @($Script:VulnContentDictionaryFileName, $Script:VulnCurrentRefsFileName)) {
+		$path = Join-Path $BasePath $name
+		if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $false }
+		$files[$name] = $path
+	}
+	foreach ($file in Get-ChildItem -LiteralPath $BasePath -Filter 'VulnHistoryRefs_*.json.gz' -File -ErrorAction Stop) {
+		$files[$file.Name] = $file.FullName
 	}
 
-	$currentRefsPath = Get-VulnCurrentRefsPath -BasePath $BasePath
-	if (-not (Test-Path -LiteralPath $currentRefsPath -PathType Leaf)) {
-		return $false
-	}
-
-	$historyPeriodKeys = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-	foreach ($historyRowsFile in @(Get-ChildItem -Path $BasePath -Filter 'VulnHistoryRows_*.json.gz' -File -ErrorAction SilentlyContinue | Sort-Object Name)) {
-		$match = [regex]::Match($historyRowsFile.Name, '^VulnHistoryRows_(?<period>\d{4}Q[1-4]|\d{4})\.json\.gz$')
-		if (-not $match.Success) { continue }
-		[void]$historyPeriodKeys.Add($match.Groups['period'].Value)
-	}
-
-	foreach ($historyFile in @(Get-ChildItem -Path $BasePath -Filter 'VulnHistory_*.json.gz' -File -ErrorAction SilentlyContinue | Sort-Object Name)) {
-		$match = [regex]::Match($historyFile.Name, '^VulnHistory_(?<period>\d{4}Q[1-4]|\d{4})\.json\.gz$')
-		if (-not $match.Success) { continue }
-		[void]$historyPeriodKeys.Add($match.Groups['period'].Value)
-	}
-
-	foreach ($periodKey in @($historyPeriodKeys | Sort-Object)) {
-		$historyRefsPath = Get-VulnHistoryRefsPath -BasePath $BasePath -PeriodKey $periodKey
-		if (-not (Test-Path -LiteralPath $historyRefsPath -PathType Leaf)) {
-			return $false
+	$raw = Get-VulnRawFileMap $BasePath
+	if ($raw.Count -eq 0) { return $true }
+	$expected = Read-VulnContentProvenance $BasePath
+	if ($expected.Count -eq 0) {
+		# A legacy content-only replay has no current or historical raw rows.
+		foreach ($name in $raw.Keys) {
+			$period = Get-VulnHistoryPeriodKeyFromFileName -Name $name
+			if (-not $period -or -not $files.ContainsKey(($Script:VulnHistoryRefsFileNamePattern -f $period)) -or
+				-not (Test-VulnHistoryMetadataOnly $raw[$name])) { return $false }
 		}
+		return $true
 	}
 
+	# Compare the exact member set and compressed bytes, including derived
+	# rows. File names, timestamps and row counts alone cannot establish parity.
+	if ($expected.Count -ne ($raw.Count + $files.Count)) { return $false }
+	foreach ($member in ($raw + $files).GetEnumerator()) {
+		if ($expected[$member.Key] -cne (Get-FileSha256Hex -Path $member.Value)) { return $false }
+	}
 	return $true
 }
 
@@ -3151,6 +3190,7 @@ function Test-IsCanonicalExportStoreFileName {
 	if ($Name -in @(
 		$Script:VulnCurrentFileName,
 		$Script:VulnContentDictionaryFileName,
+		$Script:VulnContentProvenanceFileName,
 		$Script:VulnCurrentRefsFileName,
 		$Script:MachineCurrentFileName,
 		$Script:AdvancedHuntingCurrentFileName,
@@ -4551,9 +4591,8 @@ function Write-VulnHistoryRowsFileFromHistoryPath {
 		try {
 			$writer = [System.IO.StreamWriter]::new($gzipStream, [System.Text.UTF8Encoding]::new($false))
 			try {
-				foreach ($row in Read-VulnHistoryRowsFromPath -Path $HistoryPath) {
-					if ($null -eq $row) { continue }
-					$writer.WriteLine((Convert-VulnObjectToCompactJson -InputObject $row -Depth 20))
+				Read-VulnHistoryRowsFromPath -Path $HistoryPath | ForEach-Object {
+					$writer.WriteLine((Convert-VulnObjectToCompactJson -InputObject $_ -Depth 20))
 				}
 			}
 			finally {
@@ -5546,6 +5585,96 @@ function Read-VulnContentStoreRow {
 	Read-VulnContentRefRows -DictionaryPath (Get-VulnContentDictionaryPath -BasePath $BasePath) -RefPaths $refPaths.ToArray()
 }
 
+function Get-VulnContentProjectionSource {
+	param([string]$BasePath, [string]$StageRoot, $FilesToPublish, [hashtable]$Hashes)
+
+	$raw = Get-VulnRawFileMap $BasePath
+	$previous = Read-VulnContentProvenance $BasePath
+	foreach ($name in $raw.Keys) {
+		$Hashes[$name] = Get-FileSha256Hex -Path $raw[$name]
+	}
+
+	# A missing or changed row sidecar must never determine the set of
+	# canonical periods. Stage repairs alongside the refs that consume them.
+	foreach ($name in @($raw.Keys)) {
+		$period = Get-VulnHistoryPeriodKeyFromFileName -Name $name
+		if (-not $period) { continue }
+		$rowsName = $Script:VulnHistoryRowsFileNamePattern -f $period
+		$plainName = $rowsName -replace '\.gz$', ''
+		if ($raw.ContainsKey($plainName)) { $rowsName = $plainName }
+		if ($raw.ContainsKey($rowsName) -and $previous[$name] -ceq $Hashes[$name] -and
+			$previous[$rowsName] -ceq $Hashes[$rowsName]) { continue }
+
+		$historyPath = $raw[$name]
+		if ((Get-Item -LiteralPath $historyPath).Length -eq 0 -or
+			((Test-IsSyntheticDataset $BasePath) -and (Test-VulnHistoryMetadataOnly $historyPath))) {
+			if (-not $raw.ContainsKey($rowsName)) { throw "Cannot reconstruct rows from history metadata '$historyPath'." }
+			continue
+		}
+		[void](Test-VulnHistoryFileLightweight -Path $historyPath)
+		if ($rowsName -eq $plainName) {
+			$raw.Remove($plainName)
+			$Hashes.Remove($plainName)
+			$rowsName += '.gz'
+		}
+		$stagePath = Join-Path $StageRoot $rowsName
+		Write-VulnHistoryRowsFileFromHistoryPath -HistoryPath $historyPath -OutputPath $stagePath
+		$raw[$rowsName] = $stagePath
+		$FilesToPublish.Add([PSCustomObject]@{ StagePath = $stagePath; TargetPath = Join-Path $BasePath $rowsName })
+	}
+
+	$current = $raw[$Script:VulnCurrentFileName]
+	if (-not $current) {
+		# Do not overwrite observations for which there is no raw source.
+		$currentRefs = Get-VulnCurrentRefsPath $BasePath
+		if ((Test-Path -LiteralPath $currentRefs -PathType Leaf) -and (Read-GzipTextFilePrefix -Path $currentRefs -MaxChars 1)) {
+			throw "Cannot reconstruct current refs without '$Script:VulnCurrentFileName'."
+		}
+		# A history-only raw store still needs an empty current ref stream.
+		$current = Join-Path $StageRoot 'empty.ndjson'
+		[IO.File]::WriteAllText($current, '')
+	}
+	[PSCustomObject]@{
+		SourcePath = $current
+		StagePath = Get-VulnCurrentRefsPath $StageRoot
+		TargetPath = Get-VulnCurrentRefsPath $BasePath
+	}
+	foreach ($name in @($raw.Keys | Sort-Object)) {
+		if ($name -notmatch '^VulnHistoryRows_(\d{4}(?:Q[1-4])?)\.json(?:\.gz)?$') { continue }
+		$period = $Matches[1]
+		[PSCustomObject]@{
+			SourcePath = $raw[$name]
+			StagePath = Get-VulnHistoryRefsPath $StageRoot $period
+			TargetPath = Get-VulnHistoryRefsPath $BasePath $period
+		}
+	}
+}
+
+function Publish-VulnContentProjection {
+	param([string]$BasePath, [string]$StageRoot, $FilesToPublish, [hashtable]$Hashes)
+
+	foreach ($file in $FilesToPublish) {
+		$Hashes[[IO.Path]::GetFileName($file.TargetPath)] = Get-FileSha256Hex -Path $file.StagePath
+	}
+	$path = Join-Path $StageRoot $Script:VulnContentProvenanceFileName
+	$orderedHashes = [ordered]@{}
+	foreach ($name in @($Hashes.Keys | Sort-Object)) { $orderedHashes[$name] = $Hashes[$name] }
+	Write-GzipTextFile -Path $path -Content ([ordered]@{ version = 1; files = $orderedHashes } | ConvertTo-Json -Compress)
+	$FilesToPublish.Add([PSCustomObject]@{
+		StagePath = $path
+		TargetPath = Join-Path $BasePath $Script:VulnContentProvenanceFileName
+	})
+
+	# A content publisher only owns obsolete refs. Raw layout migration has
+	# its own transaction and is the only place to retire history documents.
+	$removePaths = @(
+		foreach ($file in Get-ChildItem -LiteralPath $BasePath -Filter 'VulnHistoryRefs_*.json.gz' -File -ErrorAction Stop) {
+			if (-not $Hashes.ContainsKey($file.Name)) { $file.FullName }
+		}
+	)
+	Publish-StoreFilesTransactional -BasePath $BasePath -StoreName 'vuln' -Files @($FilesToPublish) -RemovePaths $removePaths
+}
+
 function Publish-VulnContentStoreUnlocked {
 	[CmdletBinding()]
 	param(
@@ -5565,23 +5694,12 @@ function Publish-VulnContentStoreUnlocked {
 		$inputPaths = [System.Collections.Generic.List[string]]::new()
 		$refStagePaths = [System.Collections.Generic.List[string]]::new()
 		$filesToPublish = [System.Collections.Generic.List[object]]::new()
-		$periodKeys = [System.Collections.Generic.List[string]]::new()
-		$currentPath = Get-VulnCurrentPath -BasePath $BasePath
-		if (Test-Path -LiteralPath $currentPath -PathType Leaf) {
-			$currentRefStagePath = Get-VulnCurrentRefsPath -BasePath $stageRoot
-			$inputPaths.Add($currentPath)
-			$refStagePaths.Add($currentRefStagePath)
-			$filesToPublish.Add([PSCustomObject]@{ StagePath = $currentRefStagePath; TargetPath = Get-VulnCurrentRefsPath -BasePath $BasePath })
-		}
-		foreach ($historyRowsFile in @(Get-ChildItem -Path $BasePath -Filter 'VulnHistoryRows_*.json.gz' -File -ErrorAction SilentlyContinue | Sort-Object Name)) {
-			$match = [regex]::Match($historyRowsFile.Name, '^VulnHistoryRows_(?<period>\d{4}Q[1-4]|\d{4})\.json\.gz$')
-			if (-not $match.Success) { continue }
-			$periodKey = [string]$match.Groups['period'].Value
-			$historyRefStagePath = Get-VulnHistoryRefsPath -BasePath $stageRoot -PeriodKey $periodKey
-			$periodKeys.Add($periodKey)
-			$inputPaths.Add($historyRowsFile.FullName)
-			$refStagePaths.Add($historyRefStagePath)
-			$filesToPublish.Add([PSCustomObject]@{ StagePath = $historyRefStagePath; TargetPath = Get-VulnHistoryRefsPath -BasePath $BasePath -PeriodKey $periodKey })
+		$hashes = @{}
+		$sourceFiles = @(Get-VulnContentProjectionSource -BasePath $BasePath -StageRoot $stageRoot -FilesToPublish $filesToPublish -Hashes $hashes)
+		foreach ($source in $sourceFiles) {
+			$inputPaths.Add($source.SourcePath)
+			$refStagePaths.Add($source.StagePath)
+			$filesToPublish.Add($source)
 		}
 		$dictionaryStagePath = Get-VulnContentDictionaryPath -BasePath $stageRoot
 		if (Get-Command -Name Write-MemoryUsage -ErrorAction SilentlyContinue) { Write-MemoryUsage -Label 'ContentStore Compiled Projection Start' | Out-Null }
@@ -5589,16 +5707,7 @@ function Publish-VulnContentStoreUnlocked {
 		if (Get-Command -Name Write-MemoryUsage -ErrorAction SilentlyContinue) { Write-MemoryUsage -Label 'ContentStore Compiled Projection End' | Out-Null }
 		$filesToPublish.Add([PSCustomObject]@{ StagePath = $dictionaryStagePath; TargetPath = Get-VulnContentDictionaryPath -BasePath $BasePath })
 
-		$publishedNames = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-		[void]$publishedNames.Add($Script:VulnCurrentRefsFileName)
-		[void]$publishedNames.Add($Script:VulnContentDictionaryFileName)
-		foreach ($periodKey in $periodKeys) {
-			[void]$publishedNames.Add([string]::Format($Script:VulnHistoryFileNamePattern, $periodKey))
-			[void]$publishedNames.Add([string]::Format($Script:VulnHistoryRowsFileNamePattern, $periodKey))
-			[void]$publishedNames.Add([string]::Format($Script:VulnHistoryRefsFileNamePattern, $periodKey))
-		}
-		$removePaths = Get-VulnHistoryRemovePaths -BasePath $BasePath -PublishedHistoryNames $publishedNames
-		Publish-StoreFilesTransactional -BasePath $BasePath -StoreName 'vuln' -Files @($filesToPublish) -RemovePaths @($removePaths)
+		Publish-VulnContentProjection -BasePath $BasePath -StageRoot $stageRoot -FilesToPublish $filesToPublish -Hashes $hashes
 	}
 	finally {
 		if (Test-Path -LiteralPath $stageRoot) { Remove-Item -LiteralPath $stageRoot -Recurse -Force -ErrorAction SilentlyContinue }
@@ -6079,7 +6188,8 @@ function Publish-VulnContentStoreUnlocked {
 		}
 		[void]$publishedHistoryNames.Add($Script:VulnCurrentRefsFileName)
 		[void]$publishedHistoryNames.Add($Script:VulnContentDictionaryFileName)
-		$removePaths = Get-VulnHistoryRemovePaths -BasePath $BasePath -PublishedHistoryNames $publishedHistoryNames
+		$removePaths = @(Get-ChildItem -LiteralPath $BasePath -Filter 'VulnHistoryRefs_*.json.gz' -File |
+			Where-Object { -not $publishedHistoryNames.Contains($_.Name) } | ForEach-Object { $_.FullName })
 		if ((Test-Path -LiteralPath (Get-VulnCurrentRefsPath -BasePath $BasePath) -PathType Leaf) -and -not (Test-Path -LiteralPath $currentPath -PathType Leaf)) {
 			$removePaths = @($removePaths) + (Get-VulnCurrentRefsPath -BasePath $BasePath)
 		}
@@ -6148,29 +6258,9 @@ function Publish-VulnContentStorePartitioned {
 	$contentWriters = [System.IO.StreamWriter[]]::new($partitionCount)
 	$refStreams = [System.Collections.Generic.List[object]]::new()
 	$filesToPublish = [System.Collections.Generic.List[object]]::new()
-	$sourceFiles = [System.Collections.Generic.List[object]]::new()
 	try {
-		$currentPath = Get-VulnCurrentPath -BasePath $BasePath
-		if (Test-Path -LiteralPath $currentPath -PathType Leaf) {
-			$sourceFiles.Add([PSCustomObject]@{
-				SourcePath = $currentPath
-				StagePath = Get-VulnCurrentRefsPath -BasePath $stageRoot
-				TargetPath = Get-VulnCurrentRefsPath -BasePath $BasePath
-				PeriodKey = $null
-			})
-		}
-
-		foreach ($historyRowsFile in @(Get-ChildItem -Path $BasePath -Filter 'VulnHistoryRows_*.json.gz' -File -ErrorAction SilentlyContinue | Sort-Object Name)) {
-			$match = [regex]::Match($historyRowsFile.Name, '^VulnHistoryRows_(?<period>\d{4}Q[1-4]|\d{4})\.json\.gz$')
-			if (-not $match.Success) { continue }
-			$periodKey = [string]$match.Groups['period'].Value
-			$sourceFiles.Add([PSCustomObject]@{
-				SourcePath = $historyRowsFile.FullName
-				StagePath = Get-VulnHistoryRefsPath -BasePath $stageRoot -PeriodKey $periodKey
-				TargetPath = Get-VulnHistoryRefsPath -BasePath $BasePath -PeriodKey $periodKey
-				PeriodKey = $periodKey
-			})
-		}
+		$hashes = @{}
+		$sourceFiles = @(Get-VulnContentProjectionSource -BasePath $BasePath -StageRoot $stageRoot -FilesToPublish $filesToPublish -Hashes $hashes)
 
 		if (Get-Command -Name Write-MemoryUsage -ErrorAction SilentlyContinue) {
 			Write-MemoryUsage -Label 'ContentStore Scatter Start' | Out-Null
@@ -6334,17 +6424,7 @@ function Publish-VulnContentStorePartitioned {
 		finally { $dictionaryFileStream.Dispose() }
 		$filesToPublish.Add([PSCustomObject]@{ StagePath = $dictionaryPath; TargetPath = Get-VulnContentDictionaryPath -BasePath $BasePath })
 
-		$publishedNames = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-		foreach ($source in $sourceFiles) {
-			[void]$publishedNames.Add((Split-Path -Leaf ([string]$source.TargetPath)))
-			if (-not [string]::IsNullOrWhiteSpace([string]$source.PeriodKey)) {
-				[void]$publishedNames.Add([string]::Format($Script:VulnHistoryFileNamePattern, [string]$source.PeriodKey))
-				[void]$publishedNames.Add([string]::Format($Script:VulnHistoryRowsFileNamePattern, [string]$source.PeriodKey))
-			}
-		}
-		[void]$publishedNames.Add($Script:VulnContentDictionaryFileName)
-		$removePaths = Get-VulnHistoryRemovePaths -BasePath $BasePath -PublishedHistoryNames $publishedNames
-		Publish-StoreFilesTransactional -BasePath $BasePath -StoreName 'vuln' -Files @($filesToPublish) -RemovePaths @($removePaths)
+		Publish-VulnContentProjection -BasePath $BasePath -StageRoot $stageRoot -FilesToPublish $filesToPublish -Hashes $hashes
 		if (Get-Command -Name Write-MemoryUsage -ErrorAction SilentlyContinue) {
 			Write-MemoryUsage -Label 'ContentStore Publish End' | Out-Null
 		}
@@ -6375,51 +6455,10 @@ function Read-VulnStoreRow {
 		Restore-StoreTransaction -BasePath $BasePath -StoreName 'vuln'
 
 		if (-not (Test-VulnContentStoreExistence -BasePath $BasePath)) {
-			try {
-				Publish-VulnContentStoreUnlocked -BasePath $BasePath
-			}
-			catch {
-				Write-Verbose "Vulnerability content sidecar rebuild failed; falling back to raw row files. $_"
-			}
+			if (-not (Test-VulnStoreExistence -BasePath $BasePath)) { return }
+			Publish-VulnContentStoreUnlocked -BasePath $BasePath
 		}
-
-		if (Test-VulnContentStoreExistence -BasePath $BasePath) {
-			Read-VulnContentStoreRow -BasePath $BasePath
-			return
-		}
-
-		$currentPath = Get-VulnCurrentPath -BasePath $BasePath
-		if (Test-Path -Path $currentPath) {
-			Read-VulnNdjsonRecordsFromPath -Path $currentPath
-		}
-
-		$historyFiles = @(Get-ChildItem -Path $BasePath -Filter 'VulnHistory_*.json.gz' -File | Sort-Object Name)
-		foreach ($file in $historyFiles) {
-			$periodMatch = [regex]::Match($file.Name, '^VulnHistory_(?<period>\d{4}Q[1-4]|\d{4})\.json\.gz$')
-			$rowsPath = if ($periodMatch.Success) {
-				Get-VulnHistoryRowsPath -BasePath $BasePath -PeriodKey $periodMatch.Groups['period'].Value
-			}
-			else {
-				$null
-			}
-			$rowsReadPath = if (-not [string]::IsNullOrWhiteSpace($rowsPath) -and (Test-Path -LiteralPath $rowsPath -PathType Leaf)) {
-				$rowsPath
-			}
-			elseif (-not [string]::IsNullOrWhiteSpace($rowsPath)) {
-				$legacyRowsPath = $rowsPath -replace '\.gz$', ''
-				if (Test-Path -LiteralPath $legacyRowsPath -PathType Leaf) { $legacyRowsPath } else { $null }
-			}
-			else {
-				$null
-			}
-
-			if (-not [string]::IsNullOrWhiteSpace($rowsReadPath)) {
-				Read-VulnNdjsonRecordsFromPath -Path $rowsReadPath
-				continue
-			}
-
-			Read-VulnHistoryRowsFromPath -Path $file.FullName
-		}
+		Read-VulnContentStoreRow -BasePath $BasePath
 	} | Write-Output
 }
 
@@ -6962,6 +7001,35 @@ function Get-VulnSnapshotFilesBySnapshotDate {
 	return $filesByDate
 }
 
+function Write-VulnSnapshotCleanupReceipt {
+	param([string]$CurrentStagePath, [string]$ReceiptPath, [hashtable]$Inputs)
+
+	# Commit the cleanup receipt with raw data. A multi-date retry must be
+	# distinguishable from a backfill even if no sidecars were published.
+	$stagePath = Join-Path (Split-Path -Parent $CurrentStagePath) 'cleanup.json'
+	$names = @{}
+	foreach ($path in $Inputs.Keys) { $names[[IO.Path]::GetFileName($path)] = $Inputs[$path] }
+	$receipt = @{ current = Get-FileSha256Hex $CurrentStagePath; inputs = $names }
+	[IO.File]::WriteAllText($stagePath, ($receipt | ConvertTo-Json -Compress))
+	return [PSCustomObject]@{ StagePath = $stagePath; TargetPath = $ReceiptPath }
+}
+
+function Complete-VulnSnapshotCleanup {
+	param([string]$ReceiptPath, [hashtable]$Inputs)
+
+	if ($Inputs.Count -eq 0) { return $false }
+	# Paths come only from this invocation's resolved store inputs, never
+	# from the receipt. Preserve a file replaced while publication ran.
+	foreach ($path in $Inputs.Keys) {
+		if ((Get-FileSha256Hex $path) -cne $Inputs[$path]) {
+			throw "Snapshot '$path' changed during publication. Cleanup stopped."
+		}
+		Remove-Item -LiteralPath $path -Force -ErrorAction Stop
+	}
+	Remove-Item -LiteralPath $ReceiptPath -Force -ErrorAction Stop
+	return $true
+}
+
 function Publish-VulnStoreFromBulkSnapshot {
 	[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingWriteHost', '')]
 	[CmdletBinding()]
@@ -6976,31 +7044,41 @@ function Publish-VulnStoreFromBulkSnapshot {
 		[switch]$RemoveSnapshotFiles
 	)
 
-	$snapshotFiles = @(Get-VulnLegacySnapshotFile -BasePath $BasePath -LegacyFilePaths $SnapshotFilePaths)
-
-	if ($snapshotFiles.Count -eq 0) {
-		if (-not (Test-VulnStoreExistence -BasePath $BasePath)) {
-			throw "No downloaded vulnerability snapshot files were found in '$BasePath'."
-		}
-
-		$canonicalState = Publish-VulnStoreExistingCanonicalState -BasePath $BasePath -LatestSnapshotDate (Get-VulnStoreLatestSnapshotDate -BasePath $BasePath)
-		return [PSCustomObject]@{
-			DownloadedFiles = 0
-			CurrentRows = $canonicalState.CurrentRows
-			HistoryYears = $canonicalState.HistoryYears
-			LatestSnapshotDate = $canonicalState.LatestSnapshotDate
-			CanonicalRepairPerformed = $canonicalState.CanonicalRepairPerformed
-			RemovedSnapshotFiles = $false
-		}
+	if ($PSBoundParameters.ContainsKey('SnapshotFilePaths') -and
+		@($SnapshotFilePaths | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }).Count -eq 0) {
+		throw 'An explicit snapshot selection must contain at least one file path.'
 	}
+	$snapshotFiles = @(Get-VulnLegacySnapshotFile -BasePath $BasePath -LegacyFilePaths $SnapshotFilePaths)
 
 	$publishOutput = @(Invoke-WithStoreLock -BasePath $BasePath -StoreName 'vuln' -ScriptBlock {
 		Restore-StoreTransaction -BasePath $BasePath -StoreName 'vuln'
 
 		$storeExists = Test-VulnStoreExistence -BasePath $BasePath
+		if ($snapshotFiles.Count -eq 0 -and -not $storeExists) {
+			throw "No downloaded vulnerability snapshot files were found in '$BasePath'."
+		}
 		$partitionCount = $Script:VulnDiskPartitionCount
 		$latestKnownSnapshot = if ($storeExists) { Get-VulnStoreLatestSnapshotDate -BasePath $BasePath } else { $null }
-		$snapshotDates = @($snapshotFiles | ForEach-Object { Get-VulnSnapshotDateFromName -Name $_.Name } | Sort-Object -Unique)
+		$receiptPath = Join-Path $BasePath '.vuln-snapshot-cleanup.json'
+		$cleanup = @{}
+		$pending = @{}
+		$storeDirectory = [IO.Path]::TrimEndingDirectorySeparator((Get-Item -LiteralPath $BasePath).FullName)
+		if ($RemoveSnapshotFiles -and $storeExists -and (Test-Path -LiteralPath $receiptPath -PathType Leaf)) {
+			$receipt = Get-Content -LiteralPath $receiptPath -Raw | ConvertFrom-Json -AsHashtable
+			if ($receipt.current -ceq (Get-FileSha256Hex (Get-VulnCurrentPath $BasePath))) {
+				$pending = $receipt.inputs
+			}
+		}
+		$remaining = [System.Collections.Generic.List[System.IO.FileInfo]]::new()
+		foreach ($file in $snapshotFiles) {
+			if ($RemoveSnapshotFiles -and $file.DirectoryName -ceq $storeDirectory -and
+				$pending.Contains($file.Name) -and $pending[$file.Name] -ceq (Get-FileSha256Hex $file.FullName)) {
+				$cleanup[$file.FullName] = $pending[$file.Name]
+				continue
+			}
+			$remaining.Add($file)
+		}
+		$snapshotDates = @($remaining | ForEach-Object { Get-VulnSnapshotDateFromName -Name $_.Name } | Sort-Object -Unique)
 
 		if (-not [string]::IsNullOrWhiteSpace($latestKnownSnapshot)) {
 			$duplicateLatestDates = @($snapshotDates | Where-Object { ([datetime]$_) -eq ([datetime]$latestKnownSnapshot) })
@@ -7023,11 +7101,20 @@ function Publish-VulnStoreFromBulkSnapshot {
 				HistoryYears = $canonicalState.HistoryYears
 				LatestSnapshotDate = $canonicalState.LatestSnapshotDate
 				CanonicalRepairPerformed = $canonicalState.CanonicalRepairPerformed
-				RemovedSnapshotFiles = $false
+				RemovedSnapshotFiles = Complete-VulnSnapshotCleanup $receiptPath $cleanup
 			}
 		}
 
-		$filesByDate = Get-VulnSnapshotFilesBySnapshotDate -SnapshotFiles $snapshotFiles -SnapshotDates $snapshotDates
+		$filesByDate = Get-VulnSnapshotFilesBySnapshotDate -SnapshotFiles $remaining -SnapshotDates $snapshotDates
+		if ($RemoveSnapshotFiles) {
+			foreach ($date in $snapshotDates) {
+				foreach ($file in $filesByDate[$date]) {
+					if ($file.DirectoryName -ceq $storeDirectory) {
+						$cleanup[$file.FullName] = Get-FileSha256Hex $file.FullName
+					}
+				}
+			}
+		}
 
 		$syntheticManifestPath = Join-Path $BasePath 'synthetic-manifest.json'
 		$proceduralInitialImport = $false
@@ -7056,10 +7143,14 @@ function Publish-VulnStoreFromBulkSnapshot {
 					$stagedCurrentPath,
 					$snapshotDate
 				)
-				Publish-StoreFilesTransactional -BasePath $BasePath -StoreName 'vuln' -Files @([PSCustomObject]@{
-						StagePath = $stagedCurrentPath
-						TargetPath = Get-VulnCurrentPath -BasePath $BasePath
-					}) -RemovePaths @()
+				$fastFiles = @([PSCustomObject]@{
+					StagePath = $stagedCurrentPath
+					TargetPath = Get-VulnCurrentPath -BasePath $BasePath
+				})
+				if ($cleanup.Count) {
+					$fastFiles += Write-VulnSnapshotCleanupReceipt $stagedCurrentPath $receiptPath $cleanup
+				}
+				Publish-StoreFilesTransactional -BasePath $BasePath -StoreName 'vuln' -Files $fastFiles -RemovePaths @()
 				Publish-VulnContentStoreUnlocked -BasePath $BasePath
 				if (Get-Command -Name Write-MemoryUsage -ErrorAction SilentlyContinue) { Write-MemoryUsage -Label 'VulnStore Procedural Initial End' }
 				return [PSCustomObject]@{
@@ -7068,7 +7159,7 @@ function Publish-VulnStoreFromBulkSnapshot {
 					HistoryYears = 0
 					LatestSnapshotDate = $snapshotDate
 					CanonicalRepairPerformed = $false
-					RemovedSnapshotFiles = $false
+					RemovedSnapshotFiles = Complete-VulnSnapshotCleanup $receiptPath $cleanup
 				}
 			}
 			finally {
@@ -7249,6 +7340,9 @@ function Publish-VulnStoreFromBulkSnapshot {
 				[System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
 			}
 			$historyFilesToRemove = Get-VulnHistoryRemovePaths -BasePath $BasePath -PublishedHistoryNames $publishedHistoryNames
+			if ($cleanup.Count) {
+				$filesToPublish.Add((Write-VulnSnapshotCleanupReceipt $stagedCurrentPath $receiptPath $cleanup))
+			}
 			Publish-StoreFilesTransactional -BasePath $BasePath -StoreName 'vuln' -Files @($filesToPublish) -RemovePaths $historyFilesToRemove
 			Publish-VulnContentStoreUnlocked -BasePath $BasePath
 
@@ -7258,7 +7352,7 @@ function Publish-VulnStoreFromBulkSnapshot {
 				HistoryYears = $finalHistoryPeriods.Count
 				LatestSnapshotDate = if ($snapshotDates.Count -gt 0) { $snapshotDates[-1] } else { $latestKnownSnapshot }
 				CanonicalRepairPerformed = $false
-				RemovedSnapshotFiles = $false
+				RemovedSnapshotFiles = Complete-VulnSnapshotCleanup $receiptPath $cleanup
 			}
 		}
 		finally {
@@ -7285,19 +7379,13 @@ function Publish-VulnStoreFromBulkSnapshot {
 		throw 'Publish-VulnStoreFromBulkSnapshot did not return a publish result.'
 	}
 
-	if ($RemoveSnapshotFiles) {
-		foreach ($snapshotFile in @(Get-VulnLegacySnapshotFile -BasePath $BasePath)) {
-			Remove-Item -Path $snapshotFile.FullName -Force
-		}
-	}
-
 	return [PSCustomObject]@{
 		DownloadedFiles = $publishResult.DownloadedFiles
 		CurrentRows = $publishResult.CurrentRows
 		HistoryYears = $publishResult.HistoryYears
 		LatestSnapshotDate = $publishResult.LatestSnapshotDate
 		CanonicalRepairPerformed = ($publishResult.PSObject.Properties['CanonicalRepairPerformed']?.Value -eq $true)
-		RemovedSnapshotFiles = ($RemoveSnapshotFiles -eq $true)
+		RemovedSnapshotFiles = $publishResult.RemovedSnapshotFiles
 	}
 }
 
@@ -17206,25 +17294,23 @@ function Sync-VulnContentStoreSidecar {
 		return $true
 	}
 
-	if (-not (Test-VulnStoreExistence -BasePath $BasePath)) {
+	if (-not (Test-VulnStoreExistence -BasePath $BasePath) -and
+		-not (Test-Path -LiteralPath (Get-StoreTransactionJournalPath -BasePath $BasePath -StoreName 'vuln'))) {
 		return $false
 	}
 
-	try {
-		Invoke-WithStoreLock -BasePath $BasePath -StoreName 'vuln' -ScriptBlock {
-			Restore-StoreTransaction -BasePath $BasePath -StoreName 'vuln'
-
+	# A failed repair cannot fall through to fingerprinting incomplete row files.
+	Invoke-WithStoreLock -BasePath $BasePath -StoreName 'vuln' -ScriptBlock {
+		Restore-StoreTransaction -BasePath $BasePath -StoreName 'vuln'
+		if (-not (Test-VulnContentStoreExistence -BasePath $BasePath)) {
+			Write-Information '  Rebuilding content-store sidecars from raw vulnerability store...' -InformationAction Continue
+			Publish-VulnContentStoreUnlocked -BasePath $BasePath
 			if (-not (Test-VulnContentStoreExistence -BasePath $BasePath)) {
-				Write-Information '  Rebuilding content-store sidecars from raw vulnerability store...' -InformationAction Continue
-				Publish-VulnContentStoreUnlocked -BasePath $BasePath
+				throw "Vulnerability sidecars in '$BasePath' could not be verified after repair."
 			}
-		} | Out-Null
-	}
-	catch {
-		Write-Verbose "Vulnerability content sidecar rebuild failed; falling back to raw/object normalization. $_"
-	}
-
-	return (Test-VulnContentStoreExistence -BasePath $BasePath)
+		}
+	} | Out-Null
+	return $true
 }
 
 function Get-VulnObservedWindowCacheFingerprint {
@@ -17270,7 +17356,7 @@ function Get-VulnObservedWindowCacheFingerprint {
 		return $null
 	}
 
-	return (Get-FileSetFingerprint -Version 'observed-window-cache-v2' -Files @($sourceFiles) -MetadataLines @(
+	return (Get-FileSetFingerprint -Version 'observed-window-cache-v3' -Files @($sourceFiles) -MetadataLines @(
 			('AllowedGapDays=' + $AllowedGapDays)
 			('CacheShape=' + $(if ($contentStoreExists) { 'compact-ref-array-v1' } else { 'row-object-v1' }))
 		) -FileIdentityProperty Name)
@@ -17364,6 +17450,23 @@ function Write-MergedVulnContentStoreRefs {
 
 	if ($refPaths.Count -eq 0) { return }
 
+	# Validate even references that would be absorbed by a newer observation.
+	$dictionaryPath = Get-VulnContentDictionaryPath -BasePath $BasePath
+	# Tie-breakers must survive dictionary reindexing. Retain only the update ID
+	# and fixed-size digests of the v1 projections, never the expanded records.
+	$deviceDigests = [System.Collections.Generic.List[byte[]]]::new()
+	$templateDigests = [System.Collections.Generic.List[byte[]]]::new()
+	$updateIds = [System.Collections.Generic.List[string]]::new()
+	Read-VulnContentDictionaryArrayEntries -Path $dictionaryPath -PropertyName deviceProfiles | ForEach-Object {
+		$deviceDigests.Add([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($_.ToString([Newtonsoft.Json.Formatting]::None))))
+	}
+	Read-VulnContentDictionaryArrayEntries -Path $dictionaryPath -PropertyName contentTemplates | ForEach-Object {
+		$templateDigests.Add([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($_.ToString([Newtonsoft.Json.Formatting]::None))))
+		$updateIds.Add([string]$_['rid'])
+	}
+	$deviceCount = $deviceDigests.Count
+	$templateCount = $templateDigests.Count
+
 	$partitionDir = Join-Path ([System.IO.Path]::GetTempPath()) ('owref-' + [System.Guid]::NewGuid().ToString('N'))
 	[void](New-Item -ItemType Directory -Path $partitionDir -Force)
 
@@ -17383,23 +17486,28 @@ function Write-MergedVulnContentStoreRefs {
 				while ($null -ne ($line = $refReader.ReadLine())) {
 					if ([string]::IsNullOrWhiteSpace($line)) { continue }
 
-				# Fast Id extraction: ref lines are JSON arrays ["id",...
-				$firstQuote = $line.IndexOf('"')
-				if ($firstQuote -lt 0) { continue }
-				$secondQuote = $line.IndexOf('"', $firstQuote + 1)
-				if ($secondQuote -lt 0) { continue }
-				$identityKey = $line.Substring($firstQuote + 1, $secondQuote - $firstQuote - 1)
+					# Avoid parsing ordinary IDs twice. Decode escaped IDs before partitioning.
+					$start = $line.IndexOf('"') + 1
+					$end = $line.IndexOf('"', $start)
+					if ($start -eq 0 -or $end -lt $start) { throw 'Invalid content reference shape.' }
+					$identityKey = $line.Substring($start, $end - $start)
+					if ($identityKey.Contains('\')) {
+						$doc = [System.Text.Json.JsonDocument]::Parse($line)
+						try { $identityKey = $doc.RootElement[0].GetString() }
+						finally { $doc.Dispose() }
+					}
+					if ([string]::IsNullOrWhiteSpace($identityKey)) { throw 'Invalid content reference identity.' }
 
-				$hash = [uint32]([int64]$identityKey.GetHashCode() -band 0xFFFFFFFFL)
-				$bucket = [int]($hash % [uint32]$PartitionCount)
-
-				if ($null -eq $partitionWriters[$bucket]) {
-					$partPath = Join-Path $partitionDir "p$bucket.ndjson"
-					$partitionWriters[$bucket] = [System.IO.StreamWriter]::new(
-						[System.IO.File]::Create($partPath),
-						[System.Text.UTF8Encoding]::new($false))
-				}
-				$partitionWriters[$bucket].WriteLine($line)
+					# Hash decoded identities consistently with the case-insensitive grouping below.
+					$digest = [Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($identityKey.ToUpperInvariant()))
+					$bucket = [int]$digest[0] % $PartitionCount
+					if ($null -eq $partitionWriters[$bucket]) {
+						$partPath = Join-Path $partitionDir "p$bucket.ndjson"
+						$partitionWriters[$bucket] = [System.IO.StreamWriter]::new(
+							[System.IO.File]::Create($partPath),
+							[System.Text.UTF8Encoding]::new($false))
+					}
+					$partitionWriters[$bucket].WriteLine($line)
 				}
 			}
 			finally {
@@ -17421,13 +17529,16 @@ function Write-MergedVulnContentStoreRefs {
 			$partPath = Join-Path $partitionDir "p$bucket.ndjson"
 			if (-not (Test-Path -LiteralPath $partPath -PathType Leaf)) { continue }
 
-			$refsByIdentity = @{}
+			$refsByIdentity = [ordered]@{}
 			foreach ($line in [System.IO.File]::ReadLines($partPath, [System.Text.UTF8Encoding]::new($false))) {
 				if ([string]::IsNullOrWhiteSpace($line)) { continue }
 				# Parse ref array via System.Text.Json (faster than ConvertFrom-Json)
 				$doc = [System.Text.Json.JsonDocument]::Parse($line)
 				try {
 					$arr = $doc.RootElement
+					if ($arr.ValueKind -ne 'Array' -or $arr.GetArrayLength() -ne 5 -or [string]::IsNullOrWhiteSpace($arr[0].GetString())) {
+						throw 'Invalid content reference shape or identity.'
+					}
 					$ref = @(
 						$arr[0].GetString()         # Id
 						$arr[1].GetInt32()           # DeviceProfileIdx
@@ -17437,21 +17548,28 @@ function Write-MergedVulnContentStoreRefs {
 					)
 				}
 				finally { $doc.Dispose() }
+				if ($ref[1] -lt 0 -or $ref[1] -ge $deviceCount -or $ref[2] -lt 0 -or $ref[2] -ge $templateCount) {
+					throw 'Content reference index outside dictionary bounds.'
+				}
 				$identityKey = [string]$ref[0]
-				if (-not $refsByIdentity.ContainsKey($identityKey)) {
+				if (-not $refsByIdentity.Contains($identityKey)) {
 					$refsByIdentity[$identityKey] = [System.Collections.Generic.List[object]]::new()
 				}
 				$refsByIdentity[$identityKey].Add($ref)
 			}
 
-			foreach ($identityKey in @($refsByIdentity.Keys)) {
-				$items = @($refsByIdentity[$identityKey] | Sort-Object { [string]$_[3] }, { [string]$_[4] })
+			foreach ($identityKey in @($refsByIdentity.psbase.Keys)) {
+				$items = @($refsByIdentity[$identityKey])
 				foreach ($mergedRef in @(Merge-VulnObservedWindowSequence `
 						-Items $items `
 						-AllowedGapDays $AllowedGapDays `
 						-GetWindow {
 							param($item)
 							Get-NormalizedVulnSeenWindow -FirstSeenValue ([string]$item[3]) -LastSeenValue ([string]$item[4])
+						} `
+						-GetTieKey {
+							param($item)
+							$updateIds[$item[2]] + [char]0 + [Convert]::ToHexString($templateDigests[$item[2]]) + [Convert]::ToHexString($deviceDigests[$item[1]])
 						} `
 						-CreateItem {
 							param($item)
@@ -17463,12 +17581,6 @@ function Write-MergedVulnContentStoreRefs {
 							$merged[3] = $firstSeenTimestamp
 							$merged[4] = $lastSeenTimestamp
 							$merged
-						} `
-						-FinalizeItem {
-							param($item, $window)
-							$item[3] = $window.FirstSeenTimestamp
-							$item[4] = $window.LastSeenTimestamp
-							$item
 						})) {
 					,$mergedRef
 				}
@@ -17518,6 +17630,7 @@ function Publish-VulnObservedWindowCache {
 	$fileStream = $null
 	$gzipStream = $null
 	$writer = $null
+	$completed = $false
 	try {
 		Write-Information ("  Building observed-window cache from vulnerability store ({0})..." -f $fingerprint.Substring(0, 12)) -InformationAction Continue
 		$fileStream = [System.IO.File]::Create($tempPath)
@@ -17525,26 +17638,11 @@ function Publish-VulnObservedWindowCache {
 		$writer = [System.IO.StreamWriter]::new($gzipStream, [System.Text.UTF8Encoding]::new($false))
 
 		if (Test-VulnContentStoreExistence -BasePath $BasePath) {
-			# Memory-efficient path: merge returns compact ref arrays. Write
-			# raw JSON lines directly using StringBuilder to avoid 1.5M+
-			# ConvertTo-Json calls.
+			# Serialize compact arrays directly, including JSON escaping for identities.
 			Write-MergedVulnContentStoreRefs -BasePath $BasePath -AllowedGapDays $AllowedGapDays | ForEach-Object {
 				$ref = $_
 				if ($null -eq $ref) { return }
-				# Build JSON array string inline — refs are [id, dpIdx, ctIdx, fst, lst]
-				$sb = [System.Text.StringBuilder]::new(128)
-				[void]$sb.Append('["')
-				[void]$sb.Append([string]$ref[0])
-				[void]$sb.Append('",')
-				[void]$sb.Append([string]$ref[1])
-				[void]$sb.Append(',')
-				[void]$sb.Append([string]$ref[2])
-				[void]$sb.Append(',')
-				$fst = $ref[3]; if ($null -eq $fst) { [void]$sb.Append('null') } else { [void]$sb.Append('"'); [void]$sb.Append([string]$fst); [void]$sb.Append('"') }
-				[void]$sb.Append(',')
-				$lst = $ref[4]; if ($null -eq $lst) { [void]$sb.Append('null') } else { [void]$sb.Append('"'); [void]$sb.Append([string]$lst); [void]$sb.Append('"') }
-				[void]$sb.Append(']')
-				$writer.WriteLine($sb.ToString())
+				$writer.WriteLine([System.Text.Json.JsonSerializer]::Serialize[object[]]($ref))
 			}
 		}
 		else {
@@ -17560,11 +17658,13 @@ function Publish-VulnObservedWindowCache {
 				$writer.WriteLine([System.Text.Json.JsonSerializer]::Serialize($dict, $legacyCacheJsonOptions))
 			}
 		}
+		$completed = $true
 	}
 	finally {
 		if ($writer) { $writer.Dispose() }
 		elseif ($gzipStream) { $gzipStream.Dispose() }
 		elseif ($fileStream) { $fileStream.Dispose() }
+		if (-not $completed) { Remove-Item -LiteralPath $tempPath -Force -ErrorAction SilentlyContinue }
 	}
 
 	if (Test-Path -LiteralPath $cachePath -PathType Leaf) {
@@ -17790,6 +17890,10 @@ function Get-VulnerabilityPayloadFingerprintSourceFileSet {
 			$observedWindowCachePath = Publish-VulnObservedWindowCache -BasePath $BasePath
 			if (-not [string]::IsNullOrWhiteSpace($observedWindowCachePath) -and (Test-Path -LiteralPath $observedWindowCachePath -PathType Leaf)) {
 				$files.Add((Get-Item -LiteralPath $observedWindowCachePath))
+				# Compact refs can be byte-identical after a template-only change.
+				if ($contentStoreExists) {
+					$files.Add((Get-Item -LiteralPath (Get-VulnContentDictionaryPath -BasePath $BasePath)))
+				}
 			}
 		}
 	}
@@ -17830,7 +17934,7 @@ function Get-NormalizedVulnColumnCacheFingerprint {
 			return $null
 		}
 
-		return (Get-FileSetFingerprint -Version 'dashboard-vuln-column-cache-v1' -Files @($files) -MetadataLines @(
+		return (Get-FileSetFingerprint -Version 'dashboard-vuln-column-cache-v2' -Files @($files) -MetadataLines @(
 				('SkipObservedWindowMerge=' + ($SkipObservedWindowMerge -eq $true))
 			))
 }
@@ -18021,7 +18125,7 @@ function Publish-NormalizedVulnColumnCache {
 		}
 
 		$manifest = [ordered]@{
-			Version = 'dashboard-vuln-column-cache-v1'
+			Version = 'dashboard-vuln-column-cache-v2'
 			Fingerprint = $fingerprint
 			GeneratedOnUtc = (Get-Date).ToUniversalTime().ToString('o')
 			VulnCount = $VulnCount
@@ -18047,7 +18151,7 @@ function Get-DashboardPayloadCacheVersion {
 	[OutputType([string])]
 	param()
 
-	return 'dashboard-payload-cache-v9'
+	return 'dashboard-payload-cache-v10'
 }
 
 function Get-DashboardPayloadCacheFingerprint {
@@ -18870,16 +18974,22 @@ function Restore-ContentStoreNormalizedLookupsFromColumnCache {
 		}
 	}
 
+	# The device store may be write-only. Retain just one ID per interned device for the inventory join.
+	$inventoryDeviceIds = [System.Collections.Generic.List[string]]::new()
 	Read-VulnContentDictionaryArrayEntries -Path $dictionaryPath -PropertyName 'deviceProfiles' | ForEach-Object {
 		$deviceProfile = $_
-		Add-NormalizedDevice `
-			-DeviceId ([string](Get-VulnPropertyValue -InputObject $deviceProfile -Name 'id')) `
+		$deviceId = [string](Get-VulnPropertyValue -InputObject $deviceProfile -Name 'id')
+		$index = Add-NormalizedDevice `
+			-DeviceId $deviceId `
 			-DeviceName ([string](Get-VulnPropertyValue -InputObject $deviceProfile -Name 'n')) `
 			-GroupName ([string](Get-VulnPropertyValue -InputObject $deviceProfile -Name 'g')) `
 			-OsPlatform ([string](Get-VulnPropertyValue -InputObject $deviceProfile -Name 'o')) `
 			-OsVersion ([string](Get-VulnPropertyValue -InputObject $deviceProfile -Name 'ov')) `
 			-MachineTags @(Get-StringArray -Value (Get-VulnPropertyValue -InputObject $deviceProfile -Name 't')) `
-			-Context $context | Out-Null
+			-Context $context
+		if ($AdvancedHuntingInventoryData.Count -gt 0 -and $index -eq $inventoryDeviceIds.Count) {
+			$inventoryDeviceIds.Add($deviceId)
+		}
 	}
 
 	Read-VulnContentDictionaryArrayEntries -Path $dictionaryPath -PropertyName 'contentTemplates' | ForEach-Object {
@@ -18920,6 +19030,7 @@ function Restore-ContentStoreNormalizedLookupsFromColumnCache {
 		Quality = [PSCustomObject]@{
 			FirstLastSwappedCount = 0
 		}
+		InventoryDeviceIds = $inventoryDeviceIds
 		Context = $context
 	}
 }
@@ -19013,12 +19124,8 @@ function Restore-NormalizedVulnColumnPathsFromCache {
 			$softwareName = ''
 			$softwareVersion = ''
 
-			if ($null -ne $deviceValueState.Value) {
-				$deviceIndex = [int]$deviceValueState.Value
-				if ($deviceIndex -ge 0 -and $deviceIndex -lt $lookups.devices.Count) {
-					$deviceEntry = $lookups.devices[$deviceIndex]
-					$deviceId = if ($deviceEntry.PSObject.Properties['id']) { [string]$deviceEntry.id } else { $null }
-				}
+			if ($currentInventoryTupleCount -gt 0 -and $null -ne $deviceValueState.Value) {
+				$deviceId = $RestoredLookupsResult.InventoryDeviceIds[[int]$deviceValueState.Value]
 			}
 
 			if ($null -ne $softwareValueState.Value) {
@@ -19484,7 +19591,9 @@ function Add-NormalizedSoftware {
 
 	$vendorIdx = Get-OrCreateIndex -value $SoftwareVendor -list $lookups.vendors -indexMap $vendorIndex
 
-	$softwareKey = "$SoftwareVendor|$SoftwareName|$RecommendationReference"
+	$softwareKey = [System.Text.Json.JsonSerializer]::Serialize[string[]](@(
+		[string]$SoftwareVendor, [string]$SoftwareName, [string]$RecommendationReference
+	))
 	if (-not $softwareIndex.ContainsKey($softwareKey)) {
 		$softwareIndex[$softwareKey] = $lookups.software.Count
 		$lookups.software.Add([PSCustomObject]@{
@@ -19520,14 +19629,14 @@ function Add-NormalizedCve {
 	$severityLevelText = [string]$SeverityLevel
 	$exploitabilityLevelText = [string]$ExploitabilityLevel
 
-	$cveKey = @(
+	$cveKey = [System.Text.Json.JsonSerializer]::Serialize[string[]](@(
 		$cveIdText
 		[string]$CvssScore
 		$severityLevelText
 		$exploitabilityLevelText
 		[string]$CveUrl
 		[string]$CveBatchTitle
-	) -join '|'
+	))
 
 	if (-not $cveIndex.ContainsKey($cveKey)) {
 		$sevIdx = if ($severityIndexByName.ContainsKey($severityLevelText)) {
@@ -20909,7 +21018,14 @@ function Invoke-ContentStoreNormalization {
 			$refBuffer = [byte[]]::new(65536)
 			$refCarryStream = [System.IO.MemoryStream]::new()
 			try {
-				while (($refBytesRead = $refContentStream.Read($refBuffer, 0, $refBuffer.Length)) -gt 0) {
+				while ($true) {
+					$refBytesRead = $refContentStream.Read($refBuffer, 0, $refBuffer.Length)
+					if ($refBytesRead -eq 0) {
+						if ($refCarryStream.Length -eq 0) { break }
+						# Feed the final unterminated line through the same validation and projection.
+						$refBuffer[0] = 0x0A
+						$refBytesRead = 1
+					}
 					$segmentStart = 0
 					for ($byteIndex = 0; $byteIndex -lt $refBytesRead; $byteIndex++) {
 						if ($refBuffer[$byteIndex] -ne 0x0A) { continue }
@@ -20940,19 +21056,17 @@ function Invoke-ContentStoreNormalization {
 						# --- Inline ref processing (was the scriptblock body) ---
 						try {
 							$root = $document.RootElement
-							$elements = $root.EnumerateArray()
-							[void]$elements.MoveNext()
-							[void]$elements.MoveNext()
-							$deviceProfileIndexValue = $elements.Current.GetInt32()
-							[void]$elements.MoveNext()
-							$contentTemplateIndexValue = $elements.Current.GetInt32()
-							[void]$elements.MoveNext()
-							$firstSeenValue = if ($elements.Current.ValueKind -eq [System.Text.Json.JsonValueKind]::Null) { $null } else { $elements.Current.GetString() }
-							[void]$elements.MoveNext()
-							$lastSeenValue = if ($elements.Current.ValueKind -eq [System.Text.Json.JsonValueKind]::Null) { $null } else { $elements.Current.GetString() }
-
-							if (($deviceProfileIndexValue -lt 0) -or ($deviceProfileIndexValue -ge $deviceProfileCount)) { continue }
-							if (($contentTemplateIndexValue -lt 0) -or ($contentTemplateIndexValue -ge $contentTemplateCount)) { continue }
+							if ($root.ValueKind -ne 'Array' -or $root.GetArrayLength() -ne 5 -or [string]::IsNullOrWhiteSpace($root[0].GetString())) {
+								throw 'Invalid content reference shape or identity.'
+							}
+							$deviceProfileIndexValue = $root[1].GetInt32()
+							$contentTemplateIndexValue = $root[2].GetInt32()
+							if ($deviceProfileIndexValue -lt 0 -or $deviceProfileIndexValue -ge $deviceProfileCount -or
+								$contentTemplateIndexValue -lt 0 -or $contentTemplateIndexValue -ge $contentTemplateCount) {
+								throw 'Content reference index outside dictionary bounds.'
+							}
+							$firstSeenValue = $root[3].GetString()
+							$lastSeenValue = $root[4].GetString()
 							if (-not $deviceOnboardedFlags[$deviceProfileIndexValue]) { continue }
 
 							$processedCountRef.Value++
@@ -21069,135 +21183,6 @@ function Invoke-ContentStoreNormalization {
 
 					$remainingLength = $refBytesRead - $segmentStart
 					if ($remainingLength -gt 0) { $refCarryStream.Write($refBuffer, $segmentStart, $remainingLength) }
-				}
-
-				# Process final carry bytes
-				if ($refCarryStream.Length -gt 0) {
-					$lineBytes = $refCarryStream.ToArray()
-					$lineLength = $lineBytes.Length
-					if ($lineLength -gt 0 -and $lineBytes[$lineLength - 1] -eq 0x0D) { $lineLength-- }
-					if ($lineLength -gt 0 -and (Test-Utf8BufferSegmentHasContent -Buffer $lineBytes -Offset 0 -Count $lineLength)) {
-						$document = Read-JsonDocumentFromUtf8BufferSegment -Buffer $lineBytes -Offset 0 -Count $lineLength
-						try {
-							$root = $document.RootElement
-							$elements = $root.EnumerateArray()
-							[void]$elements.MoveNext()
-							[void]$elements.MoveNext()
-							$dpv = $elements.Current.GetInt32()
-							[void]$elements.MoveNext()
-							$ctv = $elements.Current.GetInt32()
-							if (($dpv -ge 0) -and ($dpv -lt $deviceProfileCount) -and ($ctv -ge 0) -and ($ctv -lt $contentTemplateCount) -and $deviceOnboardedFlags[$dpv]) {
-								[void]$elements.MoveNext()
-								$fv = if ($elements.Current.ValueKind -eq [System.Text.Json.JsonValueKind]::Null) { $null } else { $elements.Current.GetString() }
-								[void]$elements.MoveNext()
-								$lv = if ($elements.Current.ValueKind -eq [System.Text.Json.JsonValueKind]::Null) { $null } else { $elements.Current.GetString() }
-								$processedCountRef.Value++
-
-								$firstSeen = Get-NormalizationCachedYmdDate -Context $Context -DateValue $fv
-								$lastSeen = Get-NormalizationCachedYmdDate -Context $Context -DateValue $lv
-
-								if ($firstSeen -and $lastSeen -and [datetime]$firstSeen -gt [datetime]$lastSeen) {
-									$swappedSeenValue = $firstSeen
-									$firstSeen = $lastSeen
-									$lastSeen = $swappedSeenValue
-									$firstLastSwappedCountRef.Value++
-								}
-
-								if (-not $firstSeen) { $firstSeen = '' }
-								if (-not $lastSeen) { $lastSeen = '' }
-
-								$contentLookup = $contentLookupCache[$ctv]
-								$usedVendorSet = $Context.UsedVendorMatchKeys
-								if ($null -ne $usedVendorSet) {
-									$vendorMatchKey = [string]($contentLookup[$contentLookupVendorMatchKeyIndex] ?? '')
-									if (-not [string]::IsNullOrWhiteSpace($vendorMatchKey)) {
-										[void]$usedVendorSet.Add($vendorMatchKey)
-									}
-								}
-								$compactRecord[0] = $deviceLookupIndices[$dpv]
-								$compactRecord[1] = $contentLookup[$contentLookupCveIndex]
-								$compactRecord[2] = $contentLookup[$contentLookupSwIndex]
-								$compactRecord[3] = $contentLookup[$contentLookupVersionIndex]
-								$compactRecord[4] = Get-OrCreateIndex -value $firstSeen -list $lookups.dates -indexMap $dateIndex
-								$compactRecord[5] = Get-OrCreateIndex -value $lastSeen -list $lookups.dates -indexMap $dateIndex
-								$compactRecord[6] = $contentLookup[$contentLookupUpdateAvailableIndex]
-								$compactRecord[7] = $contentLookup[$contentLookupUpdateIndex]
-								$compactRecord[8] = $contentLookup[$contentLookupDiskPathIndex]
-								$compactRecord[9] = $contentLookup[$contentLookupRegistryPathIndex]
-								if ($hasInventoryIdentity) {
-									$compactRecord[10] = Resolve-NormalizedInventoryLookup `
-										-DeviceId ([string]$deviceProfiles[$dpv]) `
-										-SoftwareIdentityKey ([string]$contentLookup[$contentLookupSoftwareIdentityKeyIndex]) `
-										-Context $Context
-								}
-								else {
-									$compactRecord[10] = -1
-								}
-
-								if ($columnStates) {
-									for ($columnIndex = 0; $columnIndex -lt 11; $columnIndex++) {
-										$columnState = $columnStates[$columnIndex]
-										$columnValue = $compactRecord[$columnIndex]
-										$buffer = $columnState.Buffer
-
-										if ($columnState.HasValue) {
-											[void]$buffer.Append(',')
-										}
-										else {
-											$columnState.HasValue = $true
-										}
-
-										if ($null -eq $columnValue) {
-											[void]$buffer.Append('null')
-										}
-										elseif ($columnValue -is [System.Collections.IEnumerable] -and $columnValue -isnot [string]) {
-											[void]$buffer.Append('[')
-											$isFirstColumnValue = $true
-											foreach ($nestedValue in $columnValue) {
-												if ($isFirstColumnValue) {
-													$isFirstColumnValue = $false
-												}
-												else {
-													[void]$buffer.Append(',')
-												}
-
-												if ($null -eq $nestedValue) {
-													[void]$buffer.Append('null')
-												}
-												else {
-													[void]$buffer.Append([string]$nestedValue)
-												}
-											}
-											[void]$buffer.Append(']')
-										}
-										else {
-											[void]$buffer.Append([string]$columnValue)
-										}
-
-										if ($buffer.Length -ge 131072) {
-											$columnState.StreamWriter.Write($buffer.ToString())
-											[void]$buffer.Clear()
-										}
-									}
-								}
-								else {
-									Write-CompactVulnRecordJson -Writer $jsonWriter -Record $compactRecord
-								}
-
-								Invoke-NormalizationProgressCallback -State $NormalizationProgressState -Count $processedCountRef.Value -Context $Context -Callback $NormalizationProgressCallback
-
-								if (($processedCountRef.Value % 50000) -eq 0) {
-									Write-Information ("  Processed {0} onboarded vulnerability record(s)..." -f $processedCountRef.Value) -InformationAction Continue
-								}
-
-								if (($processedCountRef.Value % 100000) -eq 0) {
-									Sync-NormalizedVulnWriter -WriterState $writerState
-									Invoke-FullGarbageCollection
-								}
-							}
-						}
-						finally { $document.Dispose() }
-					}
 				}
 			}
 			finally {
@@ -21815,13 +21800,13 @@ function Merge-VulnObservedWindowSequence {
 		[scriptblock]$GetWindow,
 
 		[Parameter(Mandatory = $true)]
+		[scriptblock]$GetTieKey,
+
+		[Parameter(Mandatory = $true)]
 		[scriptblock]$CreateItem,
 
 		[Parameter(Mandatory = $true)]
 		[scriptblock]$CreateMergedItem,
-
-		[Parameter(Mandatory = $true)]
-		[scriptblock]$FinalizeItem,
 
 		[Parameter(Mandatory = $false)]
 		[ValidateRange(0, 30)]
@@ -21839,31 +21824,39 @@ function Merge-VulnObservedWindowSequence {
 		return @($singleItemList)
 	}
 
+	# Sort normalized bounds so reversed timestamps cannot split a connected interval.
+	$observations = @(foreach ($item in $itemArray) {
+		$window = & $GetWindow $item
+		[PSCustomObject]@{ Item = $item; Window = $window }
+	})
+	$observations = @($observations | Sort-Object { $_.Window.FirstSeenTimestamp }, { $_.Window.LastSeenTimestamp })
 	$mergedItems = [System.Collections.Generic.List[object]]::new()
-	$current = & $CreateItem $itemArray[0]
-	$currentWindow = & $GetWindow $current
+	$winner = $observations[0]
+	$currentWindow = $winner.Window
 
-	for ($index = 1; $index -lt $itemArray.Count; $index++) {
-		$candidate = $itemArray[$index]
-		$candidateWindow = & $GetWindow $candidate
-
+	for ($index = 1; $index -lt $observations.Count; $index++) {
+		$candidate = $observations[$index]
+		$candidateWindow = $candidate.Window
 		if (Test-VulnObservedWindowMergeable -CurrentWindow $currentWindow -CandidateWindow $candidateWindow -AllowedGapDays $AllowedGapDays) {
-			$mergedFirstSeen = Get-MinVulnDate -Primary $currentWindow.FirstSeenTimestamp -Secondary $candidateWindow.FirstSeenTimestamp
-			$mergedLastSeen = Get-MaxVulnDate -Primary $currentWindow.LastSeenTimestamp -Secondary $candidateWindow.LastSeenTimestamp
-			$current = & $CreateMergedItem $candidate $mergedFirstSeen $mergedLastSeen
+			# Rank original evidence by last day, then first day. Exact ties use
+			# ordinal update ID and stable content/device digests, never source order.
+			$rank = [string]::CompareOrdinal($candidateWindow.LastSeenTimestamp, $winner.Window.LastSeenTimestamp)
+			if ($rank -eq 0) { $rank = [string]::CompareOrdinal($candidateWindow.FirstSeenTimestamp, $winner.Window.FirstSeenTimestamp) }
+			if ($rank -eq 0) { $rank = [string]::CompareOrdinal((& $GetTieKey $candidate.Item), (& $GetTieKey $winner.Item)) }
+			if ($rank -gt 0) { $winner = $candidate }
 			$currentWindow = [PSCustomObject]@{
-				FirstSeenTimestamp = $mergedFirstSeen
-				LastSeenTimestamp = $mergedLastSeen
+				FirstSeenTimestamp = $currentWindow.FirstSeenTimestamp
+				LastSeenTimestamp = $winner.Window.LastSeenTimestamp
 			}
 			continue
 		}
 
-		$mergedItems.Add((& $FinalizeItem $current $currentWindow))
-		$current = & $CreateItem $candidate
+		$mergedItems.Add((& $CreateMergedItem $winner.Item $currentWindow.FirstSeenTimestamp $currentWindow.LastSeenTimestamp))
+		$winner = $candidate
 		$currentWindow = $candidateWindow
 	}
 
-	$mergedItems.Add((& $FinalizeItem $current $currentWindow))
+	$mergedItems.Add((& $CreateMergedItem $winner.Item $currentWindow.FirstSeenTimestamp $currentWindow.LastSeenTimestamp))
 	return @($mergedItems)
 }
 
@@ -21897,7 +21890,7 @@ function Merge-VulnObservedWindowRows {
 
 	$mergedRows = [System.Collections.Generic.List[object]]::new()
 	foreach ($identityKey in @($rowsByIdentity.Keys | Sort-Object)) {
-		$items = @($rowsByIdentity[$identityKey] | Sort-Object FirstSeenTimestamp, LastSeenTimestamp)
+		$items = @($rowsByIdentity[$identityKey])
 		if ($items.Count -eq 0) { continue }
 
 		foreach ($mergedRow in @(Merge-VulnObservedWindowSequence `
@@ -21909,6 +21902,14 @@ function Merge-VulnObservedWindowRows {
 						-FirstSeenValue (Get-VulnPropertyValue -InputObject $item -Name 'FirstSeenTimestamp') `
 						-LastSeenValue (Get-VulnPropertyValue -InputObject $item -Name 'LastSeenTimestamp')
 				} `
+				-GetTieKey {
+					param($item)
+					$template = ConvertTo-VulnContentTemplate -Row $item
+					$device = ConvertTo-VulnDeviceProfileTemplate -Row $item
+					$templateHash = [Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $template -Compress -Depth 20)))
+					$deviceHash = [Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $device -Compress -Depth 20)))
+					$template.rid + [char]0 + [Convert]::ToHexString($templateHash) + [Convert]::ToHexString($deviceHash)
+				} `
 				-CreateItem {
 					param($item)
 					Copy-VulnRecord -Record $item
@@ -21919,10 +21920,6 @@ function Merge-VulnObservedWindowRows {
 					$merged.FirstSeenTimestamp = $firstSeenTimestamp
 					$merged.LastSeenTimestamp = $lastSeenTimestamp
 					$merged
-				} `
-				-FinalizeItem {
-					param($item)
-					$item
 				})) {
 			$mergedRows.Add($mergedRow)
 		}
@@ -21976,8 +21973,8 @@ function Write-MergedVulnObservedWindowRows {
 			$sourceRowCount++
 
 			$identityKey = Get-VulnObservedWindowIdentityKey -Row $row
-			$hash = [uint32]([int64]$identityKey.GetHashCode() -band 0xFFFFFFFFL)
-			$bucket = [int]($hash % [uint32]$PartitionCount)
+			$digest = [Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($identityKey.ToUpperInvariant()))
+			$bucket = [int]$digest[0] % $PartitionCount
 
 			if ($null -eq $partitionWriters[$bucket]) {
 				$partPath = Join-Path $partitionDir "p$bucket.ndjson"
@@ -22003,18 +22000,18 @@ function Write-MergedVulnObservedWindowRows {
 			$partPath = Join-Path $partitionDir "p$bucket.ndjson"
 			if (-not (Test-Path -LiteralPath $partPath -PathType Leaf)) { continue }
 
-			$rowsByIdentity = @{}
+			$rowsByIdentity = [ordered]@{}
 			foreach ($line in [System.IO.File]::ReadLines($partPath, [System.Text.UTF8Encoding]::new($false))) {
 				if ([string]::IsNullOrWhiteSpace($line)) { continue }
 				$row = $line | ConvertFrom-Json
 				$identityKey = Get-VulnObservedWindowIdentityKey -Row $row
-				if (-not $rowsByIdentity.ContainsKey($identityKey)) {
+				if (-not $rowsByIdentity.Contains($identityKey)) {
 					$rowsByIdentity[$identityKey] = [System.Collections.Generic.List[object]]::new()
 				}
 				$rowsByIdentity[$identityKey].Add($row)
 			}
 
-			foreach ($identityKey in @($rowsByIdentity.Keys)) {
+			foreach ($identityKey in @($rowsByIdentity.psbase.Keys)) {
 				foreach ($mergedRow in @(Merge-VulnObservedWindowRows -Rows @($rowsByIdentity[$identityKey]) -AllowedGapDays $AllowedGapDays)) {
 					$mergedRowCount++
 					$mergedRow
@@ -22158,6 +22155,10 @@ function ConvertTo-NormalizedData {
 		[Parameter(Mandatory = $false)]
 		[switch]$DirectMergeDeviceLookup,
 
+		# Local generation caches reusable columns whenever the in-process contract allows them.
+		[Parameter(Mandatory = $false)]
+		[switch]$PreferVulnColumns,
+
 		# Opts out of the default compiled normalizer and forces the legacy in-process streaming normalizer when the content cardinality allows it.
 		[Parameter(Mandatory = $false)]
 		[switch]$DisableCompiledContentNormalization
@@ -22176,7 +22177,11 @@ function ConvertTo-NormalizedData {
 		$compiledPayloadSupported = $false
 	}
 	$executionPlan = Get-NormalizationExecutionPlan -Path $DataPath -CompiledPayloadSupported:$compiledPayloadSupported
-	if ($executionPlan.ContentNormalizationMode -eq 'compiled-bounded-standard-payload') {
+	if ($PreferVulnColumns -and $executionPlan.CompiledPayloadContract -ne 'high-cardinality-compact') {
+		$PayloadOutputPath = $null
+		$ConsumeLookupsOnPayloadClose = $false
+	}
+	elseif ($executionPlan.ContentNormalizationMode -eq 'compiled-bounded-standard-payload') {
 		if ([string]::IsNullOrWhiteSpace($PayloadOutputPath) -or -not $ConsumeLookupsOnPayloadClose) { throw 'Compiled bounded content normalization requires direct payload output and lookup consumption.' }
 		if ($DirectMergeDeviceLookup) { throw 'Experimental direct-merge device lookup requires in-process normalization; high-cardinality content requires a preloaded machine lookup.' }
 		if ($DisableCompiledContentNormalization) { throw 'Compiled content normalization cannot be disabled for high-cardinality content.' }
@@ -22280,7 +22285,18 @@ function ConvertTo-NormalizedData {
 		else {
 			Write-Information '  Content-store detected; using fast path (no merge).' -InformationAction Continue
 		}
-		$rawNormalizationResult = Invoke-ContentStoreNormalization -DataPath $DataPath -VulnOutputPath $VulnOutputPath -VulnColumnDirectoryPath $VulnColumnDirectoryPath -Context $context -Machines $Machines -AdvancedHuntingData $AdvancedHuntingData -AdvancedHuntingDeviceUsers $AdvancedHuntingDeviceUsers -AdvancedHuntingInventoryData $AdvancedHuntingInventoryData -NvdCveData $NvdCveData -MergedRefPaths $mergedRefPaths -NormalizationProgressState $normalizationProgressState -NormalizationProgressCallback $NormalizationProgressCallback -PayloadOutputPath $PayloadOutputPath -ConsumeLookupsOnPayloadClose:$consumeLookups -DirectMergeDeviceLookup:$DirectMergeDeviceLookup
+		# Closing a streaming writer finalizes even a partial payload. Publish only after validation.
+		$pendingPayload = if ($PayloadOutputPath) { "$PayloadOutputPath.$([guid]::NewGuid().ToString('N')).tmp.gz" }
+		try {
+			$rawNormalizationResult = Invoke-ContentStoreNormalization -DataPath $DataPath -VulnOutputPath $VulnOutputPath -VulnColumnDirectoryPath $VulnColumnDirectoryPath -Context $context -Machines $Machines -AdvancedHuntingData $AdvancedHuntingData -AdvancedHuntingDeviceUsers $AdvancedHuntingDeviceUsers -AdvancedHuntingInventoryData $AdvancedHuntingInventoryData -NvdCveData $NvdCveData -MergedRefPaths $mergedRefPaths -NormalizationProgressState $normalizationProgressState -NormalizationProgressCallback $NormalizationProgressCallback -PayloadOutputPath $pendingPayload -ConsumeLookupsOnPayloadClose:$consumeLookups -DirectMergeDeviceLookup:$DirectMergeDeviceLookup
+			if ($pendingPayload) {
+				[IO.File]::Move($pendingPayload, $PayloadOutputPath, $true)
+				$rawNormalizationResult.PayloadPath = $PayloadOutputPath
+			}
+		}
+		finally {
+			if ($pendingPayload) { [IO.File]::Delete($pendingPayload) }
+		}
 		$processedCount = [int]$rawNormalizationResult.ProcessedCount
 		$firstLastSwappedCount = [int]$rawNormalizationResult.FirstLastSwappedCount
 		$hasNoTags = ($rawNormalizationResult.HasNoTags -eq $true)
@@ -22432,7 +22448,7 @@ function ConvertTo-NormalizedData {
 		PayloadPath = $writerCloseResult.PayloadPath
 	}
 }
-# ArtifactFingerprint: ec33b9022b1b233dfccbde093ce9d0ceaf26d0f37825fde9b82d1a916a3423cf
+# ArtifactFingerprint: df452c7593e4aa177b3005835f5dfa6df9b2c98236646debe1143aa43b4ec189
 
 
 
@@ -22681,6 +22697,8 @@ function Write-PipelineExecutionStatus {
 		}
 
 		if ($Status -ne 'running') {
+			$statusDocument.exportGeneration = $Script:CommittedExportGeneration
+			$statusDocument.publicationOutcome = $Script:DashboardPublicationOutcome
 			$statusDocument.completedOnUtc = ([datetime]::UtcNow).ToString('o')
 		}
 
@@ -23344,15 +23362,16 @@ function Get-ExportPublicationSnapshot {
 
 function Receive-ExportGeneration {
 	[CmdletBinding()]
-	param([string]$AccountName, [string]$StorageToken, [Parameter(Mandatory)]$Snapshot, [string]$DestinationPath)
+	param([string]$AccountName, [string]$StorageToken, [Parameter(Mandatory)]$Snapshot, [string]$DestinationPath, [switch]$VerifyOnly)
 
 	Assert-ExportGenerationManifest -Manifest $Snapshot.Manifest
 	foreach ($file in $Snapshot.Manifest.Files) {
-		$path = Join-Path $DestinationPath $file.Name
+		$path = if ($VerifyOnly) { Join-Path $DestinationPath verify-replay } else { Join-Path $DestinationPath $file.Name }
 		Get-BlobContent -AccountName $AccountName -Container $Script:BlobContainers.Exports -BlobName $file.BlobName -DestinationPath $path -StorageToken $StorageToken
 		if ((Get-Item -LiteralPath $path).Length -ne $file.Length -or (Get-FileSha256Hex -Path $path) -cne $file.Sha256) {
 			throw 'Export generation verification failed; no legacy fallback is permitted.'
 		}
+		if ($VerifyOnly) { Remove-Item -LiteralPath $path -Force }
 	}
 }
 
@@ -23366,6 +23385,13 @@ function Publish-ExportGeneration {
 	try {
 		$files = [System.Collections.Generic.List[object]]::new()
 		$names = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+		$sources = @{}
+		$previous = [System.Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+		if ($null -ne $Snapshot.Manifest) {
+			Assert-ExportGenerationManifest -Manifest $Snapshot.Manifest
+			foreach ($member in $Snapshot.Manifest.Files) { $previous.Add($member.Name, $member) }
+		}
+		$identical = $previous.Count -gt 0
 		foreach ($name in @(Get-ExportTransferArtifactNames -BasePath $ExportsPath)) {
 			$sourcePath = Join-Path $ExportsPath $name
 			$storedName = $name
@@ -23384,7 +23410,26 @@ function Publish-ExportGeneration {
 				Sha256 = Get-FileSha256Hex -Path $sourcePath
 				Length = (Get-Item -LiteralPath $sourcePath).Length
 			}
-			$contentType = if ($storedName -like '*.gz') { 'application/gzip' } else { 'application/json' }
+			$files.Add($file)
+			$sources[$storedName] = $sourcePath
+			if (-not $previous.ContainsKey($storedName) -or $previous[$storedName].Length -ne $file.Length -or $previous[$storedName].Sha256 -cne $file.Sha256) {
+				$identical = $false
+			}
+		}
+		if ($files.Count -eq 0) { throw 'Cannot publish an empty export generation.' }
+		if ($identical -and $files.Count -eq $previous.Count) {
+			# Verify stored bytes one member at a time. The final pointer read
+			# is the no-write equivalent of the changed generation's CAS.
+			Receive-ExportGeneration -AccountName $AccountName -StorageToken $StorageToken -Snapshot $Snapshot -DestinationPath $scratch -VerifyOnly
+			$current = Get-ExportPublicationSnapshot -AccountName $AccountName -StorageToken $StorageToken
+			if ($null -eq $current.Manifest -or $current.ETag -cne $Snapshot.ETag -or $current.Manifest.Generation -cne $Snapshot.Manifest.Generation) {
+				throw 'Export generation changed during replay.'
+			}
+			return $Snapshot.Manifest.Generation
+		}
+		foreach ($file in $files) {
+			$sourcePath = $sources[$file.Name]
+			$contentType = if ($file.Name -like '*.gz') { 'application/gzip' } else { 'application/json' }
 			try {
 				Set-BlobContent -AccountName $AccountName -Container $Script:BlobContainers.Exports -BlobName $file.BlobName -SourcePath $sourcePath -StorageToken $StorageToken -ContentType $contentType -AccessTier $Script:BlobAccessTiers.Exports -Conditions @{ 'If-None-Match' = '*' }
 			}
@@ -23403,11 +23448,8 @@ function Publish-ExportGeneration {
 			$check = Join-Path $scratch 'verify-upload'
 			Get-BlobContent -AccountName $AccountName -Container $Script:BlobContainers.Exports -BlobName $file.BlobName -DestinationPath $check -StorageToken $StorageToken
 			if ((Get-Item -LiteralPath $check).Length -ne $file.Length -or (Get-FileSha256Hex -Path $check) -cne $file.Sha256) { throw 'Export upload verification failed.' }
-			$files.Add($file)
 			Remove-Item -LiteralPath $check -Force
-			if ($sourcePath -cne (Join-Path $ExportsPath $name)) { Remove-Item -LiteralPath $sourcePath -Force }
 		}
-		if ($files.Count -eq 0) { throw 'Cannot publish an empty export generation.' }
 		$manifest = [pscustomobject]@{ Version = 1; Generation = $generation; Files = $files.ToArray() }
 		Assert-ExportGenerationManifest -Manifest $manifest
 		$manifestPath = Join-Path $scratch 'manifest.json'
@@ -23426,6 +23468,7 @@ function Publish-ExportGeneration {
 			}
 			catch { throw $publicationError }
 		}
+		return $generation
 		# Old generations and legacy canonical files deliberately remain intact:
 		# a reader holding an older snapshot must be able to finish safely.
 	}
@@ -23479,7 +23522,7 @@ function Export-ToBlobStorage {
 		if ($null -eq $ExportSnapshot) {
 			throw 'Export publication requires the snapshot captured before reading export inputs.'
 		}
-		Publish-ExportGeneration -AccountName $AccountName -StorageToken $StorageToken -ExportsPath $ExportsPath -Snapshot $ExportSnapshot -UseGzip $UseGzip
+		$Script:CommittedExportGeneration = Publish-ExportGeneration -AccountName $AccountName -StorageToken $StorageToken -ExportsPath $ExportsPath -Snapshot $ExportSnapshot -UseGzip $UseGzip
 	}
 
 	# Upload dashboard output bundle
@@ -23630,38 +23673,6 @@ function Export-ToBlobStorage {
 
 		Write-Output "  Dashboard uploaded to '$($Script:BlobContainers.Dashboards)/$($Script:DashboardBlobName)'"
 	}
-}
-
-function Export-ToSharePoint {
-	<#
-	.SYNOPSIS
-		Uploads dashboard to SharePoint Online. (Not yet implemented)
-	#>
-	[CmdletBinding()]
-	param(
-		[string]$DashboardPath
-	)
-
-	Write-Warning "SharePoint export is not yet implemented."
-	Write-Output "  To implement: Upload via Microsoft Graph API using Sites.ReadWrite.All permission."
-	Write-Output "  The Managed Identity would need the Sites.ReadWrite.All app role on the Microsoft Graph SP."
-	$null = $DashboardPath
-}
-
-function Export-ToStaticWebApp {
-	<#
-	.SYNOPSIS
-		Deploys dashboard to Azure Static Web Apps. (Not yet implemented)
-	#>
-	[CmdletBinding()]
-	param(
-		[string]$DashboardPath
-	)
-
-	Write-Warning "Static Web App export is not yet implemented."
-	Write-Output "  To implement: Use the SWA CLI (swa deploy) with a deployment token."
-	Write-Output "  Note: Azure Automation sandboxes do not have Node.js; consider a Hybrid Runbook Worker."
-	$null = $DashboardPath
 }
 
 # =============================================================================
@@ -24552,53 +24563,18 @@ try {
 	[void](Write-PipelineExecutionStatus -AccountName $StorageAccountName -StorageToken $storageToken -Status 'running')
 	Write-Output "`n--- Stage E: Export ($Export) ---"
 
-	switch ($Export) {
-		'BlobStorage' {
-			Export-ToBlobStorage `
-				-AccountName $StorageAccountName `
-				-StorageToken $storageToken `
-				-ExportsPath $tempExports `
-				-DashboardPath $dashboardStatusOutputPath `
-				-DashboardRootPath $tempDashboards `
-				-LegacyMachineBlobNames $legacyMachineBlobs `
-				-LegacyAdvancedHuntingBlobNames $legacyAdvancedHuntingBlobs `
-				-LegacyVulnerabilityBlobNames $legacyVulnerabilityBlobs `
-				-UseGzip $useGzip `
-				-ExportSnapshot $exportSnapshot `
-				-UseBoundedPublicationMetadataReader $UseBoundedPublicationMetadataReader
-		}
-		'SharePoint' {
-			# Still upload to blob as primary, then also to SharePoint
-			Export-ToBlobStorage `
-				-AccountName $StorageAccountName `
-				-StorageToken $storageToken `
-				-ExportsPath $tempExports `
-				-DashboardPath $dashboardStatusOutputPath `
-				-DashboardRootPath $tempDashboards `
-				-LegacyMachineBlobNames $legacyMachineBlobs `
-				-LegacyAdvancedHuntingBlobNames $legacyAdvancedHuntingBlobs `
-				-LegacyVulnerabilityBlobNames $legacyVulnerabilityBlobs `
-				-UseGzip $useGzip `
-				-ExportSnapshot $exportSnapshot `
-				-UseBoundedPublicationMetadataReader $UseBoundedPublicationMetadataReader
-			Export-ToSharePoint -DashboardPath $dashboardStatusOutputPath
-		}
-		'StaticWebApp' {
-			Export-ToBlobStorage `
-				-AccountName $StorageAccountName `
-				-StorageToken $storageToken `
-				-ExportsPath $tempExports `
-				-DashboardPath $dashboardStatusOutputPath `
-				-DashboardRootPath $tempDashboards `
-				-LegacyMachineBlobNames $legacyMachineBlobs `
-				-LegacyAdvancedHuntingBlobNames $legacyAdvancedHuntingBlobs `
-				-LegacyVulnerabilityBlobNames $legacyVulnerabilityBlobs `
-				-UseGzip $useGzip `
-				-ExportSnapshot $exportSnapshot `
-				-UseBoundedPublicationMetadataReader $UseBoundedPublicationMetadataReader
-			Export-ToStaticWebApp -DashboardPath $dashboardStatusOutputPath
-		}
-	}
+	Export-ToBlobStorage `
+		-AccountName $StorageAccountName `
+		-StorageToken $storageToken `
+		-ExportsPath $tempExports `
+		-DashboardPath $dashboardStatusOutputPath `
+		-DashboardRootPath $tempDashboards `
+		-LegacyMachineBlobNames $legacyMachineBlobs `
+		-LegacyAdvancedHuntingBlobNames $legacyAdvancedHuntingBlobs `
+		-LegacyVulnerabilityBlobNames $legacyVulnerabilityBlobs `
+		-UseGzip $useGzip `
+		-ExportSnapshot $exportSnapshot `
+		-UseBoundedPublicationMetadataReader $UseBoundedPublicationMetadataReader
 
 	Set-PipelineExecutionStage -Stage 'Completed' -Message 'Pipeline completed successfully.'
 	$publishedArtifactSha256 = @{}
