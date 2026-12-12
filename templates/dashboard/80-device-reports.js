@@ -98,7 +98,6 @@ function renderDevicesByRemediationTable() {
         const activeRows = getRemediationReportRows();
 
         activeRows.forEach(v => {
-            materializeRow(v);
             const remediation = buildRemediationDescriptor(v);
             const key = remediation.key;
 
@@ -140,12 +139,13 @@ function renderDevicesByRemediationTable() {
             remediationByKey[key].cves.add(v.CveId);
 
             if (!remediationByKey[key].cveDetails.has(v.CveId)) {
+                const cve = getDeferredCardCve(v);
                 remediationByKey[key].cveDetails.set(v.CveId, {
                     cveId: v.CveId,
                     cveBatchUrl: v.CveBatchUrl,
                     publishedDate: v.PublishedDate,
-                    description: v.VulnerabilityDescription,
-                    affectedSoftware: v.AffectedSoftware,
+                    description: cve ? (cve.desc || null) : v.VulnerabilityDescription,
+                    affectedSoftware: cve ? cve._affSw : v.AffectedSoftware,
                     severityLevel: v.VulnerabilitySeverityLevel,
                     cvssScore: v.CvssScore,
                     epssScore: v.EpssScore,
@@ -717,7 +717,6 @@ function renderRemediationsByDeviceTable() {
         const activeRows = getRemediationReportRows();
 
         activeRows.forEach(v => {
-            materializeRow(v);
             const deviceId = getDeviceIdentityKey(v);
 
             if (!deviceByKey[deviceId]) {

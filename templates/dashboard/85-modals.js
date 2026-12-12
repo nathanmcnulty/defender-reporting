@@ -534,7 +534,8 @@ function hasAnyEvidence(vulnerabilities) {
             if (record?.[8]?.length || record?.[9]?.length) return true;
         }
         if ((vulnerability.DiskPaths && vulnerability.DiskPaths.length > 0) ||
-            (vulnerability.RegistryPaths && vulnerability.RegistryPaths.length > 0)) {
+            (vulnerability.RegistryPaths && vulnerability.RegistryPaths.length > 0) ||
+            hasDeferredEvidence(vulnerability)) {
             return true;
         }
     }

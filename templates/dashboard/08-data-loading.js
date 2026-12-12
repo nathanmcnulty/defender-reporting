@@ -599,14 +599,7 @@ async function denormalizeAllVulns(options = {}) {
     logDebug('Denormalization complete in', elapsed, 'ms');
 }
 
-/**
- * Lazily resolve deferred detail properties on a vulnerability row.
- * Properties like DiskPaths, RegistryPaths, CveBatchUrl, etc. are only
- * needed for table/card/modal detail views (not for filtering or charts).
- * This avoids 1.5M array allocations during denormalization.
- * @param {Object} v - Vulnerability row object
- * @returns {Object} The same object, enriched with deferred properties
- */
+// Resolve descriptor fields without expanding per-row evidence.
 function materializeAggregateRow(v) {
     if (v._aggregateMat || v._mat || !rawVulns || !lookups || v._index == null) return v;
     const rec = getRawVulnRecord(v._index);
@@ -625,6 +618,32 @@ function materializeAggregateRow(v) {
     v.RecommendationReference = software.r;
     v._aggregateMat = true;
     return v;
+}
+
+// Card tooltips need CVE metadata once per bucket. Expanded worker/cache
+// rows already carry it and may have no corresponding compact record.
+function getDeferredCardCve(v) {
+    if (v._mat || !rawVulns || !lookups || v._index == null) return null;
+    const index = Array.isArray(rawVulns) ? rawVulns[v._index]?.[1] : rawVulns.c?.[v._index];
+    return getLookupRecord(lookups.cves, index);
+}
+
+// Decide modal layout before virtual rows render. Ignore unresolved indices
+// just as materializeRow does, without allocating arrays for offscreen rows.
+function hasDeferredEvidence(v) {
+    if (v._mat || !rawVulns || !lookups || v._index == null) return false;
+    const record = Array.isArray(rawVulns) ? rawVulns[v._index] : null;
+    const disk = record ? record[8] : rawVulns.dp?.[v._index];
+    const registry = record ? record[9] : rawVulns.rp?.[v._index];
+    return hasResolvedPath(disk, lookups.diskPaths) || hasResolvedPath(registry, lookups.regPaths);
+}
+
+function hasResolvedPath(indices, paths) {
+    if (!indices) return false;
+    for (let i = 0; i < indices.length; i++) {
+        if (getLookupValue(paths, indices[i]) != null) return true;
+    }
+    return false;
 }
 
 function materializeRow(v) {

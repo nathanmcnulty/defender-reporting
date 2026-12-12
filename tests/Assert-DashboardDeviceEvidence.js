@@ -1,0 +1,116 @@
+const assert = require('node:assert/strict');
+const { loadDashboardHarness } = require('./helpers/dashboard-test-harness');
+
+async function exercise(report, columnar, eager) {
+    const dashboard = loadDashboardHarness(`
+module.exports = async function exercise(report, columnar, eager) {
+    const devices = Array.from({ length: 25 }, (_, i) => ({
+        id: 'device-' + i, n: 'Host ' + (25 - i), g: 0, o: 0, t: [], m: { ls: '2026-03-26' }
+    }));
+    lookups = {
+        devices, groups: ['Test'], platforms: ['Windows11'], tags: [], inventory: [],
+        dates: ['2026-03-01', '2026-03-26'], versions: ['2', '1'], vendors: ['vendor'],
+        updates: [{ n: 'Update', id: '123', url: 'https://example.com/KB123' }],
+        software: [{ v: 0, n: 'widget' }, { v: 0, n: 'editor' }],
+        severities: ['High', 'Critical'], exploitLevels: [], batchTitles: [],
+        cves: [0, 1].map(i => ({
+            id: 'CVE-2026-100' + i, sc: 8 + i, sv: i, ex: -1, bt: -1, pd: '2026-03-01',
+            u: 'https://example.com/' + i, desc: 'Summary: Test <' + i + '> Impact: Example', as: [0]
+        })),
+        affSoftware: ['vendor:widget'], diskPaths: ['C:/A&B'], regPaths: ['HKLM/Test']
+    };
+    const records = devices.map((_, i) => [i, 0, 0, i % 2, 0, 1, 1, 0, i === 0 ? [99] : [0], null, -1]);
+    records.push([24, 1, 1, 0, 0, 1, 1, 0, [], [-1, 0], -1]);
+    const keys = ['d', 'c', 's', 'v', 'f', 'l', 'ua', 'u', 'dp', 'rp', 'iv'];
+    rawVulns = columnar ? Object.fromEntries(keys.map((key, i) => [key, records.map(row => row[i])])) : records;
+    await denormalizeAllVulns();
+    filterState = createEmptyFilterState();
+    filterState.startDate = '2026-03-01';
+    filterState.endDate = '2026-03-26';
+    filteredData = vulnerabilityData;
+    if (eager) {
+        vulnerabilityData.forEach(materializeRow);
+        rawVulns = null; // Already expanded worker/cache rows.
+    } else {
+        materializeAggregateRow(vulnerabilityData[0]); // Warm descriptor, cold tooltip.
+    }
+    let pathLookups = 0;
+    const lookup = getLookupValue;
+    getLookupValue = (values, index) => {
+        if (values === lookups.diskPaths || values === lookups.regPaths) pathLookups++;
+        return lookup(values, index);
+    };
+    let calls = 0;
+    const expand = materializeRow;
+    materializeRow = row => { calls++; return expand(row); };
+    let cards = [];
+    document.createDocumentFragment = () => ({ appendChild(card) { cards.push(card.innerHTML); } });
+    const byRemediation = report === 'devices-by-remediation';
+    const render = byRemediation ? renderDevicesByRemediationTable : renderRemediationsByDeviceTable;
+    render();
+    const first = cards;
+    cards = [];
+    const previous = expandReportForPdf(report);
+    const pdf = cards;
+    cards = [];
+    restoreReportState(report, previous);
+    const restored = cards;
+    cards = [];
+    render();
+    const output = {
+        first, pdf, restored, cached: cards, cveTooltipData: { ...cveTooltipData }, severityTooltipData: { ...severityTooltipData },
+        metadata: devicesByRemediationAllData.map(card => Array.from(card.cveDetails.values()))
+    };
+    const arrays = () => vulnerabilityData.reduce((n, v) =>
+        n + Number(Array.isArray(v.DiskPaths)) + Number(Array.isArray(v.RegistryPaths)), 0);
+    const operations = {
+        calls, pathLookups, arrays: arrays(), expanded: vulnerabilityData.filter(v => v._mat).length,
+        descriptions: vulnerabilityData.filter(v => 'VulnerabilityDescription' in v).length
+    };
+    const details = [vulnerabilityData[1], vulnerabilityData[25]];
+    const presence = [vulnerabilityData[0], ...details].map(row => hasAnyEvidence([row]));
+    const grouped = buildDetailsModalSections({ details });
+    const dense = buildDenseDetailsModalSections(details, buildDenseDetailsModalCache(details, buildModalSummaryCounts(details)), []);
+    const layoutArrays = arrays();
+    const html = [grouped, dense].map(section => section.parts.join('') +
+        Object.values(section.vtRowData).map(({ items, rowBuilder }) => items.map(rowBuilder).join('')).join(''));
+    return JSON.stringify({ output, operations, presence, layoutArrays, html, finalArrays: arrays() });
+};
+`);
+    return JSON.parse(await dashboard(report, columnar, eager));
+}
+
+async function main() {
+    for (const report of ['devices-by-remediation', 'remediations-by-device']) {
+        const eager = await exercise(report, false, true);
+        assert.equal(eager.operations.arrays, 52);
+        for (const columnar of [false, true]) {
+            const lazy = await exercise(report, columnar, false);
+            assert.deepEqual(lazy.operations, { calls: 0, pathLookups: 0, arrays: 0, expanded: 0, descriptions: 0 });
+            assert.deepEqual(lazy.output, eager.output);
+            const output = lazy.output;
+            assert.deepEqual(output.first, output.cached);
+            assert.equal(output.restored.length, output.first.length);
+            assert.equal(output.pdf.length, report === 'devices-by-remediation' ? 2 : 25);
+            if (report === 'devices-by-remediation') {
+                assert.match(Object.values(output.cveTooltipData).join(''), /Test &lt;0&gt;.*Impact:/);
+                assert.match(output.first[0], /Devices: 25/);
+                assert.deepEqual(output.metadata[0][0].affectedSoftware, ['vendor:widget']);
+            } else {
+                assert.equal(output.first.length, 20);
+                assert.match(output.first[0], /Host 1<\/h3>/);
+                assert.ok(Object.keys(output.severityTooltipData).length);
+            }
+            assert.deepEqual(lazy.presence, [false, true, true]);
+            assert.equal(lazy.layoutArrays, 0);
+            assert.deepEqual(lazy.html, eager.html);
+            for (const html of lazy.html) {
+                assert.match(html, /<th>Evidence<\/th>/);
+                assert.ok(html.includes('C:/A&amp;B') && html.includes('HKLM/Test'));
+            }
+            assert.equal(lazy.finalArrays, 4, 'Only the two displayed detail rows expand.');
+        }
+    }
+    console.log('Device card, tooltip, PDF expansion and deferred modal evidence parity passed.');
+}
+main().catch(error => { console.error(error); process.exitCode = 1; });
