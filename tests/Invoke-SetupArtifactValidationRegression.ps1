@@ -393,8 +393,14 @@ try {
             [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', '', Justification = 'Mock Azure resource reads.')]
             param($Path, $Method, $Description)
             switch -Wildcard ($Path) {
-                '*jobSchedules?*' { [pscustomobject]@{ value = @(@{ properties = @{ runbook = @{ name = 'Invoke-DashboardPipeline' }; schedule = @{ name = 'Daily' } } }) } }
+                '*jobSchedules[?]*' { [pscustomobject]@{ value = @(@{ properties = @{ runbook = @{ name = 'Invoke-DashboardPipeline' }; schedule = @{ name = 'DashboardPipeline-Daily' }; jobScheduleId = '3c890aad-bcd5-4d1f-bf22-67444c214e2c'; parameters = @{} } }) } }
                 '*schedules/Daily?*' { @{ properties = @{ isEnabled = $oldScheduleActive } } }
+                '*schedules/DashboardPipeline-Daily[?]*' {
+                    [pscustomobject]@{ properties = [pscustomobject]@{ isEnabled = $oldScheduleActive; nextRun = '2030-01-01T02:00:00Z' } }
+                }
+                '*jobSchedules/3c890aad-bcd5-4d1f-bf22-67444c214e2c[?]*' {
+                    [pscustomobject]@{ properties = [pscustomobject]@{ parameters = [pscustomobject]@{ StorageAccountName = 'fixture' } } }
+                }
                 '*config/appsettings/list?*' {
                     [pscustomobject]@{ properties = [pscustomobject]@{ 'AzureWebJobs.ExportAndGenerate.Disabled' = $oldTimerDisabled.ToString() } }
                 }
@@ -411,6 +417,9 @@ try {
         $oldTimerDisabled = $true
         Assert-AzureDashboardPublisherCutover @settings -ComputeType FunctionApp
         Assert-AzureDashboardPublisherCutover @settings -ComputeType AutomationAccount
+        $oldScheduleActive = $true
+        $schedule = Get-AzureDashboardPublisherSchedule -SubscriptionId fixture -ResourceGroupName fixture -ComputeType AutomationAccount -ComputeName automation -AccountName fixture
+        Assert-True ($schedule.Ready -and $schedule.NextRun -eq '2030-01-01T02:00:00Z') 'Schedule health must read link parameters when the listing omits them.'
         Write-Host 'Publisher cutover and rollback preconditions passed.'
     }
     Write-Host 'Setup artifact validation regression passed.'

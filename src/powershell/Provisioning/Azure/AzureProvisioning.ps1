@@ -249,15 +249,26 @@ function Get-AzureDashboardPublisherSchedule {
     $account = "$base/Microsoft.Automation/automationAccounts/$ComputeName"
     $scheduleName = 'DashboardPipeline-Daily'
     $schedule = Invoke-ArmApi -Path "$account/schedules/$scheduleName$api" -Method GET -Description 'Read daily schedule'
-    $links = Invoke-ArmApi -Path "$account/jobSchedules$api" -Method GET -Description 'Read runbook schedule links'
-    $matching = @($links.value | Where-Object {
-        $_.properties.schedule.name -eq $scheduleName -and $_.properties.runbook.name -eq 'Invoke-DashboardPipeline' -and
-            $_.properties.parameters.StorageAccountName -eq $AccountName
-    })
-    $ready = $schedule.properties.isEnabled -and $matching.Count -eq 1
+    $matching = 0
+    $next = "$account/jobSchedules$api"
+    while ($next) {
+        $links = Invoke-ArmApi -Path $next -Method GET -Description 'Read runbook schedule links'
+        foreach ($link in $links.value) {
+            $properties = $link.properties
+            if ($properties.schedule.name -ne $scheduleName -or $properties.runbook.name -ne 'Invoke-DashboardPipeline') { continue }
+            [guid]$jobScheduleId = [guid]::Empty
+            if (-not [guid]::TryParse([string]$properties.jobScheduleId, [ref]$jobScheduleId)) { continue }
+            # Azure's collection response can omit parameters. Read the link by ID.
+            $detail = Invoke-ArmApi -Path "$account/jobSchedules/$jobScheduleId$api" -Method GET -Description 'Read runbook schedule parameters'
+            $storageParameter = $detail.properties.parameters?.PSObject.Properties['StorageAccountName']?.Value
+            if ($storageParameter -eq $AccountName) { $matching++ }
+        }
+        $next = $links.PSObject.Properties['nextLink']?.Value
+    }
+    $ready = $schedule.properties.isEnabled -and $matching -eq 1
     return @{
         Ready = $ready
-        NextRun = $schedule.properties.nextRun
+        NextRun = $schedule.properties.PSObject.Properties['nextRun']?.Value
         Message = if ($ready) { 'Daily schedule enabled and linked.' } else { 'The daily schedule is disabled or its runbook and storage link is missing or ambiguous.' }
     }
 }
