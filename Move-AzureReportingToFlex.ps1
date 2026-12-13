@@ -101,22 +101,28 @@ function Get-MigrationBlobJson {
 
 function Get-MigrationQuietStore {
     param([string]$Store, [switch]$Recovery)
-    $run = (Get-MigrationBlobJson $Store $statusName)['Document']
+    $status = Get-MigrationBlobJson $Store $statusName
+    $run = $status.Document
     if ($run['status'] -ne 'succeeded' -and -not $Recovery) {
         throw "The latest report in $Store has no successful terminal status. Verify the publisher is idle before switching."
     }
-    $rootNames = switch ($run['dashboardDeliveryMode']) {
-        Hosted { 'VulnerabilityDashboard.Hosted.html' }
-        SelfContained { 'VulnerabilityDashboard.html' }
-        Dual { 'VulnerabilityDashboard.html'; 'VulnerabilityDashboard.Hosted.html' }
-        default { throw "No recognized delivery mode in the status for $Store." }
+    if ($Recovery -and [datetimeoffset]$run['updatedOnUtc'] -gt [datetimeoffset]::UtcNow.AddSeconds(-60)) {
+        throw 'Wait for at least one lease lifetime without status writes before attempting recovery.'
     }
-    $receipt = (Get-MigrationBlobJson $Store $receiptName)['Document']['receipts'] | Select-Object -First 1
-    if (-not $receipt -or $receipt['runId'] -ne $run['runId']) {
+    $rootNames = if ($state.Mode -eq 'Dual') {
+        @('VulnerabilityDashboard.html', 'VulnerabilityDashboard.Hosted.html')
+    }
+    else { @('VulnerabilityDashboard.html') }
+
+    $history = Get-MigrationBlobJson $Store $receiptName
+    $receipt = $history.Document['receipts'] | Select-Object -First 1
+    if (-not $receipt -or (-not $Recovery -and $receipt['runId'] -ne $run['runId'])) {
         throw "The latest status and verified dashboard receipt in $Store do not identify the same run."
     }
-
-    $proof = [ordered]@{ RunId = $run['runId']; LastUpdate = $run['updatedOnUtc']; Status = $run['status'] }
+    $proof = [ordered]@{
+        RunId = $run['runId']; LastUpdate = $run['updatedOnUtc']; Status = $run['status']
+        StatusETag = $status.ETag; ReceiptETag = $history.ETag; PublishedRunId = $receipt['runId']
+    }
     foreach ($name in @('_publication/publication.lock') + $rootNames) {
         $object = Invoke-MigrationBlobRequest $Store dashboards $name Head
         if ($object.StatusCode -ne 200 -or [string]($object.Headers['x-ms-lease-status'] | Select-Object -First 1) -ne 'unlocked') {
@@ -128,18 +134,44 @@ function Get-MigrationQuietStore {
             $proof[$name] = [string]($object.Headers['ETag'] | Select-Object -First 1)
         }
     }
-    if ($Recovery -and [datetimeoffset]$run['updatedOnUtc'] -gt [datetimeoffset]::UtcNow.AddSeconds(-60)) {
-        throw 'Wait for at least one lease lifetime without status writes before attempting recovery.'
+    $artifacts = $receipt['artifactSha256']
+    if (-not $artifacts -and $receipt['runId'] -eq $run['runId']) { $artifacts = $run['artifactSha256'] }
+    if (-not $artifacts -and $receipt['runId'] -eq $state['LegacyPublicationRun']) { $artifacts = $state['LegacyArtifactHashes'] }
+    if ($Recovery) {
+        if (-not $artifacts -or @($rootNames | Where-Object { -not $artifacts[$_] }).Count -or
+            ($state.Mode -ne 'SelfContained' -and -not @($artifacts.Keys | Where-Object { $_ -like '*/data/payload.json.gz' }).Count)) {
+            throw 'No complete artifact checksum record is available for the last committed report.'
+        }
+        $path = [IO.Path]::GetTempFileName()
+        try {
+            foreach ($name in ($artifacts.Keys | Sort-Object)) {
+                if ($name -notin $rootNames -and $name -cnotmatch '^VulnerabilityDashboard(?:\.Hosted)?\.assets/generations/[0-9a-f]{32}/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]+$') {
+                    throw 'The publication receipt includes an unsupported artifact path.'
+                }
+                $object = Invoke-MigrationBlobRequest $Store dashboards $name -OutFile $path
+                if ($object.StatusCode -ne 200 -or (Get-FileHash -LiteralPath $path).Hash.ToLowerInvariant() -cne $artifacts[$name]) {
+                    throw "The committed artifact '$name' could not be verified."
+                }
+                $proof[$name] = [string]($object.Headers['ETag'] | Select-Object -First 1)
+            }
+        }
+        finally { [IO.File]::Delete($path) }
     }
-    $proof | ConvertTo-Json -Compress
+    [pscustomobject]@{
+        Fingerprint = ($proof | ConvertTo-Json -Compress)
+        PublishedRun = $receipt['runId']
+        Artifacts = $artifacts
+    }
 }
 
 function Assert-MigrationPublication {
     param([string]$Store, [string]$Mode, [datetimeoffset]$After, [string]$App)
     $current = (Get-MigrationBlobJson $Store $statusName)['Document']
     if ($current['functionAppName'] -ne $App -or $current['status'] -ne 'succeeded' -or
+        $current['functionRuntimeSha256'] -cne $state.StagedRuntimeSha256 -or
         $current['stage'] -ne 'Completed' -or $current['publicationOutcome'] -ne 'DashboardPublished' -or
         $current['useExistingExportsOnly'] -isnot [bool] -or $current['useExistingExportsOnly'] -ne $state.UseSavedExports -or
+        $current['includeAdvancedHunting'] -isnot [bool] -or $current['includeAdvancedHunting'] -ne $state.AdvancedHunting -or
         [datetimeoffset]$current['startedOnUtc'] -lt $After) {
         throw "No current, successful dashboard publication from $App since $After."
     }
@@ -212,17 +244,12 @@ function Assert-MigrationJournalRevision {
     if ($latest -cne $journalHash) { throw 'The migration journal changed during confirmation. Read the updated journal and retry.' }
 }
 
-function Get-MigrationPackageETag {
-    param([string]$Store, [string]$Container)
-    $response = Invoke-MigrationBlobRequest $Store $Container 'released-package.zip' Head
-    $tag = [string]($response.Headers['ETag'] | Select-Object -First 1)
-    if ($response.StatusCode -ne 200 -or -not $tag) { throw 'Could not pin the deployed Flex package.' }
-    $tag
-}
-
 function Assert-MigrationPackage {
-    if ($state.FlexPackage -notmatch '^https://(?<account>[a-z0-9]{3,24})\.blob\.core\.windows\.net/(?<container>[a-z0-9-]+)/?$' -or
-        (Get-MigrationPackageETag $Matches.account $Matches.container) -cne $state.StagedPackageETag) {
+    if ($state.FlexPackage -notmatch '^https://(?<account>[a-z0-9]{3,24})\.blob\.core\.windows\.net/(?<container>[a-z0-9-]+)/?$') {
+        throw 'The Flex deployment container could not be verified.'
+    }
+    $publisher = @{ Name = $FlexApp; Package = @{ Account = $Matches.account; Container = $Matches.container } }
+    if ((Get-UpdateFunctionRevision $publisher).Identity -cne $state.StagedPackageRevision) {
         throw 'The Flex package changed since staging. Reconcile or restage before cutover.'
     }
 }
@@ -288,6 +315,7 @@ function Assert-MigrationLock {
 function Remove-MigrationLock {
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Released only after the confirmed, verified migration or rollback.')]
     param([System.Collections.IDictionary]$State)
+    if (-not (Get-MigrationBlobJson $State.SourceStore $lockName -AllowMissing)) { return }
     $owned = Assert-MigrationLock $State
     $response = Invoke-MigrationBlobRequest $State.SourceStore dashboards $lockName Delete @{ 'If-Match' = $owned.ETag }
     if ($response.StatusCode -ne 202) { throw 'Could not release the owned migration lock.' }
@@ -335,7 +363,7 @@ if ($Action -eq 'Stage') {
     }
     $source = Get-ReportingPublisher @{ id = $legacyId; name = $LegacyApp; type = 'Microsoft.Web/sites'; kind = 'functionapp' }
     $destination = Get-ReportingPublisher @{ id = $flexId; name = $FlexApp; type = 'Microsoft.Web/sites'; kind = 'functionapp' }
-    if (-not $source -or -not $destination -or $destination.Blocked -or -not $source.ScheduleEnabled -or $source.TimerOptions.RunOnStartup) {
+    if (-not $source -or $source.FunctionCount -ne 1 -or -not $destination -or $destination.Blocked -or -not $source.ScheduleEnabled -or $source.TimerOptions.RunOnStartup) {
         throw 'Could not verify reporting timers and a dedicated Flex destination without startup invocations.'
     }
     if ($source.TimerTimeZone -and -not $UtcSchedule) { throw 'The legacy timer uses a time-zone setting. Supply the explicitly agreed -UtcSchedule for Flex.' }
@@ -361,7 +389,6 @@ if ($Action -eq 'Stage') {
     try {
         [IO.Directory]::CreateDirectory($scratch) | Out-Null
         $state.Phase = 'Staging'
-        $state.StagedAfterUtc = [datetimeoffset]::UtcNow.ToString('o')
         Assert-MigrationJournalRevision
         Write-MigrationState $state
         $baseZip = Join-Path $scratch 'release.zip'
@@ -375,16 +402,15 @@ if ($Action -eq 'Stage') {
         Invoke-UpdateAzureCli -Arguments @('functionapp','deployment','source','config-zip','--src',$zip,'--name',$FlexApp,
             '--resource-group',$ResourceGroupName,'--output','none') -Operation "Stage $FlexApp"
         $deployed = Join-Path $scratch 'deployed.zip'
-        $stagedETag = Save-UpdateFunctionPackage -Publisher $destination -Path $deployed -PassThru
+        $stagedPackage = Save-UpdateFunctionPackage -Publisher $destination -Path $deployed -PassThru
         $expected = Get-UpdateFunctionPackageFileHash -Path $zip
         $actual = Get-UpdateFunctionPackageFileHash -Path $deployed
         if ($expected.Count -ne $actual.Count -or @($expected.GetEnumerator() | Where-Object { $actual[$_.Key] -cne $_.Value }).Count) {
             throw 'The deployed Flex package differs from the staged release.'
         }
-        if ((Get-MigrationPackageETag $destination.Package.Account $destination.Package.Container) -cne $stagedETag) {
-            throw 'The Flex deployment changed while its files were being verified.'
-        }
-        $state.StagedPackageETag = $stagedETag
+        $state.StagedRuntimeSha256 = $expected['ExportAndGenerate/run.ps1'].ToLowerInvariant()
+        $state.StagedPackageRevision = $stagedPackage.Identity
+        Assert-MigrationPackage
         $verified = Get-MigrationApp $flexId
         if (-not $verified.Disabled -or $verified.Store -ne $state.StageStore) { throw 'Flex settings changed during deployment.' }
         $registeredTimer = $false
@@ -397,6 +423,7 @@ if ($Action -eq 'Stage') {
             if ($attempt -lt 11) { Start-Sleep -Seconds 5 }
         }
         if (-not $registeredTimer) { throw 'Flex did not register the expected disabled timer and schedule.' }
+        $state.StagedAfterUtc = [datetimeoffset]::UtcNow.ToString('o')
         $state.Phase = 'Staged'
         Write-MigrationState $state
         Write-Output ([pscustomobject]@{ Status = 'Staged'; FlexApp = $FlexApp; StatePath = $StatePath; ValidationNotBefore = $state.StagedAfterUtc })
@@ -409,7 +436,7 @@ if ($Action -eq 'Stage') {
 }
 
 if ($Action -in 'Verify','Finalize') {
-    if ($state.Phase -ne 'Active' -or -not $legacy.Disabled -or $legacy.State -ne 'Stopped' -or $flex.Disabled -or
+    if ($state.Phase -notin 'Active','ReleasingFinalization' -or -not $legacy.Disabled -or $legacy.State -ne 'Stopped' -or $flex.Disabled -or
         $flex.State -ne 'Running' -or $flex.Store -ne $state.SourceStore) { throw 'The migration does not have one active Flex publisher.' }
     Assert-MigrationPublisherExclusivity $state.SourceStore
     $verified = Assert-MigrationPublication $state.SourceStore $state.Mode ([datetimeoffset]$state.CutoverAfterUtc) $FlexApp
@@ -432,7 +459,7 @@ elseif ($Action -eq 'Cutover') {
     if (-not $PSCmdlet.ShouldProcess($state.SourceStore, 'Stop legacy publishing and enable the verified Flex timer')) { return }
 }
 else {
-    if ($state.Phase -notin 'Switching','Active','RollingBack') { throw 'No active cutover can be rolled back.' }
+    if ($state.Phase -notin 'Switching','Active','RollingBack','ReleasingRollback') { throw 'No active cutover can be rolled back.' }
     Assert-MigrationPublisherExclusivity $state.SourceStore
     Write-Host "Switch $($state.SourceStore) back to $LegacyApp. This stops the Flex Function App."
     if (-not $PSCmdlet.ShouldProcess($state.SourceStore, 'Stop Flex and restore the legacy timer')) { return }
@@ -449,6 +476,11 @@ try {
         throw 'An app changed after discovery. Reconcile the migration before proceeding.'
     }
     if ($Action -eq 'Finalize') {
+        if ($state.Phase -eq 'Active') {
+            Assert-MigrationLock $state | Out-Null
+            $state.Phase = 'ReleasingFinalization'
+            Write-MigrationState $state
+        }
         Remove-MigrationLock $state
         $state.Phase = 'Finalized'
     }
@@ -459,12 +491,27 @@ try {
         if (-not $state['CutoverAfterUtc']) { $state.CutoverAfterUtc = [datetimeoffset]::UtcNow.ToString('o') }
         Write-MigrationState $state
         if ($flex.Disabled) {
+            Assert-MigrationPublisherExclusivity $state.SourceStore
+            Assert-MigrationStorageAccess
+            Assert-MigrationTemplateParity
+            Assert-MigrationPublication $state.StageStore $state.Mode ([datetimeoffset]$state.StagedAfterUtc) $FlexApp | Out-Null
+            if ($legacy.State -eq 'Running' -and -not $legacy.Disabled) {
+                $source = Get-ReportingPublisher @{ id = $legacyId; name = $LegacyApp; type = 'Microsoft.Web/sites'; kind = 'functionapp' }
+                if (-not $source -or $source.FunctionCount -ne 1 -or -not $source.ScheduleEnabled -or $source.TimerOptions.RunOnStartup) {
+                    throw 'Could not revalidate a dedicated running legacy publisher before shutdown.'
+                }
+            }
             $before = Get-MigrationQuietStore $state.SourceStore
+            if (-not $state['LegacyPublicationRun']) {
+                $state.LegacyPublicationRun = $before.PublishedRun
+                $state.LegacyArtifactHashes = $before.Artifacts
+                Write-MigrationState $state
+            }
             Set-MigrationAppState $LegacyApp Stopped
             Set-MigrationAppSetting $LegacyApp @{ $timerDisabledKey = 'true' }
             $checked = Get-MigrationApp $legacyId
             if ($checked.State -ne 'Stopped' -or -not $checked.Disabled) { throw 'Legacy must be stopped and disabled before Flex is enabled.' }
-            if ((Get-MigrationQuietStore $state.SourceStore) -cne $before) {
+            if ((Get-MigrationQuietStore $state.SourceStore).Fingerprint -cne $before.Fingerprint) {
                 throw 'Publication changed during legacy shutdown. Reconcile the source before resuming.'
             }
             Set-MigrationAppSetting $FlexApp @{
@@ -482,6 +529,8 @@ try {
                 $checked.UseSavedExports -ne $state.UseSavedExports -or $checked.AdvancedHunting -ne $state.AdvancedHunting) {
                 throw 'Flex must be running with its timer disabled and the shared reporting store configured before activation.'
             }
+            $old = Get-MigrationApp $legacyId
+            if ($old.State -ne 'Stopped' -or -not $old.Disabled) { throw 'Legacy must stay stopped and disabled throughout cutover.' }
             Set-MigrationAppSetting $FlexApp @{ $timerDisabledKey = 'false' }
         }
         $old = Get-MigrationApp $legacyId
@@ -492,33 +541,49 @@ try {
         $state.Phase = 'Active'
     }
     else {
-        Assert-MigrationLock $state | Out-Null
-        $state.Phase = 'RollingBack'
-        Write-MigrationState $state
-        if (-not $flex.Disabled -or $flex.State -ne 'Stopped') {
-            $before = Get-MigrationQuietStore $state.SourceStore -Recovery:$RecoverStalledFlex
-            if ($RecoverStalledFlex) {
+        if ($state.Phase -ne 'ReleasingRollback') {
+            Assert-MigrationLock $state | Out-Null
+            $recovery = if ($state.Phase -eq 'RollingBack') { [bool]$state.Recovery } else { [bool]$RecoverStalledFlex }
+            $before = Get-MigrationQuietStore $state.SourceStore -Recovery:$recovery
+            if ($state.Phase -eq 'RollingBack' -and $state.RollbackProof -cne $before.Fingerprint) {
+                throw 'Publication changed after rollback started. Reconcile the shared store before enabling legacy.'
+            }
+            if ($recovery -and ($flex.State -ne 'Stopped' -or -not $flex.Disabled)) {
                 Start-Sleep -Seconds 5
-                if ((Get-MigrationQuietStore $state.SourceStore -Recovery) -cne $before) {
+                if ((Get-MigrationQuietStore $state.SourceStore -Recovery).Fingerprint -cne $before.Fingerprint) {
                     throw 'Publication moved during the stalled-run recovery check.'
                 }
             }
+            $state.Phase = 'RollingBack'
+            $state.RollbackProof = $before.Fingerprint
+            $state.Recovery = $recovery
+            Write-MigrationState $state
             Set-MigrationAppState $FlexApp Stopped
-            Set-MigrationAppSetting $FlexApp @{ $timerDisabledKey = 'true' }
+            if (-not $flex.Disabled) { Set-MigrationAppSetting $FlexApp @{ $timerDisabledKey = 'true' } }
             $checked = Get-MigrationApp $flexId
             if ($checked.State -ne 'Stopped' -or -not $checked.Disabled) { throw 'Flex must be stopped and disabled before legacy is enabled.' }
-            if ((Get-MigrationQuietStore $state.SourceStore -Recovery:$RecoverStalledFlex) -cne $before) {
+            if ((Get-MigrationQuietStore $state.SourceStore -Recovery:$recovery).Fingerprint -cne $state.RollbackProof) {
                 throw 'Publication changed during Flex shutdown. Verify it before enabling the legacy app.'
             }
+            Assert-MigrationPublisherExclusivity $state.SourceStore
+            # Persist the verified stop before restoring the legacy writer. A resumed invocation can
+            # distinguish an already-restored timer from a publisher that still needs to be enabled.
+            $state.Phase = 'ReleasingRollback'
+            Write-MigrationState $state
         }
-        Assert-MigrationPublisherExclusivity $state.SourceStore
-        Set-MigrationAppSetting $LegacyApp @{ $timerDisabledKey = 'false' }
-        Set-MigrationAppState $LegacyApp Running
         $old = Get-MigrationApp $legacyId
         $new = Get-MigrationApp $flexId
-        if ($old.State -ne 'Running' -or $old.Disabled -or $new.State -ne 'Stopped' -or -not $new.Disabled) {
-            throw 'Rollback publisher state could not be verified.'
+        if ($new.State -ne 'Stopped' -or -not $new.Disabled) { throw 'Flex must remain stopped and disabled during rollback.' }
+        if ($old.State -ne 'Running' -or $old.Disabled) {
+            Assert-MigrationLock $state | Out-Null
+            if ((Get-MigrationQuietStore $state.SourceStore -Recovery:([bool]$state.Recovery)).Fingerprint -cne $state.RollbackProof) {
+                throw 'Publication changed before legacy restart. Reconcile the shared store before enabling legacy.'
+            }
+            if ($old.Disabled) { Set-MigrationAppSetting $LegacyApp @{ $timerDisabledKey = 'false' } }
+            Set-MigrationAppState $LegacyApp Running
         }
+        $old = Get-MigrationApp $legacyId
+        if ($old.State -ne 'Running' -or $old.Disabled) { throw 'Rollback publisher state could not be verified.' }
         Remove-MigrationLock $state
         $state.Phase = 'RolledBack'
     }

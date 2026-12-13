@@ -47,7 +47,7 @@ function az {
     elseif ($arguments[0..2] -join ' ' -eq 'account get-access-token --resource') {
         return 'mock-token'
     }
-    elseif ($arguments[0..2] -join ' ' -eq 'storage blob show' -and $mock.DenyBackup) {
+    elseif ($arguments[0..2] -join ' ' -eq 'storage blob list' -and $mock.DenyBackup) {
         $global:LASTEXITCODE = 1
         return $mock.PrivateSetting
     }
@@ -55,7 +55,11 @@ function az {
         $data = @{ properties = @{ etag = '"fixture-package"' } }
     }
     elseif ($arguments[0..2] -join ' ' -eq 'storage blob list') {
-        $data = @(@{ name = 'dashboard.html'; properties = @{ etag = '"fixture-template"'; contentSettings = @{ contentType = 'text/html' } }; metadata = @{} })
+        $container = $arguments[$arguments.IndexOf('--container-name') + 1]
+        if ($container -eq 'templates') {
+            $data = @(@{ name = 'dashboard.html'; properties = @{ etag = '"fixture-template"'; contentSettings = @{ contentType = 'text/html' } }; metadata = @{} })
+        }
+        else { $data = @(@{ name = 'released-package.zip'; properties = @{ etag = '"fixture-package"' } }) }
     }
     elseif ($arguments[0..2] -join ' ' -eq 'storage blob download') {
         $target = $arguments[$arguments.IndexOf('--file') + 1]
@@ -223,7 +227,7 @@ if ($PSCmdlet.ShouldProcess($StorageAccountName, 'Mock upload')) {
         throw 'Expected backup failure.'
     }
     catch { $_.Exception.Message }
-    if ($errorText -notlike '*Read active package*Azure CLI exit 1*' -or $errorText.Contains($mock.PrivateSetting)) {
+    if ($errorText -notlike '*List deployment blobs*Azure CLI exit 1*' -or $errorText.Contains($mock.PrivateSetting)) {
         throw "Unexpected backup failure. $errorText"
     }
     if ($mock.MutationCount) { throw 'Updater mutated Azure before backup completed.' }

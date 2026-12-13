@@ -73,6 +73,7 @@ function Get-ReportingPublisher {
     $principalId = $null
     $scheduleSettingNames = @()
     $mode = $null
+    $functionCount = $null
     $blocked = $null
     $package = $null
 
@@ -132,6 +133,7 @@ function Get-ReportingPublisher {
     elseif ($Resource['type'] -eq 'Microsoft.Web/sites' -and $Resource['kind'] -match '\bfunctionapp\b') {
         $kind = 'Function'
         $functions = @(Get-UpdateArmCollection "$id/functions?${webApi}" "List functions in $name")
+        $functionCount = $functions.Count
         $reportingFunctions = @($functions | Where-Object { ($_['name'] -split '/')[-1] -eq 'ExportAndGenerate' })
         if (-not $reportingFunctions.Count) { return }
         if ($functions.Count -ne 1) { $blocked = 'The ZIP would replace other functions in this app.' }
@@ -208,6 +210,7 @@ function Get-ReportingPublisher {
         ScheduleEnabled = $scheduleEnabled
         TimerConfiguredDisabled = $timerConfiguredDisabled
         FunctionState = $functionState
+        FunctionCount = $functionCount
         HostStorage = $hostStorage
         TimerTimeZone = $timerTimeZone
         PrincipalId = $principalId
@@ -230,14 +233,61 @@ function Save-UpdateBlob {
     }
 }
 
+function Get-UpdateFunctionRevision {
+    param($Publisher)
+    $account = $Publisher.Package.Account
+    $container = $Publisher.Package.Container
+    $entries = @(Invoke-UpdateAzureCli -Arguments @('storage','blob','list','--auth-mode','login','--account-name',$account,
+        '--container-name',$container,'--num-results','*','--output','json') -Operation "List deployment blobs for $($Publisher.Name)")
+    $pointers = @($entries | Where-Object { $_['name'] -cmatch '^kudu-state(?:-[0-9a-f]{64})?\.json$' })
+    if ($pointers.Count -gt 1) { throw "Multiple deployment state blobs found for $($Publisher.Name). Use a dedicated deployment container." }
+
+    $name = 'released-package.zip'
+    $stateETag = $null
+    if ($pointers.Count -eq 1) {
+        $stateETag = $pointers[0]['properties']['etag']
+        if (-not $stateETag) { throw "Deployment state lacks a revision for $($Publisher.Name)." }
+        $path = [IO.Path]::GetTempFileName()
+        try {
+            Save-UpdateBlob -Account $account -Container $container -Name $pointers[0]['name'] -Path $path -ETag $stateETag
+            $deployment = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json -AsHashtable -DateKind String
+        }
+        finally { [IO.File]::Delete($path) }
+
+        $id = [string]$deployment['ActiveDeploymentId']
+        if ($id -cnotmatch '^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$' -or $deployment['LatestDeploymentId'] -cne $id) {
+            throw "Deployment state does not identify a completed current deployment for $($Publisher.Name)."
+        }
+        $current = $deployment['Deployments'][$id]
+        if (-not $current -or $current['Id'] -cne $id -or $current['Complete'] -ne $true -or $current['Status'] -ne 4 -or
+            $current['FDMFallbackPendingReconciliation'] -eq $true) {
+            throw "Deployment state is incomplete for $($Publisher.Name)."
+        }
+        # Read the filename inside the ARM-discovered container. Never follow a path or URL from Kudu.
+        $name = if ($current['EffectivePackageName']) { $current['EffectivePackageName'] } else { $current['UploadedPackageName'] }
+        if ($name -cnotmatch '^(?:released-package|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.zip$') {
+            throw "Deployment state contains an unsupported package name for $($Publisher.Name)."
+        }
+    }
+    elseif (@($entries | Where-Object { $_['name'] -ilike '*.zip' -and $_['name'] -cne $name }).Count) {
+        throw "The active package could not be determined for $($Publisher.Name)."
+    }
+    $blob = @($entries | Where-Object { $_['name'] -ceq $name })
+    if ($blob.Count -ne 1 -or -not $blob[0]['properties']['etag']) {
+        throw "The active package or its ETag is unavailable for $($Publisher.Name)."
+    }
+    $etag = $blob[0]['properties']['etag']
+    [pscustomobject]@{ Name = $name; ETag = $etag; Identity = "$account/$container/$name|${etag}|$stateETag" }
+}
+
 function Save-UpdateFunctionPackage {
     param($Publisher, [string]$Path, [switch]$PassThru)
-    $blob = Invoke-UpdateAzureCli -Arguments @('storage','blob','show','--auth-mode','login','--account-name',$Publisher.Package.Account,
-        '--container-name',$Publisher.Package.Container,'--name','released-package.zip','--output','json') -Operation "Read active package for $($Publisher.Name)"
-    $etag = $blob['properties']['etag']
-    if (-not $etag) { throw "Azure did not return an ETag for the active Function package in $($Publisher.Name)." }
-    Save-UpdateBlob -Account $Publisher.Package.Account -Container $Publisher.Package.Container -Name 'released-package.zip' -Path $Path -ETag $etag
-    if ($PassThru) { $etag }
+    $pinned = Get-UpdateFunctionRevision $Publisher
+    Save-UpdateBlob -Account $Publisher.Package.Account -Container $Publisher.Package.Container -Name $pinned.Name -Path $Path -ETag $pinned.ETag
+    if ((Get-UpdateFunctionRevision $Publisher).Identity -cne $pinned.Identity) {
+        throw "The active package changed during download for $($Publisher.Name)."
+    }
+    if ($PassThru) { $pinned }
 }
 
 function Read-UpdateFunctionDefinition {

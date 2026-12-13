@@ -12,6 +12,13 @@ $fixture = @{
     Drift = $false
     Locked = $false
     Lock = $null
+    PayloadName = ('VulnerabilityDashboard.Hosted.assets/generations/' + ('d' * 32) + '/data/payload.json.gz')
+    RootHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes('root bytes'))).ToLowerInvariant()
+    ChangeWhenFlexStops = $false
+    ActiveDeployment = '2818d61a-c3b5-43d8-bf6f-2971371f6666'
+    KuduStateBlob = ('kudu-state-' + ('1' * 64) + '.json')
+    AmbiguousDeployment = $false
+    ForeignPackagePath = $false
 }
 $fixture.Base = "/subscriptions/$($fixture.Subscription)/resourceGroups/reporting/providers"
 $fixture.Root = Join-Path ([IO.Path]::GetTempPath()) ('reporting-migration-' + [guid]::NewGuid().ToString('N'))
@@ -23,9 +30,14 @@ $fixture.Databases = @{}
 foreach ($fixtureStore in 'reportstore','stagestore') {
     $fixture.Databases[$fixtureStore] = @{
         runId = ('a' * 32); updatedOnUtc = [datetimeoffset]::UtcNow.AddHours(-1).ToString('o')
+        artifactSha256 = @{
+            'VulnerabilityDashboard.html' = $fixture.RootHash
+            'VulnerabilityDashboard.Hosted.html' = $fixture.RootHash
+            $fixture.PayloadName = $fixture.RootHash
+        }
         startedOnUtc = [datetimeoffset]::UtcNow.AddHours(-1).ToString('o')
         status = 'succeeded'; stage = 'Completed'; publicationOutcome = 'DashboardPublished'
-        dashboardDeliveryMode = 'Dual'; functionAppName = 'old-report'; useExistingExportsOnly = $true
+        dashboardDeliveryMode = 'Dual'; functionAppName = 'old-report'; useExistingExportsOnly = $true; includeAdvancedHunting = $true
     }
 }
 
@@ -40,10 +52,31 @@ function az {
                 account { @(@{ name = 'reportstore'; id = "$($fixture.Base)/Microsoft.Storage/storageAccounts/reportstore" }) }
                 blob {
                     switch ($a[2]) {
-                        list { @('dashboard.html') }
-                        show { @{ properties = @{ etag = '"deployed"' } } }
+                        list {
+                            if ($a[$a.IndexOf('--container-name') + 1] -eq 'app-package') {
+                                $items = @(
+                                    @{ name = "$($fixture.ActiveDeployment).zip"; properties = @{ etag = '"deployed"' } }
+                                    @{ name = $fixture.KuduStateBlob; properties = @{ etag = '"state"' } }
+                                )
+                                if ($fixture.AmbiguousDeployment) { $items += @{ name = 'kudu-state.json'; properties = @{ etag = '"other"' } } }
+                                $items
+                            } else { @('dashboard.html') }
+                        }
                         download {
-                            Copy-Item -LiteralPath $fixture.Deployed -Destination $a[$a.IndexOf('--file') + 1]
+                            $target = $a[$a.IndexOf('--file') + 1]
+                            $blobName = $a[$a.IndexOf('--name') + 1]
+                            $etag = $a[$a.IndexOf('--if-match') + 1]
+                            if ($blobName -eq $fixture.KuduStateBlob -and $etag -eq '"state"') {
+                                $packageName = if ($fixture.ForeignPackagePath) { 'someone-elses-container/package.zip' } else { "$($fixture.ActiveDeployment).zip" }
+                                @{ ActiveDeploymentId = $fixture.ActiveDeployment; LatestDeploymentId = $fixture.ActiveDeployment
+                                    Deployments = @{ $fixture.ActiveDeployment = @{
+                                        Id = $fixture.ActiveDeployment; Complete = $true; Status = 4; UploadedPackageName = $packageName
+                                    } } } | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $target
+                            }
+                            elseif ($blobName -eq "$($fixture.ActiveDeployment).zip" -and $etag -eq '"deployed"') {
+                                Copy-Item -LiteralPath $fixture.Deployed -Destination $target
+                            }
+                            else { throw 'Desktop fixture observed an unpinned or unrelated package download.' }
                             return
                         }
                         default { throw 'Unexpected blob operation.' }
@@ -112,6 +145,9 @@ function az {
             else {
                 $app.State = if ($a[1] -eq 'stop') { 'Stopped' } else { 'Running' }
                 $fixture.Changes.Add("$($a[1]):$name")
+                if ($name -eq 'new-report' -and $a[1] -eq 'stop' -and $fixture.ChangeWhenFlexStops) {
+                    $fixture.Databases.reportstore.updatedOnUtc = [datetimeoffset]::UtcNow.AddMinutes(-2).ToString('o')
+                }
             }
             return
         }
@@ -132,7 +168,6 @@ function Invoke-FixtureMigrationHttp {
     $store = $address.Host.Split('.')[0]
     $status = $fixture.Databases[$store]
     switch ($address.AbsolutePath) {
-        '/app-package/released-package.zip' { return @{ StatusCode = 200; Headers = @{ ETag = '"deployed"' } } }
         '/templates/dashboard.html' {
             if (-not $OutFile -or -not $PassThru) { throw 'Template verification must download to scratch.' }
             $bytes = if ($fixture.Drift -and $store -eq 'stagestore') { 'changed' } else { 'template bytes' }
@@ -160,14 +195,14 @@ function Invoke-FixtureMigrationHttp {
             return @{ StatusCode = 200; Headers = @{}; Content = $status | ConvertTo-Json -Depth 8 }
         }
         '/dashboards/_publication/dashboard.receipts.json' {
-            return @{ StatusCode = 200; Headers = @{}; Content = @{ receipts = @(@{ runId = $status.runId; rootSha256 = @{
-                'VulnerabilityDashboard.html' = 'root'; 'VulnerabilityDashboard.Hosted.html' = 'hosted'
+            return @{ StatusCode = 200; Headers = @{}; Content = @{ receipts = @(@{ runId = $(if ($fixture['PublishedRun']) { $fixture.PublishedRun } else { $status.runId }); rootSha256 = @{
+                'VulnerabilityDashboard.html' = $fixture.RootHash; 'VulnerabilityDashboard.Hosted.html' = $fixture.RootHash
             } }) } | ConvertTo-Json -Depth 8 }
         }
         default {
-            $hash = if ($address.AbsolutePath -like '*.Hosted.html') { 'hosted' } else { 'root' }
+            if ($OutFile) { [IO.File]::WriteAllText($OutFile, 'root bytes') }
             $lease = if ($fixture.Locked) { 'locked' } else { 'unlocked' }
-            return @{ StatusCode = 200; Headers = @{ 'x-ms-lease-status' = $lease; 'x-ms-meta-sha256' = $hash; ETag = '"root"' } }
+            return @{ StatusCode = 200; Headers = @{ 'x-ms-lease-status' = $lease; 'x-ms-meta-sha256' = $fixture.RootHash; ETag = '"root"' } }
         }
     }
 }
@@ -209,12 +244,25 @@ if (-not $VerifyDashboardOnly -or -not $ValidationNotBefore) { throw 'Unexpected
     $stage = & $entry @baseArguments -Action Stage -Confirm:$false 6>$null
     if ($stage.Status -ne 'Staged' -or $fixture.Apps['new-report'].Schedule -ne $fixture.Schedule -or
         -not $fixture.Apps['new-report'].Disabled -or $fixture.Changes.Count -ne 1) { throw 'Stage lost the existing schedule or timer fence.' }
+    $fixture.AmbiguousDeployment = $true
+    Assert-FixtureRejection Cutover 'Multiple deployment state blobs'
+    $fixture.AmbiguousDeployment = $false
+    $fixture.ForeignPackagePath = $true
+    Assert-FixtureRejection Cutover 'unsupported package name'
+    $fixture.ForeignPackagePath = $false
     Assert-FixtureRejection Cutover 'No current, successful dashboard publication'
     $fixture.Databases.stagestore.functionAppName = 'new-report'
+    $runtimeHash = (Get-Content -LiteralPath $journal -Raw | ConvertFrom-Json).StagedRuntimeSha256
+    $fixture.Databases.stagestore.functionRuntimeSha256 = 'a' * 64
+    Assert-FixtureRejection Cutover 'No current, successful dashboard publication'
+    $fixture.Databases.stagestore.functionRuntimeSha256 = $runtimeHash
     $fixture.Databases.stagestore.startedOnUtc = [datetimeoffset]::UtcNow.AddSeconds(1).ToString('o')
     $fixture.Drift = $true
     Assert-FixtureRejection Cutover 'differs between source and staging'
     $fixture.Drift = $false
+    $fixture.Databases.stagestore.includeAdvancedHunting = $false
+    Assert-FixtureRejection Cutover 'No current, successful dashboard publication'
+    $fixture.Databases.stagestore.includeAdvancedHunting = $true
     $fixture.Locked = $true
     Assert-FixtureRejection Cutover 'lease state is unavailable or active'
     $fixture.Locked = $false
@@ -226,18 +274,38 @@ if (-not $VerifyDashboardOnly -or -not $ValidationNotBefore) { throw 'Unexpected
     }
     Assert-FixtureRejection Verify 'No current, successful dashboard publication'
     $fixture.Databases.reportstore.functionAppName = 'new-report'
+    $fixture.Databases.reportstore.functionRuntimeSha256 = $runtimeHash
     $fixture.Databases.reportstore.startedOnUtc = [datetimeoffset]::UtcNow.AddSeconds(1).ToString('o')
     $verified = & $entry @baseArguments -Action Verify 6>$null
     if ($verified.Status -ne 'Verified') { throw 'The completed Flex report did not verify.' }
     $fixture.Locked = $true
     Assert-FixtureRejection Rollback 'lease state is unavailable or active'
     $fixture.Locked = $false
+    # A failed first Flex run leaves only the legacy receipt and the previously committed bytes.
+    $fixture.PublishedRun = $fixture.Databases.reportstore.runId
+    $fixture.Databases.reportstore.runId = 'b' * 32
+    $fixture.Databases.reportstore.status = 'failed'
+    $fixture.Databases.reportstore.Remove('artifactSha256')
+    Assert-FixtureRejection Rollback 'no successful terminal status'
+    $fixture.ChangeWhenFlexStops = $true
+    $unchanged = $fixture.Databases.reportstore.updatedOnUtc
+    $failure = try {
+        & $entry @baseArguments -Action Rollback -RecoverStalledFlex -Confirm:$false 6>$null
+        ''
+    }
+    catch { $_.Exception.Message }
+    if ($failure -notlike '*Publication changed during Flex shutdown*' -or -not $fixture.Apps['old-report'].Disabled) {
+        throw "Rollback did not detect a post-stop write. $failure"
+    }
+    Assert-FixtureRejection Rollback 'Publication changed after rollback started'
+    $fixture.ChangeWhenFlexStops = $false
+    $fixture.Databases.reportstore.updatedOnUtc = $unchanged
     $rolled = & $entry @baseArguments -Action Rollback -Confirm:$false 6>$null
     if ($rolled.Status -ne 'RolledBack' -or $fixture.Apps['old-report'].Disabled -or $fixture.Apps['old-report'].State -ne 'Running' -or
         -not $fixture.Apps['new-report'].Disabled -or $fixture.Apps['new-report'].State -ne 'Stopped' -or $fixture.Lock) {
         throw 'Rollback did not restore exclusive legacy publishing and release the lock.'
     }
-    Write-Output 'Azure migration Stage, Cutover, Verify, Rollback, WhatIf and pre-write guards passed.'
+    Write-Output 'Azure migration Stage, Cutover, Verify, failed-run recovery, interrupted rollback, WhatIf and pre-write guards passed.'
 }
 finally {
     if (Test-Path -LiteralPath $fixture.Root) { Remove-Item -LiteralPath $fixture.Root -Recurse -Force }

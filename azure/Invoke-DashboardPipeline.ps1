@@ -188,6 +188,9 @@ $Script:PipelineRunId = [guid]::NewGuid().ToString('N')
 $Script:DashboardPublicationOutcome = 'NotAttempted'
 $Script:CommittedExportGeneration = $null
 $Script:PipelineStartedOnUtc = [datetime]::UtcNow
+$Script:PipelineFunctionRuntimeSha256 = if ($Script:PipelineExecutionHost -eq 'FunctionApp' -and $PSCommandPath) {
+	(Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash.ToLowerInvariant()
+}
 $Script:PipelineArchitectureVersion = 'monolithic-v1'
 $Script:PipelineArchitectureTrack = 'stage0-observability'
 $Script:PipelineCurrentStage = 'Initializing'
@@ -22821,6 +22824,9 @@ function Write-PipelineExecutionStatus {
 		$functionAppName = [Environment]::GetEnvironmentVariable('WEBSITE_SITE_NAME')
 		if ($Script:PipelineExecutionHost -eq 'FunctionApp' -and $functionAppName -match '^[a-z0-9-]{2,60}$') {
 			$statusDocument.functionAppName = $functionAppName
+			if ($Script:PipelineFunctionRuntimeSha256) {
+				$statusDocument.functionRuntimeSha256 = $Script:PipelineFunctionRuntimeSha256
+			}
 		}
 
 		if ($Status -ne 'running') {
@@ -23856,6 +23862,7 @@ function Export-ToBlobStorage {
 			Assert-DashboardPublicationLock -Lock $publicationLock
 			Set-BlobContent -AccountName $AccountName -Container $Script:BlobContainers.Dashboards -BlobName ($recoveryPrefix + 'candidate.manifest.json') -SourcePath $manifestPath -StorageToken $StorageToken -ContentType 'application/json' -Conditions @{'If-None-Match' = '*'}
 			$verifiedAssetCount = 0
+			$artifactHashes = @{}
 			foreach ($dashboardFile in ($dashboardFiles | Where-Object { $_.BlobName -notin $Script:DashboardTrackedBlobNames } | Sort-Object BlobName)) {
 				if ($dashboardFile.BlobName -notmatch '\.assets/generations/[0-9a-f]{32}/') { throw 'Hosted publication refuses mutable asset paths.' }
 				if ($existingNames -contains $dashboardFile.BlobName) { throw "Generation asset already exists: $($dashboardFile.BlobName)" }
@@ -23863,7 +23870,9 @@ function Export-ToBlobStorage {
 				Set-BlobContent -AccountName $AccountName -Container $Script:BlobContainers.Dashboards -BlobName $dashboardFile.BlobName -SourcePath $dashboardFile.FullName -StorageToken $StorageToken -ContentType (Get-DashboardBlobContentType -BlobName $dashboardFile.BlobName) -AccessTier $Script:BlobAccessTiers.Dashboards -Conditions @{'If-None-Match' = '*'}
 				$verificationPath = Join-Path $backupRoot 'verified-asset'
 				Get-BlobContent -AccountName $AccountName -Container $Script:BlobContainers.Dashboards -BlobName $dashboardFile.BlobName -DestinationPath $verificationPath -StorageToken $StorageToken
-				if ((Get-FileSha256Hex -Path $verificationPath) -ne (Get-FileSha256Hex -Path $dashboardFile.FullName)) { throw "Staged asset hash mismatch: $($dashboardFile.BlobName)" }
+				$assetHash = Get-FileSha256Hex -Path $dashboardFile.FullName
+				if ((Get-FileSha256Hex -Path $verificationPath) -ne $assetHash) { throw "Staged asset hash mismatch: $($dashboardFile.BlobName)" }
+				$artifactHashes[$dashboardFile.BlobName] = $assetHash
 				$verifiedAssetCount++
 			}
 			if ($verifiedAssetCount -ne $manifestAssets.Count) { throw 'Staged asset manifest count mismatch.' }
@@ -23883,6 +23892,7 @@ function Export-ToBlobStorage {
 				$rootHash = Get-FileSha256Hex -Path $dashboardFile.FullName
 				if ((Get-FileSha256Hex -Path (Join-Path $backupRoot 'verified-root')) -ne $rootHash) { throw 'Published root hash mismatch.' }
 				$verifiedRoots[$dashboardFile.BlobName] = $rootHash
+				$artifactHashes[$dashboardFile.BlobName] = $rootHash
 			}
 			$Script:DashboardPublicationOutcome = 'DashboardPublished'
 			if ($PublicationRunId) {
@@ -23894,6 +23904,7 @@ function Export-ToBlobStorage {
 						exportGeneration = $Script:CommittedExportGeneration
 						sourceHealth = $PublicationSourceHealth
 						rootSha256 = $verifiedRoots
+						artifactSha256 = $artifactHashes
 					}
 					Write-DashboardPublicationReceipt -Lock $publicationLock -ExistingNames $existingNames -WorkPath $backupRoot -Receipt $receipt
 				}
