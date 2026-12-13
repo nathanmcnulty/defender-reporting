@@ -167,7 +167,14 @@ async function capturePdfHeaderImage(headerDiv) {
             ignoreElements: element => !element.contains(headerDiv)
                 && !headerDiv.contains(element) && !head?.contains(element)
         });
-        return canvas.toDataURL('image/png');
+        try {
+            return canvas.toDataURL('image/png');
+        } finally {
+            // The encoded image stands on its own. Release the temporary bitmap
+            // before the next export or report render uses the same renderer.
+            canvas.width = 0;
+            canvas.height = 0;
+        }
     } finally {
         document.body.removeChild(headerDiv);
     }

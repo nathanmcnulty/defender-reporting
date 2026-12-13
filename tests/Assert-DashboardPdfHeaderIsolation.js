@@ -28,6 +28,18 @@ async function main() {
     body.removeChild = element => { assert.strictEqual(element, header); removes++; element.parent = null; };
     const originalError = new Error('Synthetic capture failure');
     let fail = false;
+    let failEncode = false;
+    const canvas = {
+        width: 2500,
+        height: 500,
+        toDataURL(type) {
+            assert.strictEqual(type, 'image/png');
+            assert.strictEqual(this.width, 2500, 'Keep capture dimensions until after encoding.');
+            assert.strictEqual(this.height, 500);
+            if (failEncode) throw originalError;
+            return 'snapshot-png';
+        }
+    };
     const capture = loadDashboardHarness('module.exports = capturePdfHeaderImage;', {
         document,
         html2canvas: async (target, options) => {
@@ -41,15 +53,24 @@ async function main() {
                 assert.strictEqual(options.ignoreElements(element), true, `Prune unrelated subtree: ${element.name}`);
             }
             if (fail) throw originalError;
-            return { toDataURL: type => { assert.strictEqual(type, 'image/png'); return 'snapshot-png'; } };
+            return canvas;
         }
     });
     assert.strictEqual(await capture(header), 'snapshot-png');
     assert.strictEqual(header.parent, null);
+    assert.strictEqual(canvas.width, 0);
+    assert.strictEqual(canvas.height, 0);
+    canvas.width = 2500;
+    canvas.height = 500;
+    failEncode = true;
+    await assert.rejects(capture(header), error => error === originalError);
+    assert.strictEqual(canvas.width, 0);
+    assert.strictEqual(canvas.height, 0);
+    assert.strictEqual(header.parent, null);
     fail = true;
     await assert.rejects(capture(header), error => error === originalError);
     assert.strictEqual(header.parent, null);
-    assert.strictEqual(removes, 2, 'Detach the temporary header on success and failure.');
+    assert.strictEqual(removes, 3, 'Detach the temporary header on success and failure.');
     assert.strictEqual(main.parent, body, 'Pruning affects the clone only, never the live dashboard.');
     assert.strictEqual(visitedReport.parent, main);
     console.log('PASS PDF header capture preserves ancestors/styles/snapshot content, excludes unrelated report subtrees and retains cleanup/error identity.');
