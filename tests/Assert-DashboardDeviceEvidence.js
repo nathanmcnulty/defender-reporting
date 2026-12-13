@@ -32,7 +32,7 @@ module.exports = async function exercise(report, columnar, eager, deferCards) {
         vulnerabilityData.forEach(materializeRow);
         rawVulns = null; // Already expanded worker/cache rows.
     } else {
-        materializeAggregateRow(vulnerabilityData[0]); // Warm descriptor, cold tooltip.
+        buildRemediationDescriptor(vulnerabilityData[0]); // Warm descriptor, cold tooltip.
     }
     let pathLookups = 0;
     const lookup = getLookupValue;
@@ -69,7 +69,8 @@ module.exports = async function exercise(report, columnar, eager, deferCards) {
         n + Number(Array.isArray(v.DiskPaths)) + Number(Array.isArray(v.RegistryPaths)), 0);
     const operations = {
         calls, pathLookups, arrays: arrays(), expanded: vulnerabilityData.filter(v => v._mat).length,
-        descriptions: vulnerabilityData.filter(v => 'VulnerabilityDescription' in v).length
+        descriptions: vulnerabilityData.filter(v => 'VulnerabilityDescription' in v).length,
+        aggregateRows: vulnerabilityData.filter(v => 'CveBatchUrl' in v).length
     };
     const details = [vulnerabilityData[1], vulnerabilityData[25]];
     const presence = [vulnerabilityData[0], ...details].map(row => hasAnyEvidence([row]));
@@ -94,7 +95,7 @@ async function main() {
         }
         for (const columnar of [false, true]) {
             const lazy = await exercise(report, columnar, false);
-            assert.deepEqual(lazy.operations, { calls: 0, pathLookups: 0, arrays: 0, expanded: 0, descriptions: 0 });
+            assert.deepEqual(lazy.operations, { calls: 0, pathLookups: 0, arrays: 0, expanded: 0, descriptions: 0, aggregateRows: 0 });
             assert.deepEqual(lazy.output, eager.output);
             const output = lazy.output;
             assert.deepEqual(output.first, output.cached);

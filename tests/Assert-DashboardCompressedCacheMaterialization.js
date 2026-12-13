@@ -351,13 +351,16 @@ async function runCompressedCacheHit() {
     await denormalizeWithCaching();
     const row = vulnerabilityData[0];
     const lazyAfterDerived = !row._mat && !('DiskPaths' in row) && !('RegistryPaths' in row) && !('VulnerabilityDescription' in row);
+    const beforeDescriptor = Object.keys(row);
     const descriptor = buildRemediationDescriptor(row);
+    const sameShapeAfterDescriptor = Object.keys(row).join(',') === beforeDescriptor.join(',');
     const lazyAfterDescriptor = !row._mat && !('DiskPaths' in row) && !('RegistryPaths' in row) && !('VulnerabilityDescription' in row);
     materializeRow(row);
 
     return {
         lazyAfterDerived,
         lazyAfterDescriptor,
+        sameShapeAfterDescriptor,
         descriptor,
         inflateCount,
         rawCount: getRawVulnCount(),
@@ -408,6 +411,7 @@ module.exports = { runCompressedCacheHit, runCacheMiss, runLargeCompressed };
     const result = await dashboard.runCompressedCacheHit();
     assert.strictEqual(result.lazyAfterDerived, true, 'Warm derived fields must not allocate detail evidence.');
     assert.strictEqual(result.lazyAfterDescriptor, true, 'Aggregate descriptors must not allocate detail evidence.');
+    assert.strictEqual(result.sameShapeAfterDescriptor, true, 'Reading descriptors must preserve row shape.');
     assert.strictEqual(Object.hasOwn(result.row, '_issueKey'), false, 'New cache rows must not gain an issue scratch slot.');
     assert.strictEqual(result.descriptor.updateUrl, 'https://updates.example/kb/5000001');
     assert.strictEqual(result.inflateCount, 1, 'Expected compressed cache hit to decompress once to restore raw columns.');

@@ -13,6 +13,9 @@ module.exports = {
         filteredData = [];
         renderChart();
         return chartInstance;
+    },
+    leaveReport() {
+        releaseInactiveReportData('active-vulnerabilities');
     }
 };
 `, {
@@ -30,6 +33,10 @@ module.exports = {
     ]) {
         const chart = dashboard.render('2026-01-02', cutoffs[0]);
         chart.data.datasets[0].hidden = true;
+        const completedSeries = chart.data.datasets[0].data;
+        dashboard.leaveReport();
+        assert.strictEqual(dashboard.render('2026-01-02', cutoffs[0]).data.datasets[0].data, completedSeries,
+            'Returning to the same filter should reuse the completed chart series.');
         const updated = dashboard.render('2026-02-02', cutoffs[1]);
         assert.strictEqual(updated, chart, 'Chart instance must be reused.');
         assert.strictEqual(updated.data.datasets[0].hidden, true, 'User dataset visibility must survive reuse.');

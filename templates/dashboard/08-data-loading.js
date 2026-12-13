@@ -610,25 +610,43 @@ async function denormalizeAllVulns(options = {}) {
     logDebug('Denormalization complete in', elapsed, 'ms');
 }
 
-// Resolve descriptor fields without expanding per-row evidence.
-function materializeAggregateRow(v) {
+// Reports read common advisory metadata without expanding every finding.
+function getAggregateRemediationFields(v) {
     if (v._aggregateMat || v._mat || !rawVulns || !lookups || v._index == null) return v;
-    const rec = getRawVulnRecord(v._index);
-    if (!rec) return v;
-    const device = getLookupRecord(lookups.devices, rec[0]);
-    const cve = getLookupRecord(lookups.cves, rec[1]);
-    const software = getLookupRecord(lookups.software, rec[2]);
+    const index = v._index;
+    const record = Array.isArray(rawVulns) ? rawVulns[index] : null;
+    if (!record && !isColumnarRawVulnData(rawVulns)) return v;
+    const device = getLookupRecord(lookups.devices, record ? record[0] : rawVulns.d[index]);
+    const cve = getLookupRecord(lookups.cves, record ? record[1] : rawVulns.c[index]);
+    const software = getLookupRecord(lookups.software, record ? record[2] : rawVulns.s[index]);
     if (!device || !cve || !software) return v;
-    const updateObj = getLookupValue(lookups.updates, rec[7]);
-    v.CveBatchUrl = cve.u;
-    v.CveBatchTitle = getLookupValue(lookups.batchTitles, cve.bt);
-    v.RecommendedSecurityUpdateId = updateObj ? (updateObj.id || null) : null;
-    v.RecommendedSecurityUpdateUrl = updateObj ? (updateObj.url || null) : null;
-    v.OSVersion = device.ov;
-    v.SecurityUpdateAvailable = rec[6] === 1;
-    v.RecommendationReference = software.r;
-    v._aggregateMat = true;
+    const updateObj = getLookupValue(lookups.updates, record ? record[7] : rawVulns.u[index]);
+    return {
+        CveBatchUrl: cve.u,
+        CveBatchTitle: getLookupValue(lookups.batchTitles, cve.bt),
+        RecommendedSecurityUpdateId: updateObj ? (updateObj.id || null) : null,
+        RecommendedSecurityUpdateUrl: updateObj ? (updateObj.url || null) : null,
+        OSVersion: device.ov,
+        SecurityUpdateAvailable: (record ? record[6] : rawVulns.ua[index]) === 1,
+        RecommendationReference: software.r
+    };
+}
+
+// Derived-field refresh for expanded worker/cache rows preserves their shape.
+function materializeAggregateRow(v) {
+    const fields = getAggregateRemediationFields(v);
+    if (fields !== v) {
+        Object.assign(v, fields);
+        v._aggregateMat = true;
+    }
     return v;
+}
+
+function getReportOsVersion(v) {
+    if (v._aggregateMat || v._mat || !rawVulns || !lookups || v._index == null) return v.OSVersion;
+    const deviceIndex = Array.isArray(rawVulns) ? rawVulns[v._index]?.[0] : rawVulns.d?.[v._index];
+    const device = getLookupRecord(lookups.devices, deviceIndex);
+    return device ? device.ov : v.OSVersion;
 }
 
 // Card tooltips need CVE metadata once per bucket. Expanded worker/cache

@@ -50,8 +50,6 @@ function releaseInactiveReportData(reportId) {
     switch (reportId) {
         case 'active-vulnerabilities':
             cache.remediationTableData = null;
-            chartDataCache = null;
-            chartDataCacheKey = null;
             remediationAllData = [];
             renderRemediationTablePage();
             break;

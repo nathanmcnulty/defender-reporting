@@ -142,7 +142,7 @@ function renderDevicesByRemediationTable() {
                 const cve = getDeferredCardCve(v);
                 remediationByKey[key].cveDetails.set(v.CveId, {
                     cveId: v.CveId,
-                    cveBatchUrl: v.CveBatchUrl,
+                    cveBatchUrl: cve ? cve.u : v.CveBatchUrl,
                     publishedDate: v.PublishedDate,
                     description: cve ? (cve.desc || null) : v.VulnerabilityDescription,
                     affectedSoftware: cve ? cve._affSw : v.AffectedSoftware,
