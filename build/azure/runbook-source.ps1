@@ -188,9 +188,6 @@ $Script:PipelineRunId = [guid]::NewGuid().ToString('N')
 $Script:DashboardPublicationOutcome = 'NotAttempted'
 $Script:CommittedExportGeneration = $null
 $Script:PipelineStartedOnUtc = [datetime]::UtcNow
-$Script:PipelineFunctionRuntimeSha256 = if ($Script:PipelineExecutionHost -eq 'FunctionApp' -and $PSCommandPath) {
-    (Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash.ToLowerInvariant()
-}
 $Script:PipelineArchitectureVersion = 'monolithic-v1'
 $Script:PipelineArchitectureTrack = 'stage0-observability'
 $Script:PipelineCurrentStage = 'Initializing'
@@ -199,6 +196,9 @@ $Script:PipelineCurrentStageEnteredOnUtc = $Script:PipelineStartedOnUtc
 $Script:PipelineNormalizedPayloadCacheHit = $null
 $Script:PipelineExecutionHostDescriptor = Resolve-PipelineExecutionHostDescriptor
 $Script:PipelineExecutionHost = [string]$Script:PipelineExecutionHostDescriptor.Name
+$Script:PipelineFunctionRuntimeSha256 = if ($Script:PipelineExecutionHost -eq 'FunctionApp' -and $PSCommandPath) {
+    (Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash.ToLowerInvariant()
+}
 $Script:PipelineMemorySamples = [System.Collections.Generic.List[object]]::new()
 $Script:PipelinePeakWorkingSetMb = 0.0
 $Script:PipelinePeakWorkingSetStage = $null

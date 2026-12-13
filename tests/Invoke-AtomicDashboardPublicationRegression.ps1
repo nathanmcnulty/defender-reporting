@@ -41,6 +41,13 @@ if ($LASTEXITCODE -ne 0) { throw 'The configured jq executable could not run.' }
 $parseErrors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($RunbookSourcePath, [ref]$null, [ref]$parseErrors)
 if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
+$hostSetup = @($ast.EndBlock.Statements | Where-Object {
+    $_ -is [Management.Automation.Language.AssignmentStatementAst] -and
+    $_.Left.Extent.Text -in '$Script:PipelineExecutionHostDescriptor', '$Script:PipelineExecutionHost', '$Script:PipelineFunctionRuntimeSha256'
+})
+if ($hostSetup.Count -ne 3 -or $hostSetup[-1].Left.Extent.Text -cne '$Script:PipelineFunctionRuntimeSha256') {
+    throw 'Runtime hashing must follow pipeline host detection on a fresh worker.'
+}
 foreach ($name in @('Export-ToBlobStorage', 'Register-DashboardPublicationAttempt', 'Write-DashboardPublicationReceipt', 'Get-DashboardBlobContentType', 'Compress-GzipFile',
     'Write-PipelineExecutionStatus', 'Get-BlobErrorStatusCode', 'Get-PipelineMemorySnapshot', 'Add-PipelineMemorySample', 'Get-PipelineMemorySummary', 'Resolve-PipelineExecutionHostDescriptor')) {
     $definition = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $true)
