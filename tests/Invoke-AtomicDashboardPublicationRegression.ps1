@@ -42,7 +42,7 @@ $parseErrors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($RunbookSourcePath, [ref]$null, [ref]$parseErrors)
 if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
 foreach ($name in @('Export-ToBlobStorage', 'Register-DashboardPublicationAttempt', 'Write-DashboardPublicationReceipt', 'Get-DashboardBlobContentType', 'Compress-GzipFile',
-    'Write-PipelineExecutionStatus', 'Get-PipelineMemorySnapshot', 'Add-PipelineMemorySample', 'Get-PipelineMemorySummary', 'Resolve-PipelineExecutionHostDescriptor')) {
+    'Write-PipelineExecutionStatus', 'Get-BlobErrorStatusCode', 'Get-PipelineMemorySnapshot', 'Add-PipelineMemorySample', 'Get-PipelineMemorySummary', 'Resolve-PipelineExecutionHostDescriptor')) {
     $definition = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $true)
     . ([scriptblock]::Create($definition.Extent.Text))
 }
@@ -79,7 +79,7 @@ $Script:HostedDashboardBlobName = 'VulnerabilityDashboard.Hosted.html'
 $Script:DashboardTrackedBlobNames = @($Script:DashboardBlobName, $Script:HostedDashboardBlobName)
 $Script:DashboardTrackedAssetDirectories = @('VulnerabilityDashboard.assets', 'VulnerabilityDashboard.Hosted.assets')
 & {
-    foreach ($name in 'Get-BlobHeader', 'Get-BlobErrorStatusCode', 'Invoke-DashboardPublicationLease', 'Remove-Blob') {
+    foreach ($name in 'Get-BlobHeader', 'Get-PipelineStatusSnapshot', 'Set-BlobContent', 'Invoke-DashboardPublicationLease', 'Remove-Blob') {
         $definition = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $true)
         . ([scriptblock]::Create($definition.Extent.Text))
     }
@@ -87,13 +87,19 @@ $Script:DashboardTrackedAssetDirectories = @('VulnerabilityDashboard.assets', 'V
     $requests = [System.Collections.Generic.List[object]]::new()
     function Invoke-PublicationWebRequestMock {
         [CmdletBinding()]
-        param($Uri, $Headers, $Method, $ConnectionTimeoutSeconds, $OperationTimeoutSeconds)
+        param($Uri, $Headers, $Method, $ConnectionTimeoutSeconds, $OperationTimeoutSeconds, $InFile, $ContentType)
         if ($ConnectionTimeoutSeconds -ne 10 -or $OperationTimeoutSeconds -ne 10) {
             throw 'Publication cleanup HTTP timeout budget changed.'
         }
         $requests.Add(@{ Uri = $Uri; Method = $Method; Headers = $Headers })
         if ($Uri -like '*/missing') { throw '404 Not Found' }
         if ($Uri -like '*/stale-generation') { throw [TimeoutException]::new('Connection timed out') }
+        if ($Uri -like '*/fixture-status.json') {
+            if ($Method -eq 'Get') {
+                return @{ Headers = @{ ETag = 'previous'; 'x-ms-meta-sha256' = 'hash' }; Content = '{"status":"running"}' }
+            }
+            if (-not $InFile -or $ContentType -ne 'application/json') { throw 'Status PUT lost its request body or media type.' }
+        }
     }
     Set-Alias -Name Invoke-WebRequest -Value Invoke-PublicationWebRequestMock -Scope Local
     Invoke-DashboardPublicationLease -AccountName fixture -StorageToken fixture -BlobName root -LeaseId fixture-lease -Action renew
@@ -108,6 +114,14 @@ $Script:DashboardTrackedAssetDirectories = @('VulnerabilityDashboard.assets', 'V
         $requests[0].Headers['x-ms-lease-id'] -ne 'fixture-lease' -or $requests[1].Headers['x-ms-lease-id'] -ne 'fixture-lease' -or
         $requests[2].Method -ne 'Delete' -or $requests[3].Method -ne 'Delete') {
         throw 'Publication cleanup must use bounded, owned lease requests and one delete attempt per blob.'
+    }
+    $Script:PipelineStatusBlobName = 'fixture-status.json'
+    $status = Get-PipelineStatusSnapshot -AccountName fixture -StorageToken fixture
+    if ($status.ETag -ne 'previous' -or $status.Sha256 -ne 'hash') { throw 'Status snapshot lost metadata.' }
+    Set-BlobContent -AccountName fixture -Container dashboards -BlobName $Script:PipelineStatusBlobName -SourcePath $PSCommandPath -StorageToken fixture -ContentType 'application/json' -BoundedStatusRequest -Conditions @{ 'If-Match' = 'previous' }
+    if ($requests.Count -ne 6 -or $requests[4].Method -ne 'Get' -or $requests[5].Method -ne 'Put' -or
+        $requests[5].Headers['If-Match'] -ne 'previous' -or -not $requests[5].Headers['x-ms-meta-sha256']) {
+        throw 'Status transport must remain bounded and preserve the ETag and content hash.'
     }
 }
 $script:Blobs = @{}
@@ -161,6 +175,7 @@ function Publish-ExportGeneration {
 }
 $script:ActiveExportGeneration = 'a' * 32
 $script:FailReceipt = $false
+$script:StatusTransportFailure = ''
 function Get-ExportPublicationSnapshot {
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', '', Justification = 'Publication pointer mock.')]
     param([string]$AccountName, [string]$StorageToken)
@@ -173,6 +188,7 @@ function Get-PipelineStatusSnapshot {
     if (-not $bytes) { return @{ ETag = $null; Status = $null } }
     return @{
         ETag = Get-BlobHash $bytes
+        Sha256 = Get-BlobHash $bytes
         Status = [Text.Encoding]::UTF8.GetString($bytes) | ConvertFrom-Json -AsHashtable -DateKind String
     }
 }
@@ -194,7 +210,7 @@ function Get-BlobContent {
 function Set-BlobContent {
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'In-memory regression mock.')]
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', '', Justification = 'Scoped mock uses the production Blob signature.')]
-    param($AccountName, $Container, $BlobName, $SourcePath, $StorageToken, $ContentType, $AccessTier, $Conditions = @{})
+    param($AccountName, $Container, $BlobName, $SourcePath, $StorageToken, $ContentType, $AccessTier, $Conditions = @{}, [switch]$BoundedStatusRequest)
     if ($Container -ne 'dashboards') { return }
     if ($Conditions['If-None-Match'] -eq '*' -and $script:Blobs.ContainsKey($BlobName)) { throw '412 immutable blob exists' }
     if ($BlobName -like '_publication/dashboard.*.json' -and $Conditions.ContainsKey('If-Match') -and
@@ -207,7 +223,9 @@ function Set-BlobContent {
     }
     $script:Uploads.Add($BlobName)
     if ($script:Uploads.Count -eq $script:FailUpload) { throw 'Injected upload failure.' }
+    if ($BoundedStatusRequest -and $script:StatusTransportFailure -eq 'before') { throw [TimeoutException]::new('Injected status timeout before commit') }
     $script:Blobs[$BlobName] = [System.IO.File]::ReadAllBytes($SourcePath)
+    if ($BoundedStatusRequest -and $script:StatusTransportFailure -eq 'after') { throw [TimeoutException]::new('Injected status timeout after commit') }
     if ($script:CommitThenFail -and $BlobName -in $Script:DashboardTrackedBlobNames) { $script:RestoreFails = $true; throw 'Injected response loss after root commit' }
 }
 function Remove-Blob {
@@ -738,7 +756,13 @@ try {
             Assert-True ($status.version -eq 2 -and $status.runId -ceq $Script:PipelineRunId -and $status.automationJobId -ceq 'runtime-id') 'Latest status identity changed.'
             Assert-True ($status.exportGeneration -ceq ('a' * 32) -and $status.publicationOutcome -ceq $Script:DashboardPublicationOutcome) 'Terminal status lost a committed generation or dashboard outcome.'
         }
+        $script:StatusTransportFailure = 'after'
+        Assert-True (Write-PipelineExecutionStatus -AccountName fixture -StorageToken fixture -Status succeeded) 'A lost response hid verified committed status.'
         $newerStatus = Get-BlobHash $script:Blobs[$Script:PipelineStatusBlobName]
+        $script:StatusTransportFailure = 'before'
+        Assert-True (-not (Write-PipelineExecutionStatus -AccountName fixture -StorageToken fixture -Status failed)) 'An uncommitted status timeout was accepted.'
+        Assert-True ((Get-BlobHash $script:Blobs[$Script:PipelineStatusBlobName]) -ceq $newerStatus) 'Uncommitted status timeout altered prior status.'
+        $script:StatusTransportFailure = ''
         $Script:PipelineStartedOnUtc = $Script:PipelineStartedOnUtc.AddMinutes(-1)
         Assert-True (Write-PipelineExecutionStatus -AccountName fixture -StorageToken fixture -Status 'failed') 'Superseded status was not handled.'
         Assert-True ((Get-BlobHash $script:Blobs[$Script:PipelineStatusBlobName]) -ceq $newerStatus) 'Older status replaced the latest run.'

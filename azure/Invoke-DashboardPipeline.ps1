@@ -22741,7 +22741,7 @@ function Get-PipelineStatusSnapshot {
 
 	$name = $Script:PipelineStatusBlobName
 	try {
-		$response = Invoke-WebRequestWithRetry -Uri "https://$AccountName.blob.core.windows.net/$($Script:BlobContainers.Dashboards)/$name" -Method Get -Headers (Get-BlobHeader -StorageToken $StorageToken)
+		$response = Invoke-WebRequest -Uri "https://$AccountName.blob.core.windows.net/$($Script:BlobContainers.Dashboards)/$name" -Method Get -Headers (Get-BlobHeader -StorageToken $StorageToken) -ConnectionTimeoutSeconds 10 -OperationTimeoutSeconds 10 -ErrorAction Stop
 	}
 	catch {
 		if ((Get-BlobErrorStatusCode -ErrorRecord $_) -eq 404) { return @{ ETag = $null; Status = $null } }
@@ -22751,6 +22751,7 @@ function Get-PipelineStatusSnapshot {
 	if (-not $etag) { throw 'Pipeline status returned no ETag.' }
 	return @{
 		ETag = $etag
+		Sha256 = [string]($response.Headers['x-ms-meta-sha256'] | Select-Object -First 1)
 		Status = $response.Content | ConvertFrom-Json -AsHashtable -DateKind String
 	}
 }
@@ -22784,6 +22785,8 @@ function Write-PipelineExecutionStatus {
 	}
 
 	$statusFilePath = Join-Path ([System.IO.Path]::GetTempPath()) ("pipeline-status-{0}.json" -f $Script:PipelineRunId)
+	$terminal = $Status -ne 'running'
+	$operation = 'prepare status'
 
 	try {
 		$memorySnapshot = Add-PipelineMemorySample -Sample (Get-PipelineMemorySnapshot -Label ("status:" + $Stage))
@@ -22811,6 +22814,11 @@ function Write-PipelineExecutionStatus {
 			memoryTimelineTail = @($Script:PipelineMemorySamples)
 		}
 
+		$functionAppName = [Environment]::GetEnvironmentVariable('WEBSITE_SITE_NAME')
+		if ($Script:PipelineExecutionHost -eq 'FunctionApp' -and $functionAppName -match '^[a-z0-9-]{2,60}$') {
+			$statusDocument.functionAppName = $functionAppName
+		}
+
 		if ($Status -ne 'running') {
 			$statusDocument.exportGeneration = $Script:CommittedExportGeneration
 			$statusDocument.publicationOutcome = $Script:DashboardPublicationOutcome
@@ -22835,6 +22843,8 @@ function Write-PipelineExecutionStatus {
 
 		$statusDocument | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $statusFilePath -Encoding utf8
 		for ($attempt = 0; $attempt -lt 3; $attempt++) {
+			$operation = 'read current status'
+			if ($terminal) { Write-Host "  [status:$Status] $operation (attempt $($attempt + 1))" }
 			$snapshot = Get-PipelineStatusSnapshot -AccountName $AccountName -StorageToken $StorageToken
 			$conditions = @{ 'If-None-Match' = '*' }
 			if ($snapshot.ETag) {
@@ -22849,17 +22859,33 @@ function Write-PipelineExecutionStatus {
 				$conditions = @{ 'If-Match' = $snapshot.ETag }
 			}
 			try {
-				Set-BlobContent -AccountName $AccountName -Container $Script:BlobContainers.Dashboards -BlobName $Script:PipelineStatusBlobName -SourcePath $statusFilePath -StorageToken $StorageToken -ContentType 'application/json' -AccessTier $Script:BlobAccessTiers.Dashboards -Conditions $conditions
+				$operation = 'write status'
+				if ($terminal) { Write-Host "  [status:$Status] $operation" }
+				Set-BlobContent -AccountName $AccountName -Container $Script:BlobContainers.Dashboards -BlobName $Script:PipelineStatusBlobName -SourcePath $statusFilePath -StorageToken $StorageToken -ContentType 'application/json' -AccessTier $Script:BlobAccessTiers.Dashboards -Conditions $conditions -BoundedStatusRequest
+				if ($terminal) { Write-Host "  [status:$Status] write acknowledged" }
 				return $true
 			}
 			catch {
-				if ((Get-BlobErrorStatusCode -ErrorRecord $_) -ne 412) { throw }
+				$writeError = $_
+				$code = Get-BlobErrorStatusCode -ErrorRecord $writeError
+				if ($code -eq 412) { continue }
+				if (-not $code -or $code -in 408,500,502,503,504) {
+					# An interrupted PUT may have committed before losing the response.
+					$operation = 'verify status after write failure'
+					if ($terminal) { Write-Host "  [status:$Status] $operation" }
+					$observed = Get-PipelineStatusSnapshot -AccountName $AccountName -StorageToken $StorageToken
+					if ($observed['Sha256'] -ceq (Get-FileSha256Hex -Path $statusFilePath)) { return $true }
+				}
+				throw $writeError
 			}
 		}
 		return $false
 	}
 	catch {
-		Write-Verbose ("Pipeline status write failed: {0}" -f $_.Exception.Message)
+		if ($terminal) {
+			Write-Warning ("Terminal pipeline status could not {0} ({1}). Inspect the publication receipt for committed roots." -f $operation, $_.Exception.GetType().Name)
+		}
+		else { Write-Verbose ("Pipeline status write failed: {0}" -f $_.Exception.Message) }
 		return $false
 	}
 	finally {
@@ -23226,7 +23252,9 @@ function Set-BlobContent {
 		[ValidateSet('Hot', 'Cool', 'Cold', 'Archive')]
 		[string]$AccessTier,
 
-		[hashtable]$Conditions = @{}
+		[hashtable]$Conditions = @{},
+
+		[switch]$BoundedStatusRequest
 	)
 
 	$baseUrl = "https://$AccountName.blob.core.windows.net"
@@ -23239,7 +23267,12 @@ function Set-BlobContent {
 	}
 	foreach ($name in $Conditions.Keys) { $headers[$name] = $Conditions[$name] }
 
-	Invoke-WebRequestWithRetry -Uri $uri -Method Put -Headers $headers -InFile $SourcePath -ContentType $ContentType | Out-Null
+	if ($BoundedStatusRequest) {
+		Invoke-WebRequest -Uri $uri -Method Put -Headers $headers -InFile $SourcePath -ContentType $ContentType -ConnectionTimeoutSeconds 10 -OperationTimeoutSeconds 10 -ErrorAction Stop | Out-Null
+	}
+	else {
+		Invoke-WebRequestWithRetry -Uri $uri -Method Put -Headers $headers -InFile $SourcePath -ContentType $ContentType | Out-Null
+	}
 }
 
 function Get-DashboardBlobContentType {
