@@ -10,6 +10,8 @@ az login
 
 The updater identifies the reporting runbook and Function registration, lists the detected schedule or timer state, and names the template storage accounts. Check the list before confirming. If both Automation and Functions are present and eligible, the plan includes both. Use `-PublisherName` for a subset. Publishers sharing the same template store must be updated together. Review any publishers that run from a different resource group against the same templates before confirming.
 
+For Function updates, the confirmation plan shows the registered timer expression or app-setting reference. The updater carries that app’s schedule and timer monitor options into its candidate ZIP, and stops before deploying if the active package conflicts with discovery or enables startup invocations.
+
 The ZIP carries its release tag for the update receipt. Discovery uses the existing Azure configuration, so older deployments need no tags. The update publishes the runbook, deploys the Flex Function ZIP, and replaces the existing reporting templates as applicable. Schedules, identities, app settings, exports, dashboard files, and the serving app are outside the update. A Function deployment can restart the app. The updater does not trigger a refresh.
 
 The packaged release requires PowerShell 7.6 on the selected compute. If an Automation runbook uses an older runtime, prepare a PowerShell 7.6 runtime environment with Az.Accounts, associate the reporting runbook with it during maintenance, and rerun discovery.
