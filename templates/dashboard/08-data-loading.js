@@ -307,6 +307,15 @@ const sharedVulnerabilityRowFields = {
     get NvdRequiredAction() { return this._cveLookup.nact || null; },
     get NvdWeaknesses() { return this._cveLookup._nvdWeaknesses; }
 };
+const sharedVulnerabilityFieldNames = Object.keys(sharedVulnerabilityRowFields);
+
+// Object spread and structured cloning only copy own fields.
+function getPlainVulnerabilityRow(row) {
+    if (Object.getPrototypeOf(row) !== sharedVulnerabilityRowFields) return row;
+    const { _deviceLookup, _cveLookup, ...plain } = row;
+    for (const field of sharedVulnerabilityFieldNames) plain[field] = row[field];
+    return plain;
+}
 
 /**
  * Denormalize all vulnerability records (main-thread fallback)
@@ -621,12 +630,8 @@ async function denormalizeAllVulns(options = {}) {
     vulnerabilityData.length = rowCount;
     if (shareLookupFields && rowCount < MAX_IDB_CACHE_ROWS) {
         // Invalid references can bring an initially large payload below the cache cutoff.
-        const sharedFields = Object.keys(sharedVulnerabilityRowFields);
         for (let i = 0; i < rowCount; i++) {
-            const row = vulnerabilityData[i];
-            const { _deviceLookup, _cveLookup, ...expanded } = row;
-            for (const field of sharedFields) expanded[field] = row[field];
-            vulnerabilityData[i] = expanded;
+            vulnerabilityData[i] = getPlainVulnerabilityRow(vulnerabilityData[i]);
         }
     }
 

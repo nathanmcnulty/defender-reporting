@@ -217,9 +217,11 @@ function groupDevicesByCveSignature(details) {
         const existingRecency = getMostRecentYmdDate([existingLastSeen, getRowLatestActivityDate(existing)]);
         const candidateRecency = getMostRecentYmdDate([candidateLastSeen, getRowLatestActivityDate(candidate)]);
         const useCandidateMetadata = Boolean(candidateRecency && (!existingRecency || candidateRecency >= existingRecency));
+        const existingFields = getPlainVulnerabilityRow(existing);
+        const candidateFields = getPlainVulnerabilityRow(candidate);
         const merged = useCandidateMetadata
-            ? { ...existing, ...candidate }
-            : { ...candidate, ...existing };
+            ? { ...existingFields, ...candidateFields }
+            : { ...candidateFields, ...existingFields };
 
         const earliestFirstSeen = getEarliestYmdDate([existingFirstSeen, candidateFirstSeen]);
         const latestLastSeen = getMostRecentYmdDate([existingLastSeen, candidateLastSeen]);

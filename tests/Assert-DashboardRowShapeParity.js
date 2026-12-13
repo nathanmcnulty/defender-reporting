@@ -50,6 +50,7 @@ module.exports = {
     createEmptyFilterState,
     denormalizeAllVulns,
     getRows: () => vulnerabilityData,
+    groupDevicesByCveSignature,
     cacheThreshold: MAX_IDB_CACHE_ROWS,
     getYieldCalls: () => yieldCalls,
     getMetrics: () => dashboardMetrics,
@@ -118,8 +119,10 @@ async function assertSharedLookupRowParity() {
     const vendors = ['Vendor'];
     const valid = [0, 0, 0, 0, 0, 2, 1, 0, [], [], -1];
     const invalid = [0, 1, 0, 0, 0, 2, 1, 0, [], [], -1];
+    const laterObservation = [0, 0, 0, 0, 1, 2, 1, 0, [], [], -1];
+    const observations = [valid, laterObservation, laterObservation];
     const cacheThreshold = dashboard.cacheThreshold;
-    dashboard.setIdentityFixture(software, cves, ['1'], vendors, [valid]);
+    dashboard.setIdentityFixture(software, cves, ['1'], vendors, observations);
     await dashboard.denormalizeAllVulns();
     const plain = dashboard.getRows()[0];
     const plainKeys = Object.keys(plain);
@@ -128,8 +131,12 @@ async function assertSharedLookupRowParity() {
     dashboard.materializeRow(plain);
     const detailKeys = Object.keys(plain);
     const plainDetails = readFields(plain, detailKeys);
+    const plainGroup = canonical(dashboard.groupDevicesByCveSignature(dashboard.getRows()));
+    assert.equal(plainGroup[0].vulns[0]._observationWindowCount, 3);
+    assert.equal(plainGroup[0].vulns[0].CveId, cves[0].id);
 
-    const records = new Array(cacheThreshold).fill(valid);
+    const records = new Array(cacheThreshold).fill(laterObservation);
+    records[0] = valid;
     dashboard.setIdentityFixture(software, cves, ['1'], vendors, records);
     await dashboard.denormalizeAllVulns();
     const compact = dashboard.getRows()[0];
@@ -140,6 +147,8 @@ async function assertSharedLookupRowParity() {
     assert.deepStrictEqual(readFields(compact, plainKeys), plainFields);
     dashboard.materializeRow(compact);
     assert.deepStrictEqual(readFields(compact, detailKeys), plainDetails);
+    assert.deepStrictEqual(canonical(dashboard.groupDevicesByCveSignature(dashboard.getRows().slice(0, 3))), plainGroup,
+        'Merging compact modal observations must preserve the full plain-row metadata and dates.');
 
     records.fill(invalid, 1);
     await dashboard.denormalizeAllVulns();
