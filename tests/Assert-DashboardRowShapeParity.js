@@ -50,6 +50,8 @@ module.exports = {
     createEmptyFilterState,
     denormalizeAllVulns,
     getRows: () => vulnerabilityData,
+    groupDevicesByCveSignature,
+    cacheThreshold: MAX_IDB_CACHE_ROWS,
     getYieldCalls: () => yieldCalls,
     getMetrics: () => dashboardMetrics,
     matchesFilterStateNonDate,
@@ -107,6 +109,55 @@ function canonical(value) {
  if (value && typeof value==='object') return Object.fromEntries(Object.keys(value).filter(k=>k!=='_issueKey').sort().map(k=>[k,canonical(value[k])]));
  return value;
 }
+async function assertSharedLookupRowParity() {
+    const cves = [{
+        id: 'CVE-2026-shared', sc: 7.5, sv: 0, ex: -1, u: 'https://example.com/shared', bt: -1,
+        pd: '2026-01-02', ep: 0, ea: false, nbs: 8.5, nsv: 'high', nvec: 'vector', nw: ['CWE-20'],
+        nlm: '2026-02-01', nkev: '2026-03-01', ndu: '2026-04-01', nact: 'Action', desc: 'Description', as: []
+    }];
+    const software = [{ v: 0, n: 'Product' }];
+    const vendors = ['Vendor'];
+    const valid = [0, 0, 0, 0, 0, 2, 1, 0, [], [], -1];
+    const invalid = [0, 1, 0, 0, 0, 2, 1, 0, [], [], -1];
+    const laterObservation = [0, 0, 0, 0, 1, 2, 1, 0, [], [], -1];
+    const observations = [valid, laterObservation, laterObservation];
+    const cacheThreshold = dashboard.cacheThreshold;
+    dashboard.setIdentityFixture(software, cves, ['1'], vendors, observations);
+    await dashboard.denormalizeAllVulns();
+    const plain = dashboard.getRows()[0];
+    const plainKeys = Object.keys(plain);
+    const readFields = (row, fields) => canonical(Object.fromEntries(fields.map(key => [key, row[key]])));
+    const plainFields = readFields(plain, plainKeys);
+    dashboard.materializeRow(plain);
+    const detailKeys = Object.keys(plain);
+    const plainDetails = readFields(plain, detailKeys);
+    const plainGroup = canonical(dashboard.groupDevicesByCveSignature(dashboard.getRows()));
+    assert.equal(plainGroup[0].vulns[0]._observationWindowCount, 3);
+    assert.equal(plainGroup[0].vulns[0].CveId, cves[0].id);
+
+    const records = new Array(cacheThreshold).fill(laterObservation);
+    records[0] = valid;
+    dashboard.setIdentityFixture(software, cves, ['1'], vendors, records);
+    await dashboard.denormalizeAllVulns();
+    const compact = dashboard.getRows()[0];
+    assert.equal(dashboard.getRows().length, cacheThreshold);
+    assert(!Object.hasOwn(compact, 'CveId') && !Object.hasOwn(compact, 'DeviceId'), 'Large rows share repeated lookup fields.');
+    assert.strictEqual(compact._cveLookup, dashboard.getRows()[1]._cveLookup);
+    assert.strictEqual(compact._deviceLookup, dashboard.getRows()[1]._deviceLookup);
+    assert.deepStrictEqual(readFields(compact, plainKeys), plainFields);
+    dashboard.materializeRow(compact);
+    assert.deepStrictEqual(readFields(compact, detailKeys), plainDetails);
+    assert.deepStrictEqual(canonical(dashboard.groupDevicesByCveSignature(dashboard.getRows().slice(0, 3))), plainGroup,
+        'Merging compact modal observations must preserve the full plain-row metadata and dates.');
+
+    records.fill(invalid, 1);
+    await dashboard.denormalizeAllVulns();
+    const cacheable = dashboard.getRows();
+    assert.equal(cacheable.length, 1);
+    assert.deepStrictEqual(canonical(structuredClone(cacheable[0])), plainFields,
+        'Valid rows below the cache cutoff keep every field after structured cloning.');
+}
+
 async function main(){
     const record = (cve, software, version, first) => [0, cve, software, version, first, 2, 1, 0, [], [], -1];
     const cve = id => ({ id, sc: 7.5, sv: 0, ex: -1, bt: -1 });
@@ -141,6 +192,7 @@ for(const fixture of cases){
  captured[fixture.name]=stages;
 }
 assert.deepStrictEqual(captured,golden,'All row fields must match pinned77d672b baseline; only _issueKey is excluded.');
-console.log('Dashboard row shape full-field baseline parity passed.');
+await assertSharedLookupRowParity();
+console.log('Dashboard legacy and shared lookup row shape parity passed.');
 }
 main().catch(e=>{console.error(e);process.exitCode=1;});

@@ -277,11 +277,52 @@ async function maybeYieldDuringDenormalization(state, processedRows, totalRows) 
     await new Promise(resolve => window.setTimeout(resolve, 0));
 }
 
+// Large main-thread loads share immutable device and CVE lookup fields.
+// Cache-eligible rows keep their expanded own fields for structured cloning.
+const sharedVulnerabilityRowFields = {
+    get DeviceId() { return this._deviceLookup.id; },
+    get DeviceName() { return this._deviceLookup.n; },
+    get RbacGroupName() { return this._deviceLookup._rbacGroupName; },
+    get OSPlatform() { return this._deviceLookup._osPlatform; },
+    get MachineTags() { return this._deviceLookup._tagNames; },
+    get MachineInfo() { return this._deviceLookup.m || null; },
+    get _machineLastSeenDate() { return this._deviceLookup._mlsFmt; },
+    get _deviceFilterKey() { return this._deviceLookup._deviceFilterKey; },
+    get _deviceSearchText() { return this._deviceLookup._deviceSearchText; },
+    get _normalizedGroup() { return this._deviceLookup._normalizedGroup; },
+    get _tagValues() { return this._deviceLookup._tagValues; },
+    get CveId() { return this._cveLookup.id; },
+    get CvssScore() { return this._cveLookup.sc; },
+    get VulnerabilitySeverityLevel() { return this._cveLookup._severity; },
+    get ExploitabilityLevel() { return this._cveLookup._exploitability; },
+    get PublishedDate() { return this._cveLookup._pdFmt; },
+    get EpssScore() { return this._cveLookup.ep ?? null; },
+    get IsExploitAvailable() { return this._cveLookup._isExploitAvailable; },
+    get NvdLastModifiedDate() { return this._cveLookup._nvdLastModifiedFmt; },
+    get NvdBaseScore() { return this._cveLookup.nbs ?? null; },
+    get NvdBaseSeverity() { return this._cveLookup.nsv || null; },
+    get NvdVector() { return this._cveLookup.nvec || null; },
+    get NvdKevDate() { return this._cveLookup._nvdKevFmt; },
+    get NvdActionDue() { return this._cveLookup._nvdActionDueFmt; },
+    get NvdRequiredAction() { return this._cveLookup.nact || null; },
+    get NvdWeaknesses() { return this._cveLookup._nvdWeaknesses; }
+};
+const sharedVulnerabilityFieldNames = Object.keys(sharedVulnerabilityRowFields);
+
+// Object spread and structured cloning only copy own fields.
+function getPlainVulnerabilityRow(row) {
+    if (Object.getPrototypeOf(row) !== sharedVulnerabilityRowFields) return row;
+    const { _deviceLookup, _cveLookup, ...plain } = row;
+    for (const field of sharedVulnerabilityFieldNames) plain[field] = row[field];
+    return plain;
+}
+
 /**
  * Denormalize all vulnerability records (main-thread fallback)
  */
 async function denormalizeAllVulns(options = {}) {
     const rawCount = getRawVulnCount();
+    const shareLookupFields = rawCount >= MAX_IDB_CACHE_ROWS;
     logDebug('Denormalizing', rawCount, 'records (main thread)...');
     const startTime = performance.now();
     const yieldState = createDenormalizeYieldState(rawCount, options);
@@ -381,6 +422,9 @@ async function denormalizeAllVulns(options = {}) {
         const gVal = (dev.g >= 0 && dev.g < lkGroups.length) ? lkGroups[dev.g] : null;
         dev._rbacGroupName = (gVal && String(gVal).trim() !== '') ? gVal : '(none)';
         dev._normalizedGroup = normalizeGroupName(dev._rbacGroupName);
+        if (shareLookupFields) {
+            dev._osPlatform = dev.o >= 0 && dev.o < lkPlatforms.length ? lkPlatforms[dev.o] : null;
+        }
     }
 
     // Pre-compute per-CVE values (~30K items)
@@ -396,6 +440,10 @@ async function denormalizeAllVulns(options = {}) {
         const nvdActionDue = cve.ndu ? formatDateYMD(cve.ndu) : '-';
         cve._nvdActionDueFmt = nvdActionDue === '-' ? null : nvdActionDue;
         cve._nvdWeaknesses = cve.nw && cve.nw.length > 0 ? cve.nw : null;
+        if (shareLookupFields) {
+            cve._severity = cve.sv >= 0 && cve.sv < lkSeverities.length ? lkSeverities[cve.sv] : null;
+            cve._exploitability = cve.ex >= 0 ? lkExploitLevels[cve.ex] : null;
+        }
         const cveAs = cve.as;
         if (cveAs && cveAs.length > 0) {
             cve._affSw = new Array(cveAs.length);
@@ -502,7 +550,33 @@ async function denormalizeAllVulns(options = {}) {
             }
         }
 
-        vulnerabilityData[rowCount++] = {
+        const softwareVersion = verIdx >= 0 ? lkVersions[verIdx] : null;
+        const productCodeCpe = inventory ? (inventory.cpe || null) : null;
+        const endOfSupportStatus = inventory ? (inventory.eos || null) : null;
+        const endOfSupportDate = inventory ? (inventory._endOfSupportDateFmt || null) : null;
+        const remediationDate = inferredResolution ? lastSeen : '';
+        const remediationString = getRemediationStrCached(updIdx, cve.bt);
+        vulnerabilityData[rowCount++] = shareLookupFields ? {
+            __proto__: sharedVulnerabilityRowFields,
+            _deviceLookup: device,
+            _cveLookup: cve,
+            SoftwareVendor: vendorName,
+            SoftwareName: software.n,
+            SoftwareVersion: softwareVersion,
+            ProductCodeCpe: productCodeCpe,
+            EndOfSupportStatus: endOfSupportStatus,
+            EndOfSupportDate: endOfSupportDate,
+            _firstSeenDate: firstSeen,
+            _lastSeenDate: lastSeen,
+            RecommendedSecurityUpdate: updateName,
+            _index: i,
+            _environmentFirstSeenDate: '',
+            _latestActivityDate: latestActivity,
+            _hasPatchEvidence: inferredResolution,
+            _effectiveOpenEndDate: effectiveOpenEndDate,
+            _remediationDate: remediationDate,
+            _remediationString: remediationString
+        } : {
             DeviceId: device.id,
             DeviceName: device.n,
             RbacGroupName: device._rbacGroupName,
@@ -526,10 +600,10 @@ async function denormalizeAllVulns(options = {}) {
             NvdWeaknesses: cve._nvdWeaknesses,
             SoftwareVendor: vendorName,
             SoftwareName: software.n,
-            SoftwareVersion: verIdx >= 0 ? lkVersions[verIdx] : null,
-            ProductCodeCpe: inventory ? (inventory.cpe || null) : null,
-            EndOfSupportStatus: inventory ? (inventory.eos || null) : null,
-            EndOfSupportDate: inventory ? (inventory._endOfSupportDateFmt || null) : null,
+            SoftwareVersion: softwareVersion,
+            ProductCodeCpe: productCodeCpe,
+            EndOfSupportStatus: endOfSupportStatus,
+            EndOfSupportDate: endOfSupportDate,
             _firstSeenDate: firstSeen,
             _lastSeenDate: lastSeen,
             RecommendedSecurityUpdate: updateName,
@@ -540,8 +614,8 @@ async function denormalizeAllVulns(options = {}) {
             _latestActivityDate: latestActivity,
             _hasPatchEvidence: inferredResolution, // Legacy expanded-cache field name.
             _effectiveOpenEndDate: effectiveOpenEndDate,
-            _remediationDate: inferredResolution ? lastSeen : '',
-            _remediationString: getRemediationStrCached(updIdx, cve.bt),
+            _remediationDate: remediationDate,
+            _remediationString: remediationString,
             _deviceFilterKey: device._deviceFilterKey,
             _deviceSearchText: device._deviceSearchText,
             _normalizedGroup: device._normalizedGroup,
@@ -554,6 +628,12 @@ async function denormalizeAllVulns(options = {}) {
     }
 
     vulnerabilityData.length = rowCount;
+    if (shareLookupFields && rowCount < MAX_IDB_CACHE_ROWS) {
+        // Invalid references can bring an initially large payload below the cache cutoff.
+        for (let i = 0; i < rowCount; i++) {
+            vulnerabilityData[i] = getPlainVulnerabilityRow(vulnerabilityData[i]);
+        }
+    }
 
     // Recompute the temporary issue identity from the original references.
     // Reserve the final date in the literal instead of retaining a scratch
@@ -610,25 +690,43 @@ async function denormalizeAllVulns(options = {}) {
     logDebug('Denormalization complete in', elapsed, 'ms');
 }
 
-// Resolve descriptor fields without expanding per-row evidence.
-function materializeAggregateRow(v) {
+// Reports read common advisory metadata without expanding every finding.
+function getAggregateRemediationFields(v) {
     if (v._aggregateMat || v._mat || !rawVulns || !lookups || v._index == null) return v;
-    const rec = getRawVulnRecord(v._index);
-    if (!rec) return v;
-    const device = getLookupRecord(lookups.devices, rec[0]);
-    const cve = getLookupRecord(lookups.cves, rec[1]);
-    const software = getLookupRecord(lookups.software, rec[2]);
+    const index = v._index;
+    const record = Array.isArray(rawVulns) ? rawVulns[index] : null;
+    if (!record && !isColumnarRawVulnData(rawVulns)) return v;
+    const device = getLookupRecord(lookups.devices, record ? record[0] : rawVulns.d[index]);
+    const cve = getLookupRecord(lookups.cves, record ? record[1] : rawVulns.c[index]);
+    const software = getLookupRecord(lookups.software, record ? record[2] : rawVulns.s[index]);
     if (!device || !cve || !software) return v;
-    const updateObj = getLookupValue(lookups.updates, rec[7]);
-    v.CveBatchUrl = cve.u;
-    v.CveBatchTitle = getLookupValue(lookups.batchTitles, cve.bt);
-    v.RecommendedSecurityUpdateId = updateObj ? (updateObj.id || null) : null;
-    v.RecommendedSecurityUpdateUrl = updateObj ? (updateObj.url || null) : null;
-    v.OSVersion = device.ov;
-    v.SecurityUpdateAvailable = rec[6] === 1;
-    v.RecommendationReference = software.r;
-    v._aggregateMat = true;
+    const updateObj = getLookupValue(lookups.updates, record ? record[7] : rawVulns.u[index]);
+    return {
+        CveBatchUrl: cve.u,
+        CveBatchTitle: getLookupValue(lookups.batchTitles, cve.bt),
+        RecommendedSecurityUpdateId: updateObj ? (updateObj.id || null) : null,
+        RecommendedSecurityUpdateUrl: updateObj ? (updateObj.url || null) : null,
+        OSVersion: device.ov,
+        SecurityUpdateAvailable: (record ? record[6] : rawVulns.ua[index]) === 1,
+        RecommendationReference: software.r
+    };
+}
+
+// Derived-field refresh for expanded worker/cache rows preserves their shape.
+function materializeAggregateRow(v) {
+    const fields = getAggregateRemediationFields(v);
+    if (fields !== v) {
+        Object.assign(v, fields);
+        v._aggregateMat = true;
+    }
     return v;
+}
+
+function getReportOsVersion(v) {
+    if (v._aggregateMat || v._mat || !rawVulns || !lookups || v._index == null) return v.OSVersion;
+    const deviceIndex = Array.isArray(rawVulns) ? rawVulns[v._index]?.[0] : rawVulns.d?.[v._index];
+    const device = getLookupRecord(lookups.devices, deviceIndex);
+    return device ? device.ov : v.OSVersion;
 }
 
 // Card tooltips need CVE metadata once per bucket. Expanded worker/cache

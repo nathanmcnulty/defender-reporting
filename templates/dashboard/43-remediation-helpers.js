@@ -461,18 +461,17 @@ function getRemediationFamilyKey(recommendationReference, advisoryTitle, updateN
 }
 
 function buildRemediationDescriptor(v) {
-    materializeAggregateRow(v);
-
+    const fields = getAggregateRemediationFields(v);
     const descriptorCacheKey = buildMemoCacheKey([
         v.SoftwareVendor,
         v.SoftwareName,
-        v.CveBatchTitle,
+        fields.CveBatchTitle,
         v.RecommendedSecurityUpdate,
-        v.RecommendedSecurityUpdateId,
-        v.RecommendedSecurityUpdateUrl,
+        fields.RecommendedSecurityUpdateId,
+        fields.RecommendedSecurityUpdateUrl,
         v.OSPlatform,
-        v.RecommendationReference,
-        v.CveBatchUrl
+        fields.RecommendationReference,
+        fields.CveBatchUrl
     ]);
     const cachedDescriptor = remediationDescriptorCache.get(descriptorCacheKey);
     if (cachedDescriptor) {
@@ -481,14 +480,14 @@ function buildRemediationDescriptor(v) {
 
     const rawVendor = normalizeRemediationText(v.SoftwareVendor);
     const rawSoftware = normalizeRemediationText(v.SoftwareName);
-    const advisoryTitle = normalizeRemediationText(v.CveBatchTitle);
+    const advisoryTitle = normalizeRemediationText(fields.CveBatchTitle);
     const updateName = normalizeRemediationText(v.RecommendedSecurityUpdate);
-    const updateId = normalizeRemediationText(v.RecommendedSecurityUpdateId);
-    const kbId = normalizeKbId(updateId) || normalizeKbId(updateName, false) || normalizeKbId(v.RecommendedSecurityUpdateUrl, false);
-    const updateUrl = normalizeRemediationText(v.RecommendedSecurityUpdateUrl)
-        || getMatchingRemediationUrlFallback(updateName, updateId, v.CveBatchUrl);
+    const updateId = normalizeRemediationText(fields.RecommendedSecurityUpdateId);
+    const kbId = normalizeKbId(updateId) || normalizeKbId(updateName, false) || normalizeKbId(fields.RecommendedSecurityUpdateUrl, false);
+    const updateUrl = normalizeRemediationText(fields.RecommendedSecurityUpdateUrl)
+        || getMatchingRemediationUrlFallback(updateName, updateId, fields.CveBatchUrl);
     const osPlatform = normalizeRemediationText(v.OSPlatform) || 'Unknown';
-    const recommendationReference = normalizeRemediationText(v.RecommendationReference);
+    const recommendationReference = normalizeRemediationText(fields.RecommendationReference);
     const vendorPart = formatSoftwarePart(rawVendor);
     const productPart = formatSoftwarePart(rawSoftware);
     const productLabel = formatSoftwareName(v.SoftwareVendor, v.SoftwareName);

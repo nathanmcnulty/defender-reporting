@@ -1862,7 +1862,7 @@ async function measurementControlProbes() {
         const headerThis = {};
         const headerArgument = {};
         const headerResult = {};
-        const originalHeader = async function(argument) {
+        const originalHeader = function(argument) {
             assert.strictEqual(this, headerThis);
             assert.strictEqual(argument, headerArgument);
             if (fault === 'header') throw failure;
@@ -1900,7 +1900,7 @@ async function measurementControlProbes() {
                 context.remediationReportMode = 'range'; // Failure cleanup must restore the saved mode too.
                 if (fault === 'runtime') throw failure;
                 context.downloadPdfDocument = originalDownload;
-                context.capturePdfHeaderImage = originalHeader;
+                context.buildPdfReportHeader = originalHeader;
             },
             async loadPdfLibraries() {
                 events.push('libraries:' + context.filteredData.length);
@@ -1908,8 +1908,8 @@ async function measurementControlProbes() {
                 if (fault === 'libraries') throw failure;
             },
             async exportToPDF() {
-                if (fault === 'disabled') assert.strictEqual(context.capturePdfHeaderImage, originalHeader);
-                assert.strictEqual(await context.capturePdfHeaderImage.call(headerThis, headerArgument), headerResult);
+                if (fault === 'disabled') assert.strictEqual(context.buildPdfReportHeader, originalHeader);
+                assert.strictEqual(context.buildPdfReportHeader.call(headerThis, headerArgument), headerResult);
                 await context.downloadPdfDocument({ getBuffer: done => {
                     if (fault === 'buffer') throw failure;
                     done(Buffer.from('%PDF-synthetic\n' + 'x'.repeat(110) + '\n%%EOF'));
@@ -1925,7 +1925,7 @@ async function measurementControlProbes() {
             assert.strictEqual(result.pdfLibrarySourceRows, 2);
         }
         if (fault === 'disabled') assert.deepStrictEqual(diagnostics, []);
-        assert.strictEqual(context.capturePdfHeaderImage, fault === 'runtime' || fault === 'oversize' ? undefined : originalHeader);
+        assert.strictEqual(context.buildPdfReportHeader, fault === 'runtime' || fault === 'oversize' ? undefined : originalHeader);
         if (!fault || fault === 'header' || fault === 'buffer') {
             const starts = diagnostics.filter(row => row.name === 'admin-pdf' && row.state === 'start');
             assert.strictEqual(starts[0].counts.sourceRows, 2);

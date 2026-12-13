@@ -32,7 +32,7 @@ module.exports = async function exercise(report, columnar, eager, deferCards) {
         vulnerabilityData.forEach(materializeRow);
         rawVulns = null; // Already expanded worker/cache rows.
     } else {
-        materializeAggregateRow(vulnerabilityData[0]); // Warm descriptor, cold tooltip.
+        buildRemediationDescriptor(vulnerabilityData[0]); // Warm descriptor, cold tooltip.
     }
     let pathLookups = 0;
     const lookup = getLookupValue;
@@ -69,7 +69,8 @@ module.exports = async function exercise(report, columnar, eager, deferCards) {
         n + Number(Array.isArray(v.DiskPaths)) + Number(Array.isArray(v.RegistryPaths)), 0);
     const operations = {
         calls, pathLookups, arrays: arrays(), expanded: vulnerabilityData.filter(v => v._mat).length,
-        descriptions: vulnerabilityData.filter(v => 'VulnerabilityDescription' in v).length
+        descriptions: vulnerabilityData.filter(v => 'VulnerabilityDescription' in v).length,
+        aggregateRows: vulnerabilityData.filter(v => 'CveBatchUrl' in v).length
     };
     const details = [vulnerabilityData[1], vulnerabilityData[25]];
     const presence = [vulnerabilityData[0], ...details].map(row => hasAnyEvidence([row]));
@@ -84,7 +85,100 @@ module.exports = async function exercise(report, columnar, eager, deferCards) {
     return JSON.parse(await dashboard(report, columnar, eager, deferCards));
 }
 
+function assertDeviceRemediationDisclosure() {
+    const dashboard = loadDashboardHarness(`
+module.exports = function makeReport(card) {
+    const remediations = new Map();
+    for (let index = 1; index <= 67; index++) {
+        remediations.set(index, {
+            title: 'Synthetic advisory ' + index,
+            updateName: 'Unknown',
+            updateEntries: [],
+            cveCount: 1,
+            score: 100 - index,
+            severities: { High: 1 },
+            cvesBySeverity: { High: ['CVE-2026-' + index] }
+        });
+    }
+    const data = {
+        deviceName: 'Synthetic host', machineTags: [], ipAddress: '', rbacGroupName: '',
+        deviceSeverities: {}, remediations, remediationCount: remediations.size, cveCount: remediations.size
+    };
+    remediationsByDeviceAllData = [data];
+    const createElement = document.createElement;
+    document.createElement = tag => tag === 'div' ? card : createElement(tag);
+    appendRemediationsByDeviceCard({ appendChild() {} }, data, 1);
+    return {
+        getPdfRows: () => buildPdfReportData('remediations-by-device').cards[0].rows,
+        tooltipCount: () => Object.keys(severityTooltipData).length
+    };
+};
+`, {
+        document: {
+            getElementById: () => null,
+            createElement: () => ({
+                listeners: {},
+                addEventListener(event, callback) { this.listeners[event] = callback; },
+                setAttribute() {},
+                append(...children) { this.children = children; },
+                appendChild(child) { this.children = [child]; },
+                remove() { this.removed = true; }
+            })
+        }
+    });
+    let currentNavigation;
+    let toggle;
+    const tbody = {
+        innerHTML: '',
+        get childElementCount() { return (this.innerHTML.match(/<tr>/g) || []).length; },
+        querySelectorAll() {
+            return [...this.innerHTML.matchAll(/data-tooltip-id="([^"]+)"/g)]
+                .map(match => ({ dataset: { tooltipId: match[1] } }));
+        },
+        replaceChildren() { this.innerHTML = ''; }
+    };
+    const tableContainer = {
+        before(navigation) { currentNavigation = navigation; },
+        querySelector: () => tbody
+    };
+    const disclosure = {
+        isConnected: true,
+        open: false,
+        querySelector: () => tableContainer,
+        addEventListener(event, callback) { assert.equal(event, 'toggle'); toggle = callback; }
+    };
+    const card = { querySelector: () => disclosure };
+    const report = dashboard(card);
+
+    assert.equal((card.innerHTML.match(/<tr>/g) || []).length, 12, 'Render two headers and the ten top rows initially.');
+    assert.equal(report.tooltipCount(), 10);
+    assert.equal(tbody.childElementCount, 0);
+    assert.match(card.innerHTML, /Show remaining 57 remediations/);
+    assert.equal(report.getPdfRows().length, 67, 'PDF data includes the entire card while its disclosure is closed.');
+
+    disclosure.open = true;
+    toggle();
+    assert.equal(tbody.childElementCount, 50);
+    assert.equal(report.tooltipCount(), 60);
+    assert.match(tbody.innerHTML, /Synthetic advisory 11</);
+    currentNavigation.children.find(element => element.textContent === 'Next').listeners.click();
+    assert.equal(tbody.childElementCount, 7);
+    assert.equal(report.tooltipCount(), 17, 'Only current-page overflow tooltips are retained.');
+    assert.match(tbody.innerHTML, /Synthetic advisory 67</);
+
+    disclosure.open = false;
+    toggle();
+    assert.equal(tbody.childElementCount, 0);
+    assert.equal(report.tooltipCount(), 10);
+    assert.equal(currentNavigation.removed, true);
+    disclosure.open = true;
+    toggle();
+    assert.equal(tbody.childElementCount, 50);
+    assert.match(tbody.innerHTML, /Synthetic advisory 11</);
+}
+
 async function main() {
+    assertDeviceRemediationDisclosure();
     for (const report of ['devices-by-remediation', 'remediations-by-device']) {
         const eager = await exercise(report, false, true);
         assert.equal(eager.operations.arrays, 52);
@@ -94,7 +188,7 @@ async function main() {
         }
         for (const columnar of [false, true]) {
             const lazy = await exercise(report, columnar, false);
-            assert.deepEqual(lazy.operations, { calls: 0, pathLookups: 0, arrays: 0, expanded: 0, descriptions: 0 });
+            assert.deepEqual(lazy.operations, { calls: 0, pathLookups: 0, arrays: 0, expanded: 0, descriptions: 0, aggregateRows: 0 });
             assert.deepEqual(lazy.output, eager.output);
             const output = lazy.output;
             assert.deepEqual(output.first, output.cached);

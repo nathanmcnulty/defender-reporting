@@ -223,11 +223,10 @@ function getRemediationTableData() {
         const software = formatPart(v.SoftwareName);
         const baseKey = `${vendor}|${software}|${remediation.key}`;
         const canSplitByOsVersion = shouldSplitRemediationByOsVersion(software, v.OSPlatform);
-        const versionBucket = normalizeOsVersionGroupingLabel(v.OSPlatform, v.OSVersion);
-
         remediationDescriptors[i] = remediation;
-
-        if (!canSplitByOsVersion || !versionBucket) {
+        if (!canSplitByOsVersion) continue;
+        const versionBucket = normalizeOsVersionGroupingLabel(v.OSPlatform, getReportOsVersion(v));
+        if (!versionBucket) {
             continue;
         }
 
@@ -248,7 +247,7 @@ function getRemediationTableData() {
         const software = formatPart(v.SoftwareName);
         const baseKey = `${vendor}|${software}|${remediation.key}`;
         const splitByVersion = (versionBucketsByBaseKey.get(baseKey)?.size || 0) > 1;
-        const softwareLabel = getVersionAwareSoftwareLabel(software, v.OSPlatform, v.OSVersion, splitByVersion);
+        const softwareLabel = splitByVersion ? getVersionAwareSoftwareLabel(software, v.OSPlatform, getReportOsVersion(v), true) : software;
         const key = softwareLabel !== software ? `${baseKey}|${softwareLabel}` : baseKey;
 
         if (!remediationMap[key]) {
@@ -492,7 +491,7 @@ function getImpactAnalysisData() {
             };
             descriptorContexts.set(descriptor, context);
         }
-        const version = context.split ? row.OSVersion : null;
+        const version = context.split ? getReportOsVersion(row) : null;
         let variant = context.versions.get(version);
         if (!variant) {
             variant = {

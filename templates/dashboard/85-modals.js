@@ -217,9 +217,11 @@ function groupDevicesByCveSignature(details) {
         const existingRecency = getMostRecentYmdDate([existingLastSeen, getRowLatestActivityDate(existing)]);
         const candidateRecency = getMostRecentYmdDate([candidateLastSeen, getRowLatestActivityDate(candidate)]);
         const useCandidateMetadata = Boolean(candidateRecency && (!existingRecency || candidateRecency >= existingRecency));
+        const existingFields = getPlainVulnerabilityRow(existing);
+        const candidateFields = getPlainVulnerabilityRow(candidate);
         const merged = useCandidateMetadata
-            ? { ...existing, ...candidate }
-            : { ...candidate, ...existing };
+            ? { ...existingFields, ...candidateFields }
+            : { ...candidateFields, ...existingFields };
 
         const earliestFirstSeen = getEarliestYmdDate([existingFirstSeen, candidateFirstSeen]);
         const latestLastSeen = getMostRecentYmdDate([existingLastSeen, candidateLastSeen]);
@@ -544,7 +546,8 @@ function attachVirtualTables(scrollContainer, vtRowData) {
         if (!tbody) continue;
         if (items.length > VIRTUAL_SCROLL_THRESHOLD) {
             pagedTableNumber++;
-            activeVirtualTables.push(attachPagedEvidenceTable(tbody, items, rowBuilder, `Evidence table ${pagedTableNumber} pages`));
+            activeVirtualTables.push(attachPagedTable(tbody, items, rows => rows.map(rowBuilder).join(''),
+                `Evidence table ${pagedTableNumber} pages`, tbody.closest('.modal-table-container')));
         } else {
             tbody.innerHTML = items.map(rowBuilder).join('');
         }

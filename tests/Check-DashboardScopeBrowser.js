@@ -42,14 +42,10 @@ async function main() {
             await checkReport(report);
             await page.evaluate(async () => {
                 await loadPdfLibraries();
-                const capture = html2canvas;
-                window.html2canvas = function(element, options) {
-                    window.capturedHeader = element.textContent;
-                    return capture(element, options);
-                };
                 const create = pdfMake.createPdf;
                 pdfMake.createPdf = function(definition, ...args) {
-                    window.pdfText = JSON.stringify(definition.content, (k, v) => k === 'image' ? undefined : v);
+                    window.capturedHeader = definition.content[0];
+                    window.pdfText = JSON.stringify(definition.content, (k, v) => k === 'image' || k === 'svg' ? undefined : v);
                     return create.call(this, definition, ...args);
                 };
             });
@@ -70,8 +66,14 @@ async function main() {
             const pdf = fs.readFileSync(await file.path()).toString('latin1');
             assert.ok(pdf.startsWith('%PDF-') && pdf.trimEnd().endsWith('%%EOF'));
             await page.waitForFunction(() => !pdfExportInProgress);
-            assert.ok(await page.evaluate(() => window.capturedHeader.includes(document.getElementById('scopeSummary').textContent)
-                && window.capturedHeader.includes(document.getElementById('statsSummary').textContent)));
+            assert.ok(await page.evaluate(() => {
+                const header = window.capturedHeader.stack;
+                const matchesScope = header.some(item => item.text === document.getElementById('scopeSummary').textContent);
+                const cards = header.find(item => item.columns).columns;
+                const matchesStats = ['critical', 'high', 'medium', 'low'].every((severity, index) =>
+                    cards[index].stack[1].text === document.getElementById(`${severity}Count`).textContent);
+                return matchesScope && matchesStats;
+            }));
             downloads++;
             return { text: await page.evaluate(() => window.pdfText),
                 images: (pdf.match(/\/Subtype\s*\/Image\b/g) || []).length };
@@ -113,7 +115,8 @@ async function main() {
                 assert.equal(await canvas.evaluate(c => !!Chart.getChart(c)), available);
                 const result = await download();
                 assert.ok(result.text.includes(expected));
-                assert.ok(available ? result.images === complete.images : result.images > 0 && result.images < complete.images);
+                assert.ok(complete.images > 0);
+                assert.equal(result.images, available ? complete.images : 0);
             }
             console.log(report, 'complete / open bounds / cleared / restored PDF checks passed');
         }
