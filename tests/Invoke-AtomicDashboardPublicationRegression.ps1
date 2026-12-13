@@ -474,8 +474,22 @@ foreach ($name in @('SERVE_JQ', 'SERVE_FIXTURE', 'SERVE_WINDOWS', 'FAIL_BLOB', '
     $servingEnvironment[$name] = [Environment]::GetEnvironmentVariable($name)
 }
 try {
-    foreach ($name in @('FAIL_BLOB', 'FAIL_TR', 'FAIL_INDEX_RENAME')) { [Environment]::SetEnvironmentVariable($name, $null) }
     [void](New-Item -Path $tempRoot -ItemType Directory -Force)
+    $hostProbe = Join-Path $tempRoot 'fresh-function-host.ps1'
+    $hostDescriptor = $ast.Find({
+        param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Resolve-PipelineExecutionHostDescriptor'
+    }, $true)
+    @($hostDescriptor.Extent.Text) + @($hostSetup.Extent.Text) + @('$Script:PipelineFunctionRuntimeSha256') |
+        Set-Content -LiteralPath $hostProbe
+    $previousSite = $env:WEBSITE_SITE_NAME
+    try {
+        $env:WEBSITE_SITE_NAME = 'fixture-function-app'
+        $workerHash = & $hostProbe
+        $expectedWorkerHash = (Get-FileHash -LiteralPath $hostProbe).Hash.ToLowerInvariant()
+        Assert-True ($workerHash -ceq $expectedWorkerHash) 'Fresh Function host did not hash its executing script.'
+    }
+    finally { $env:WEBSITE_SITE_NAME = $previousSite }
+    foreach ($name in @('FAIL_BLOB', 'FAIL_TR', 'FAIL_INDEX_RENAME')) { [Environment]::SetEnvironmentVariable($name, $null) }
     $exports = Join-Path $tempRoot 'exports'
     [void](New-Item -Path $exports -ItemType Directory -Force)
     & (Join-Path $PSScriptRoot 'Generate-SyntheticLargeExports.ps1') -SourcePath $tempRoot -OutputPath $exports -TargetDeviceCount 2 -TargetTotalVulnRows 2 -SnapshotCount 1 -ContentTemplateCount 2 -MinimumAvailableMemoryGB 0.5 -MinimumFreeDiskGB 1 | Out-Null
@@ -723,6 +737,11 @@ try {
             Assert-True ($record.receipts[0].rootSha256.$name -eq (Get-BlobHash $script:Blobs[$name])) "Receipt does not identify the verified root: $name"
         }
         Assert-True ($record.receipts[0].rootSha256.$rootName -eq $expectedRoot) 'Receipt does not identify the primary root.'
+        $artifactChecksums = @($record.receipts[0].artifactSha256.PSObject.Properties)
+        Assert-True ($artifactChecksums.Count -ge @($record.receipts[0].rootSha256.PSObject.Properties).Count) 'Receipt omitted artifact verification.'
+        foreach ($entry in $artifactChecksums) {
+            Assert-True ($entry.Value -eq (Get-BlobHash $script:Blobs[$entry.Name])) "Receipt checksum does not match '$($entry.Name)'."
+        }
         foreach ($activeGeneration in ('b' * 32), ('a' * 32)) {
             $script:ActiveExportGeneration = $activeGeneration
             $script:Uploads.Clear()

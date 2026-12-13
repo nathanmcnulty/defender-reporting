@@ -98,9 +98,12 @@ function Get-MigrationQuietStore {
     if (-not $receipt -or (-not $Recovery -and $receipt['runId'] -ne $run['runId'])) {
         throw "The latest status and verified dashboard receipt in $Store do not identify the same run."
     }
+    $pointer = Invoke-MigrationBlobRequest $Store exports '_publication/exports.current.json' Head
+    $pointerETag = $pointer.Headers['ETag'] | Select-Object -First 1
+    if ($pointer.StatusCode -ne 200 -or -not $pointerETag) { throw "The current export generation is unavailable for $Store." }
     $proof = [ordered]@{
         RunId = $run['runId']; LastUpdate = $run['updatedOnUtc']; Status = $run['status']
-        StatusETag = $status.ETag; ReceiptETag = $history.ETag; PublishedRunId = $receipt['runId']
+        StatusETag = $status.ETag; ReceiptETag = $history.ETag; PublishedRunId = $receipt['runId']; ExportETag = $pointerETag
     }
     foreach ($name in @('_publication/publication.lock') + $rootNames) {
         $object = Invoke-MigrationBlobRequest $Store dashboards $name Head
@@ -116,11 +119,12 @@ function Get-MigrationQuietStore {
     $artifacts = $receipt['artifactSha256']
     if (-not $artifacts -and $receipt['runId'] -eq $run['runId']) { $artifacts = $run['artifactSha256'] }
     if (-not $artifacts -and $receipt['runId'] -eq $state['LegacyPublicationRun']) { $artifacts = $state['LegacyArtifactHashes'] }
+    if (-not $artifacts -or @($rootNames | Where-Object { $artifacts[$_] -cne $receipt['rootSha256'][$_] }).Count -or
+        @($artifacts.Values | Where-Object { $_ -notmatch '^[0-9a-f]{64}$' }).Count -or
+        ($state.Mode -ne 'SelfContained' -and -not @($artifacts.Keys | Where-Object { $_ -like '*/data/payload.json.gz' }).Count)) {
+        throw 'No complete artifact checksum record is available for the last committed report.'
+    }
     if ($Recovery) {
-        if (-not $artifacts -or @($rootNames | Where-Object { -not $artifacts[$_] }).Count -or
-            ($state.Mode -ne 'SelfContained' -and -not @($artifacts.Keys | Where-Object { $_ -like '*/data/payload.json.gz' }).Count)) {
-            throw 'No complete artifact checksum record is available for the last committed report.'
-        }
         $path = [IO.Path]::GetTempFileName()
         try {
             foreach ($name in ($artifacts.Keys | Sort-Object)) {
