@@ -36,6 +36,7 @@ Write-Output 'Building Azure template publisher artifact...'
 $requiredLeafPaths = @(
     Join-Path $repoRoot 'Setup-AzureResources.ps1'
     Join-Path $repoRoot 'Update-AzureResources.ps1'
+    Join-Path $repoRoot 'Move-AzureReportingToFlex.ps1'
     Join-Path $repoRoot 'docs/azure-update.md'
     Join-Path $repoRoot 'azure\Invoke-DashboardPipeline.ps1'
     $templatePublisherPath
@@ -80,7 +81,7 @@ $stagingRoot = Join-Path $packageRoot 'payload'
 
 try {
     New-Item -Path $stagingRoot -ItemType Directory -Force | Out-Null
-    foreach ($entryPoint in 'Setup-AzureResources.ps1', 'Update-AzureResources.ps1') {
+    foreach ($entryPoint in 'Setup-AzureResources.ps1', 'Update-AzureResources.ps1', 'Move-AzureReportingToFlex.ps1') {
         Copy-Item -LiteralPath (Join-Path $repoRoot $entryPoint) -Destination $stagingRoot -Force
     }
     $stagedDocs = Join-Path $stagingRoot 'docs'
@@ -133,6 +134,10 @@ $packageManifest = [PSCustomObject]@{
         manifestPaths = @($stagedModuleSummary.BundledManifestPaths)
     }
     payloadFiles = @(
+        [PSCustomObject]@{
+            path = 'Move-AzureReportingToFlex.ps1'
+            sha256 = Get-FileContentSha256Hex -Path (Join-Path $repoRoot 'Move-AzureReportingToFlex.ps1')
+        }
         [PSCustomObject]@{
             path = 'Update-AzureResources.ps1'
             sha256 = Get-FileContentSha256Hex -Path (Join-Path $repoRoot 'Update-AzureResources.ps1')

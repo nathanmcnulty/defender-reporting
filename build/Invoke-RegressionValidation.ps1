@@ -246,6 +246,7 @@ Write-Output 'Running shared-helper regression tests...'
 
 Write-Output 'Running Azure resource updater regression tests...'
 & (Join-Path $repoRoot 'tests\Assert-AzureResourceUpdate.ps1')
+& (Join-Path $repoRoot 'tests\Assert-AzureFunctionMigration.ps1')
 
 Write-Output 'Running store transaction recovery regression tests...'
 & (Join-Path $repoRoot 'tests\Test-StoreTransactionRecovery.ps1')

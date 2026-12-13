@@ -28,20 +28,45 @@ If an update fails partway, check the last deployment before retrying. The backu
 
 Azure requires a new app for this migration. The updater identifies legacy Consumption and leaves it out of routine in-place updates. A different publisher on an independent template store can be selected by name. [Microsoft’s Consumption-to-Flex migration guide](https://learn.microsoft.com/en-us/azure/azure-functions/migration/migrate-plan-consumption-to-flex)
 
-### Prepare the replacement
+### Prepare and stage the replacement
 
-1. Record the legacy app's deployment package, reporting storage account, delivery mode and identity permissions. Read the registered `ExportAndGenerate` timer binding. If its schedule references an app setting, record the effective expression and protect the original settings. Include the enabled state and the next expected run in UTC. Inventory any Automation schedules and other Functions targeting the same reporting store.
-2. For Windows schedules that depend on `WEBSITE_TIME_ZONE` or `TZ`, agree on the new UTC schedule and how to handle daylight-saving changes. Linux Flex does not support those settings. A UTC expression can keep the same wall-clock time year-round only when the original time zone has a constant UTC offset. [Azure timer schedule and time zones](https://learn.microsoft.com/en-us/azure/azure-functions/functions-bindings-timer)
-3. Provision a separately named Linux Flex app with the supported PowerShell runtime. Give it its own Functions host storage and deployment package location. Start with the setup defaults of 2,048 MB per instance, a scale-out ceiling of 100 and zero always-ready instances. Stage the reporting release with the agreed schedule and `AzureWebJobs.ExportAndGenerate.Disabled=true`. Check its managed identity and required permissions. Validate with isolated reporting data before connecting it to the existing store.
+1. Inventory all Functions and Automation accounts that can publish to the existing reporting store, including those in other resource groups. Arrange a maintenance window. The script checks the selected resource group for competing enabled publishers. Keep exactly one publisher active on the shared reporting store.
+2. Provision a separately named Linux Flex app with PowerShell 7.6 in the same resource group. Setup defaults to 2,048 MB per instance, a scale-out ceiling of 100, and zero always-ready instances. Give Flex distinct Functions host storage and its own deployment package location. Keep its reporting timer disabled and use a separate staging reporting store with the same delivery mode and template bytes as the legacy store. Use the legacy source collection settings when generating the stage report. Give the new identity the Defender permissions required for fresh collection, if used, and scoped blob data permissions for both reporting stores. Cutover verifies built-in Blob Data Contributor or Owner on exports and dashboards, and Blob Data Reader or higher on templates. The operator needs access to both apps, both report stores, the Flex deployment package, and role assignment reads.
+3. For a Windows timer that uses `WEBSITE_TIME_ZONE` or `TZ`, supply the agreed UTC cron expression as `-UtcSchedule` during Stage. Flex uses UTC. Account for daylight-saving time if local wall-clock timing matters. Stage otherwise carries over the effective timer expression and timer-monitor setting, including schedules stored in a legacy app setting. [Azure timer schedule and time zones](https://learn.microsoft.com/en-us/azure/azure-functions/functions-bindings-timer)
+4. Confirm that the legacy publisher has a verified publication and a successful terminal status. Older releases that lack that evidence require a separately verified migration. This script requires a current receipt to establish what the legacy app published and check that it stayed stable while stopping.
+5. Run Stage. Keep the journal in a private, durable directory and reuse it through rollback or finalization. Stage writes the matching release package to Flex and verifies the registered disabled timer. Generate and verify a fresh report on the isolated stage store using an authorized manual invocation of `ExportAndGenerate` with its schedule disabled. You can also temporarily schedule the staged app on its isolated account and disable its timer after the successful run. Cutover requires that report, produced by the staged Flex app after deployment.
 
-### Switch the scheduled publisher
+```powershell
+$migration = @{
+    SubscriptionId    = '<subscription GUID>'
+    ResourceGroupName = 'rg-defender-reporting'
+    LegacyApp         = 'func-reporting-legacy'
+    FlexApp           = 'func-reporting-flex'
+    StatePath         = './reporting-migration.json'
+}
 
-1. Confirm the legacy publisher is idle before changing its app settings. Setting the disabled flag can restart the app. Disable its timer and any competing publisher on that reporting store, then recheck their disabled states and verify that no executions are still writing.
-2. While the Flex timer is disabled, point the new app's reporting configuration to the existing reporting store and set the expected delivery mode. Keep the Flex host storage and deployment package location separate. Read back the registered timer and compute the next scheduled UTC occurrence.
-3. Enable the Flex timer only. Confirm a natural invocation at the expected time in Flex telemetry and correlate it with the successful publication receipt and the dashboard it produced. Check that the original app stayed disabled through a due occurrence. If Hosted is in use, verify the signed-in report is serving the new generation.
+./Move-AzureReportingToFlex.ps1 @migration -Action Stage -WhatIf
+./Move-AzureReportingToFlex.ps1 @migration -Action Stage
+```
 
-### Roll back
+### Switch, verify and retain rollback
 
-Keep the old app and its package available with the timer disabled through the verification window. A publication receipt can match both dashboard roots while the invocation is still finishing cleanup. Check both host execution state and publication evidence before switching writers. To roll back, confirm Flex is idle, disable its timer and verify it can no longer write. Restore compatible templates before re-enabling the original publisher. Confirm the old app fires and publishes on its original schedule. Once the rollback window ends, retire the old publisher or move it to an independent reporting store before a routine shared-template update. The updater treats a detected publisher on shared templates as an affected resource even if its timer is disabled.
+```powershell
+./Move-AzureReportingToFlex.ps1 @migration -Action Cutover -WhatIf
+./Move-AzureReportingToFlex.ps1 @migration -Action Cutover
+# After the first natural Flex run publishes successfully
+./Move-AzureReportingToFlex.ps1 @migration -Action Verify
+```
 
-If a Flex invocation stalls, keep the old timer disabled while checking the current receipt, root hashes, Hosted dependencies and publication leases. A temporarily expired lease alone does not establish that the app cannot write again. For a controlled recovery, verify a stable publication, stop Flex once safe, confirm the stopped state and disabled timer, and recheck the last committed dashboard before enabling the legacy timer.
+Cutover checks the staged package, report hashes, storage access, template parity, and publication readiness. It uses a conditional shared-store lock. It stops and disables the old app, confirms the existing dashboard stayed stable, points Flex at the shared reporting store, then enables the verified Flex timer. This stops the legacy Function App and any other work it hosts. Use a dedicated legacy app for the switch. Verify the next scheduled publication and, for Hosted delivery, sign in and confirm that the serving endpoint loads the report and its assets.
+
+Keep the old app and its package during the rollback window. If execution stops partway, preserve the journal, inspect publisher state and retry the same action, or use Rollback if the cutover needs to be abandoned.
+
+```powershell
+./Move-AzureReportingToFlex.ps1 @migration -Action Rollback -WhatIf
+./Move-AzureReportingToFlex.ps1 @migration -Action Rollback
+# Or, after the Flex report and hosting have been verified and rollback is no longer needed
+./Move-AzureReportingToFlex.ps1 @migration -Action Finalize
+```
+
+Rollback verifies publication state before stopping and disabling Flex, then restores the legacy timer. Confirm the next natural legacy run publishes. If a Flex run stalls after publishing, `-RecoverStalledFlex` allows a guarded rollback only with matching publication evidence, quiet status, and no active publication leases. Keep the legacy timer disabled while investigating an indeterminate publication. Finalize releases the migration lock and leaves the old app stopped. The script does not delete either app or the reporting store. Retire the legacy app or move it to an independent reporting store after the rollback window so future shared-template updates can proceed.

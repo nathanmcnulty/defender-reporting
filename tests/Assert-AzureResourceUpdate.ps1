@@ -217,6 +217,7 @@ if ($PSCmdlet.ShouldProcess($StorageAccountName, 'Mock upload')) {
 }
 '@
     Copy-Item -LiteralPath $updater -Destination $fixture
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot '../azure/PublisherOperations.ps1') -Destination (Join-Path $fixture 'azure')
     $errorText = try {
         & (Join-Path $fixture 'Update-AzureResources.ps1') -SubscriptionId $fixtureSubscription -ResourceGroupName reporting -BackupDirectory (Join-Path $backup 'rollback') -Confirm:$false 6>$null
         throw 'Expected backup failure.'
