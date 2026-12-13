@@ -28,6 +28,8 @@ $entrypoints = @(
     'Invoke-VulnerabilityExport.ps1'
     'Setup-AzureResources.ps1'
     'Setup-GitHubActionServicePrincipal.ps1'
+    'Update-AzureResources.ps1'
+    'tests/Assert-AzureResourceUpdate.ps1'
     'tests/Compare-BenchmarkEvidence.ps1'
     'tests/Generate-SyntheticLargeExports.ps1'
     'tests/helpers/controlled-fixture/Build-ControlledFixture.ps1'

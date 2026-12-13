@@ -21,6 +21,9 @@
 .PARAMETER MetadataPath
     Optional path for a JSON manifest describing the published template tree.
 
+.PARAMETER AccessToken
+    Optional Azure Storage token from an already selected identity.
+
 .EXAMPLE
     .\build\Publish-DashboardTemplates.ps1 -StorageAccountName "stdefenderreporting"
 #>
@@ -37,7 +40,9 @@ param(
     [string]$TemplatesPath,
 
     [Parameter(Mandatory = $false)]
-    [string]$MetadataPath
+    [string]$MetadataPath,
+
+    [securestring]$AccessToken
 )
 
 Set-StrictMode -Version Latest
@@ -95,7 +100,12 @@ if (-not $PSCmdlet.ShouldProcess(("$StorageAccountName/$ContainerName"), ("Uploa
 }
 
 Write-Output 'Authenticating to Azure Storage...'
-$storageToken = Get-DashboardTemplatePublishStorageAccessToken
+$storageToken = if ($AccessToken) {
+    ConvertTo-DashboardTemplatePublishPlainTextToken -Token $AccessToken
+}
+else {
+    Get-DashboardTemplatePublishStorageAccessToken
+}
 
 Write-Output ("Uploading dashboard templates to '{0}' container..." -f $ContainerName)
 foreach ($templateFile in $publishState.Files) {
