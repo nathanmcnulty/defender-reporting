@@ -85,7 +85,7 @@ $Script:DashboardTrackedAssetDirectories = @('VulnerabilityDashboard.assets', 'V
     }
     $Script:BlobApiVersion = '2020-10-02'
     $requests = [System.Collections.Generic.List[object]]::new()
-    function Invoke-WebRequest {
+    function Invoke-PublicationWebRequestMock {
         [CmdletBinding()]
         param($Uri, $Headers, $Method, $ConnectionTimeoutSeconds, $OperationTimeoutSeconds)
         if ($ConnectionTimeoutSeconds -ne 10 -or $OperationTimeoutSeconds -ne 10) {
@@ -95,6 +95,7 @@ $Script:DashboardTrackedAssetDirectories = @('VulnerabilityDashboard.assets', 'V
         if ($Uri -like '*/missing') { throw '404 Not Found' }
         if ($Uri -like '*/stale-generation') { throw [TimeoutException]::new('Connection timed out') }
     }
+    Set-Alias -Name Invoke-WebRequest -Value Invoke-PublicationWebRequestMock -Scope Local
     Invoke-DashboardPublicationLease -AccountName fixture -StorageToken fixture -BlobName root -LeaseId fixture-lease -Action renew
     Invoke-DashboardPublicationLease -AccountName fixture -StorageToken fixture -BlobName root -LeaseId fixture-lease -Action release
     Remove-Blob -AccountName fixture -Container dashboards -BlobName missing -StorageToken fixture
