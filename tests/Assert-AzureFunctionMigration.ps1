@@ -20,6 +20,7 @@ $fixture = @{
     AmbiguousDeployment = $false
     ForeignPackagePath = $false
     ArtifactVerifications = 0
+    OldPublicationFinishesNextRead = $false
 }
 $fixture.Base = "/subscriptions/$($fixture.Subscription)/resourceGroups/reporting/providers"
 $fixture.Root = Join-Path ([IO.Path]::GetTempPath()) ('reporting-migration-' + [guid]::NewGuid().ToString('N'))
@@ -202,7 +203,12 @@ function Invoke-FixtureMigrationHttp {
             return @{ StatusCode = 200; Headers = @{ ETag = '"owner"' }; Content = $fixture.Lock }
         }
         '/dashboards/_diagnostics/ExportAndGenerate.status.json' {
-            return @{ StatusCode = 200; Headers = @{}; Content = $status | ConvertTo-Json -Depth 8 }
+            $content = $status | ConvertTo-Json -Depth 8
+            if ($store -eq 'reportstore' -and $fixture.OldPublicationFinishesNextRead) {
+                $status.status = 'succeeded'
+                $fixture.OldPublicationFinishesNextRead = $false
+            }
+            return @{ StatusCode = 200; Headers = @{}; Content = $content }
         }
         '/dashboards/_publication/dashboard.receipts.json' {
             return @{ StatusCode = 200; Headers = @{}; Content = @{ receipts = @(@{ runId = $(if ($fixture['PublishedRun']) { $fixture.PublishedRun } else { $status.runId }); rootSha256 = @{
@@ -278,6 +284,8 @@ $fixture.ArtifactVerifications++
     Assert-FixtureRejection Cutover 'lease state is unavailable or active'
     $fixture.Locked = $false
     $priorVerifications = $fixture.ArtifactVerifications
+    $fixture.Databases.reportstore.status = 'running'
+    $fixture.OldPublicationFinishesNextRead = $true
     & $entry @baseArguments -Action Cutover -WhatIf 6>$null
     if ($fixture.ArtifactVerifications -ne ($priorVerifications + 1) -or $fixture.Changes.Count -ne 1) {
         throw 'Cutover preview did not exercise local artifact verification safely.'

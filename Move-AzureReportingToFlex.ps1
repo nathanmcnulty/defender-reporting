@@ -79,8 +79,16 @@ function Get-MigrationBlobJson {
 }
 
 function Get-MigrationQuietStore {
-    param([string]$Store, [switch]$Recovery)
+    param([string]$Store, [switch]$Recovery, [switch]$WaitForPublisher)
     $status = Get-MigrationBlobJson $Store $statusName
+    if ($WaitForPublisher -and $status.Document['status'] -eq 'running') {
+        Write-Host "Waiting up to 60 seconds for the active publisher in $Store to finish."
+        $wait = [Diagnostics.Stopwatch]::StartNew()
+        while ($status.Document['status'] -eq 'running' -and $wait.Elapsed.TotalSeconds -lt 60) {
+            Start-Sleep -Seconds 3
+            $status = Get-MigrationBlobJson $Store $statusName
+        }
+    }
     $run = $status.Document
     if ($run['status'] -ne 'succeeded' -and -not $Recovery) {
         throw "The latest report in $Store has no successful terminal status. Verify the publisher is idle before switching."
@@ -438,7 +446,7 @@ elseif ($Action -eq 'Cutover') {
         Assert-MigrationStorageAccess
         Assert-MigrationTemplateParity
         Assert-MigrationPublication $state.StageStore $state.Mode ([datetimeoffset]$state.StagedAfterUtc) $FlexApp | Out-Null
-        Get-MigrationQuietStore $state.SourceStore | Out-Null
+        Get-MigrationQuietStore $state.SourceStore -WaitForPublisher | Out-Null
     }
     Write-Host "Switch $($state.SourceStore) from $LegacyApp to $FlexApp on '$($state.Schedule)' UTC. This stops the legacy Function App."
     if (-not $PSCmdlet.ShouldProcess($state.SourceStore, 'Stop legacy publishing and enable the verified Flex timer')) { return }
@@ -486,7 +494,7 @@ try {
                     throw 'Could not revalidate a dedicated running legacy publisher before shutdown.'
                 }
             }
-            $before = Get-MigrationQuietStore $state.SourceStore
+            $before = Get-MigrationQuietStore $state.SourceStore -WaitForPublisher
             if (-not $state['LegacyPublicationRun']) {
                 $state.LegacyPublicationRun = $before.PublishedRun
                 $state.LegacyArtifactHashes = $before.Artifacts
