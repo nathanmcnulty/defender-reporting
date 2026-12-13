@@ -277,11 +277,43 @@ async function maybeYieldDuringDenormalization(state, processedRows, totalRows) 
     await new Promise(resolve => window.setTimeout(resolve, 0));
 }
 
+// Large main-thread loads share immutable device and CVE lookup fields.
+// Cache-eligible rows keep their expanded own fields for structured cloning.
+const sharedVulnerabilityRowFields = {
+    get DeviceId() { return this._deviceLookup.id; },
+    get DeviceName() { return this._deviceLookup.n; },
+    get RbacGroupName() { return this._deviceLookup._rbacGroupName; },
+    get OSPlatform() { return this._deviceLookup._osPlatform; },
+    get MachineTags() { return this._deviceLookup._tagNames; },
+    get MachineInfo() { return this._deviceLookup.m || null; },
+    get _machineLastSeenDate() { return this._deviceLookup._mlsFmt; },
+    get _deviceFilterKey() { return this._deviceLookup._deviceFilterKey; },
+    get _deviceSearchText() { return this._deviceLookup._deviceSearchText; },
+    get _normalizedGroup() { return this._deviceLookup._normalizedGroup; },
+    get _tagValues() { return this._deviceLookup._tagValues; },
+    get CveId() { return this._cveLookup.id; },
+    get CvssScore() { return this._cveLookup.sc; },
+    get VulnerabilitySeverityLevel() { return this._cveLookup._severity; },
+    get ExploitabilityLevel() { return this._cveLookup._exploitability; },
+    get PublishedDate() { return this._cveLookup._pdFmt; },
+    get EpssScore() { return this._cveLookup.ep ?? null; },
+    get IsExploitAvailable() { return this._cveLookup._isExploitAvailable; },
+    get NvdLastModifiedDate() { return this._cveLookup._nvdLastModifiedFmt; },
+    get NvdBaseScore() { return this._cveLookup.nbs ?? null; },
+    get NvdBaseSeverity() { return this._cveLookup.nsv || null; },
+    get NvdVector() { return this._cveLookup.nvec || null; },
+    get NvdKevDate() { return this._cveLookup._nvdKevFmt; },
+    get NvdActionDue() { return this._cveLookup._nvdActionDueFmt; },
+    get NvdRequiredAction() { return this._cveLookup.nact || null; },
+    get NvdWeaknesses() { return this._cveLookup._nvdWeaknesses; }
+};
+
 /**
  * Denormalize all vulnerability records (main-thread fallback)
  */
 async function denormalizeAllVulns(options = {}) {
     const rawCount = getRawVulnCount();
+    const shareLookupFields = rawCount >= MAX_IDB_CACHE_ROWS;
     logDebug('Denormalizing', rawCount, 'records (main thread)...');
     const startTime = performance.now();
     const yieldState = createDenormalizeYieldState(rawCount, options);
@@ -381,6 +413,9 @@ async function denormalizeAllVulns(options = {}) {
         const gVal = (dev.g >= 0 && dev.g < lkGroups.length) ? lkGroups[dev.g] : null;
         dev._rbacGroupName = (gVal && String(gVal).trim() !== '') ? gVal : '(none)';
         dev._normalizedGroup = normalizeGroupName(dev._rbacGroupName);
+        if (shareLookupFields) {
+            dev._osPlatform = dev.o >= 0 && dev.o < lkPlatforms.length ? lkPlatforms[dev.o] : null;
+        }
     }
 
     // Pre-compute per-CVE values (~30K items)
@@ -396,6 +431,10 @@ async function denormalizeAllVulns(options = {}) {
         const nvdActionDue = cve.ndu ? formatDateYMD(cve.ndu) : '-';
         cve._nvdActionDueFmt = nvdActionDue === '-' ? null : nvdActionDue;
         cve._nvdWeaknesses = cve.nw && cve.nw.length > 0 ? cve.nw : null;
+        if (shareLookupFields) {
+            cve._severity = cve.sv >= 0 && cve.sv < lkSeverities.length ? lkSeverities[cve.sv] : null;
+            cve._exploitability = cve.ex >= 0 ? lkExploitLevels[cve.ex] : null;
+        }
         const cveAs = cve.as;
         if (cveAs && cveAs.length > 0) {
             cve._affSw = new Array(cveAs.length);
@@ -502,7 +541,33 @@ async function denormalizeAllVulns(options = {}) {
             }
         }
 
-        vulnerabilityData[rowCount++] = {
+        const softwareVersion = verIdx >= 0 ? lkVersions[verIdx] : null;
+        const productCodeCpe = inventory ? (inventory.cpe || null) : null;
+        const endOfSupportStatus = inventory ? (inventory.eos || null) : null;
+        const endOfSupportDate = inventory ? (inventory._endOfSupportDateFmt || null) : null;
+        const remediationDate = inferredResolution ? lastSeen : '';
+        const remediationString = getRemediationStrCached(updIdx, cve.bt);
+        vulnerabilityData[rowCount++] = shareLookupFields ? {
+            __proto__: sharedVulnerabilityRowFields,
+            _deviceLookup: device,
+            _cveLookup: cve,
+            SoftwareVendor: vendorName,
+            SoftwareName: software.n,
+            SoftwareVersion: softwareVersion,
+            ProductCodeCpe: productCodeCpe,
+            EndOfSupportStatus: endOfSupportStatus,
+            EndOfSupportDate: endOfSupportDate,
+            _firstSeenDate: firstSeen,
+            _lastSeenDate: lastSeen,
+            RecommendedSecurityUpdate: updateName,
+            _index: i,
+            _environmentFirstSeenDate: '',
+            _latestActivityDate: latestActivity,
+            _hasPatchEvidence: inferredResolution,
+            _effectiveOpenEndDate: effectiveOpenEndDate,
+            _remediationDate: remediationDate,
+            _remediationString: remediationString
+        } : {
             DeviceId: device.id,
             DeviceName: device.n,
             RbacGroupName: device._rbacGroupName,
@@ -526,10 +591,10 @@ async function denormalizeAllVulns(options = {}) {
             NvdWeaknesses: cve._nvdWeaknesses,
             SoftwareVendor: vendorName,
             SoftwareName: software.n,
-            SoftwareVersion: verIdx >= 0 ? lkVersions[verIdx] : null,
-            ProductCodeCpe: inventory ? (inventory.cpe || null) : null,
-            EndOfSupportStatus: inventory ? (inventory.eos || null) : null,
-            EndOfSupportDate: inventory ? (inventory._endOfSupportDateFmt || null) : null,
+            SoftwareVersion: softwareVersion,
+            ProductCodeCpe: productCodeCpe,
+            EndOfSupportStatus: endOfSupportStatus,
+            EndOfSupportDate: endOfSupportDate,
             _firstSeenDate: firstSeen,
             _lastSeenDate: lastSeen,
             RecommendedSecurityUpdate: updateName,
@@ -540,8 +605,8 @@ async function denormalizeAllVulns(options = {}) {
             _latestActivityDate: latestActivity,
             _hasPatchEvidence: inferredResolution, // Legacy expanded-cache field name.
             _effectiveOpenEndDate: effectiveOpenEndDate,
-            _remediationDate: inferredResolution ? lastSeen : '',
-            _remediationString: getRemediationStrCached(updIdx, cve.bt),
+            _remediationDate: remediationDate,
+            _remediationString: remediationString,
             _deviceFilterKey: device._deviceFilterKey,
             _deviceSearchText: device._deviceSearchText,
             _normalizedGroup: device._normalizedGroup,
@@ -554,6 +619,16 @@ async function denormalizeAllVulns(options = {}) {
     }
 
     vulnerabilityData.length = rowCount;
+    if (shareLookupFields && rowCount < MAX_IDB_CACHE_ROWS) {
+        // Invalid references can bring an initially large payload below the cache cutoff.
+        const sharedFields = Object.keys(sharedVulnerabilityRowFields);
+        for (let i = 0; i < rowCount; i++) {
+            const row = vulnerabilityData[i];
+            const { _deviceLookup, _cveLookup, ...expanded } = row;
+            for (const field of sharedFields) expanded[field] = row[field];
+            vulnerabilityData[i] = expanded;
+        }
+    }
 
     // Recompute the temporary issue identity from the original references.
     // Reserve the final date in the literal instead of retaining a scratch
