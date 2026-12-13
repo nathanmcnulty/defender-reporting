@@ -195,7 +195,7 @@ function Get-PipelineStatusSnapshot {
     if (-not $bytes) { return @{ ETag = $null; Status = $null } }
     return @{
         ETag = Get-BlobHash $bytes
-        Sha256 = Get-BlobHash $bytes
+        Sha256 = (Get-BlobHash $bytes).ToLowerInvariant()
         Status = [Text.Encoding]::UTF8.GetString($bytes) | ConvertFrom-Json -AsHashtable -DateKind String
     }
 }
