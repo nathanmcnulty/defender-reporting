@@ -46,6 +46,23 @@ function Get-UpdateArmCollection {
     }
 }
 
+function Test-UpdateTimerCronShape {
+    param($Schedule)
+    if ($Schedule -isnot [string] -or $Schedule.Length -gt 256) { return $false }
+    $numeric = '[0-9*/,-]+'
+    $month = '(?:[0-9*/,-]|Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)+'
+    $day = '(?:[0-9*/,-]|Sun(?:day)?|Mon(?:day)?|Tue(?:sday)?|Wed(?:nesday)?|Thu(?:rsday)?|Fri(?:day)?|Sat(?:urday)?)+'
+    $Schedule -match "\A[ \t]*(?:$numeric[ \t]+){3,4}$month[ \t]+$day[ \t]*\z"
+}
+
+function Get-UpdateTimerBinding {
+    param($Definition)
+    if ($Definition -isnot [System.Collections.IDictionary] -or $Definition['bindings'] -isnot [array]) { return }
+    $bindings = $Definition['bindings']
+    $timers = @($bindings | Where-Object { $_ -is [System.Collections.IDictionary] -and $_['type'] -is [string] -and $_['type'] -eq 'timerTrigger' })
+    if ($timers.Count -eq 1) { return $timers[0] }
+}
+
 function Get-ReportingPublisher {
     param([System.Collections.IDictionary]$Resource)
     $id = $Resource['id']
@@ -53,6 +70,8 @@ function Get-ReportingPublisher {
     $version = $null
     $storage = @()
     $schedule = $null
+    $bindingSchedule = $null
+    $scheduleSettingNames = @()
     $mode = $null
     $blocked = $null
     $package = $null
@@ -109,14 +128,25 @@ function Get-ReportingPublisher {
     elseif ($Resource['type'] -eq 'Microsoft.Web/sites' -and $Resource['kind'] -match '\bfunctionapp\b') {
         $kind = 'Function'
         $functions = @(Get-UpdateArmCollection "$id/functions?${webApi}" "List functions in $name")
-        if (-not ($functions | Where-Object { ($_['name'] -split '/')[-1] -eq 'ExportAndGenerate' })) { return }
+        $reportingFunctions = @($functions | Where-Object { ($_['name'] -split '/')[-1] -eq 'ExportAndGenerate' })
+        if (-not $reportingFunctions.Count) { return }
         if ($functions.Count -ne 1) { $blocked = 'The ZIP would replace other functions in this app.' }
         $site = Get-UpdateArmResource "${id}?${webApi}" "Read Function App $name"
         $settings = (Get-UpdateArmResource "$id/config/appsettings/list?${webApi}" "Read reporting settings in $name" -Post)['properties']
         if ($settings['STORAGE_ACCOUNT_NAME']) { $storage += $settings['STORAGE_ACCOUNT_NAME'] }
         $mode = $settings['DASHBOARD_DELIVERY_MODE']
-        $timer = if ($settings['AzureWebJobs.ExportAndGenerate.Disabled'] -in 'true', '1') { 'disabled' } else { 'enabled' }
-        $schedule = "Timer $timer; app $($site['properties']['state'])"
+        $functionProperties = $reportingFunctions[0]['properties']
+        $timer = if (($functionProperties -and $functionProperties['isDisabled'] -eq $true) -or
+            $settings['AzureWebJobs.ExportAndGenerate.Disabled'] -in 'true', '1') { 'disabled' } else { 'enabled' }
+        $binding = if ($functionProperties) { Get-UpdateTimerBinding $functionProperties['config'] }
+        if ($binding -and $binding['schedule'] -is [string] -and
+            ((Test-UpdateTimerCronShape $binding['schedule']) -or
+                $binding['schedule'] -cmatch $timerReferencePattern)) {
+            $bindingSchedule = $binding['schedule']
+        }
+        $schedule = "Timer $timer, schedule unavailable from Azure, app $($site['properties']['state'])"
+        if ($bindingSchedule) { $schedule = "Timer $timer, $bindingSchedule, app $($site['properties']['state'])" }
+        $scheduleSettingNames = @($settings.Keys | Where-Object { Test-UpdateTimerCronShape $settings[$_] })
         $planId = $site['properties']['serverFarmId']
         if (-not $planId) { throw "Function App $name did not return a hosting plan." }
         $plan = Get-UpdateArmResource "${planId}?${webApi}" "Read hosting plan for $name"
@@ -152,6 +182,8 @@ function Get-ReportingPublisher {
         Id = $id
         Runtime = $version
         Schedule = $schedule
+        BindingSchedule = $bindingSchedule
+        ScheduleSettingNames = $scheduleSettingNames
         DeliveryMode = $mode
         Storage = $storage
         Package = $package
@@ -179,17 +211,105 @@ function Save-UpdateFunctionPackage {
     Save-UpdateBlob -Account $Publisher.Package.Account -Container $Publisher.Package.Container -Name 'released-package.zip' -Path $Path -ETag $etag
 }
 
-function Get-FunctionPackageEntryHash {
-    param([string]$Path, [string]$EntryName)
+function Read-UpdateFunctionDefinition {
+    param([IO.Compression.ZipArchive]$Zip, [string]$Description)
+    $entries = @($Zip.Entries | Where-Object FullName -EQ $functionDefinitionEntry)
+    if ($entries.Count -ne 1 -or $entries[0].FullName -cne $functionDefinitionEntry) {
+        throw "$Description must contain one $functionDefinitionEntry."
+    }
+    $runScripts = @($Zip.Entries | Where-Object FullName -EQ 'ExportAndGenerate/run.ps1')
+    if ($runScripts.Count -ne 1 -or $runScripts[0].FullName -cne 'ExportAndGenerate/run.ps1') {
+        throw "$Description must contain one ExportAndGenerate/run.ps1."
+    }
+    try {
+        $reader = [IO.StreamReader]::new($entries[0].Open(), [Text.UTF8Encoding]::new($false, $true))
+        try { $json = $reader.ReadToEnd() }
+        finally { $reader.Dispose() }
+        $options = [System.Text.Json.JsonDocumentOptions]::new()
+        $options.AllowDuplicateProperties = $false
+        [System.Text.Json.JsonDocument]::Parse($json, $options).Dispose()
+        $definition = ConvertFrom-Json -InputObject $json -AsHashtable -NoEnumerate -DateKind String
+    }
+    catch { throw "$Description contains invalid function.json." }
+    return $definition
+}
+
+function New-UpdateFunctionCandidate {
+    param($Publisher, [string]$ActivePath, [string]$ReleasePath, [string]$Destination)
+    $description = "Active Function package for $($Publisher.Name)"
+    $source = [IO.Compression.ZipFile]::OpenRead($ActivePath)
+    try { $activeDefinition = Read-UpdateFunctionDefinition -Zip $source -Description $description }
+    finally { $source.Dispose() }
+
+    $activeBinding = Get-UpdateTimerBinding $activeDefinition
+    if (-not $activeBinding -or $activeBinding['direction'] -isnot [string] -or $activeBinding['direction'] -ne 'in' -or
+        $activeBinding['name'] -isnot [string] -or [string]::IsNullOrWhiteSpace($activeBinding['name']) -or
+        $activeBinding['schedule'] -isnot [string] -or
+        @($activeBinding.Keys | Group-Object | Where-Object Count -GT 1).Count) {
+        throw "$description must contain one valid timer trigger."
+    }
+    $activeSchedule = $activeBinding['schedule']
+    if ($activeSchedule -cmatch $timerReferencePattern) {
+        if ($Matches.setting -cnotin $Publisher.ScheduleSettingNames) {
+            throw "$description refers to an app setting without a verifiable timer schedule."
+        }
+    }
+    elseif (-not (Test-UpdateTimerCronShape $activeSchedule)) { throw "$description contains an invalid timer schedule." }
+
+    if ($Publisher.BindingSchedule -and $activeSchedule -cne $Publisher.BindingSchedule) {
+        throw "$description has a different timer schedule from the Azure discovery result. Rerun discovery before deploying."
+    }
+    # Timer options are case-insensitive in the Functions extension.
+    $activeOptions = @{} + $activeBinding
+    foreach ($key in 'useMonitor', 'runOnStartup') {
+        if ($activeOptions.Contains($key) -and $activeOptions[$key] -isnot [bool]) {
+            throw "$description has an invalid $key value."
+        }
+    }
+    if ($activeOptions['runOnStartup']) {
+        throw "$description has runOnStartup enabled. Routine updates may restart the app."
+    }
+
+    Copy-Item -LiteralPath $ReleasePath -Destination $Destination
+    $candidate = [IO.Compression.ZipFile]::Open($Destination, [IO.Compression.ZipArchiveMode]::Update)
+    try {
+        $definition = Read-UpdateFunctionDefinition -Zip $candidate -Description 'Release Function package'
+        $binding = Get-UpdateTimerBinding $definition
+        if (-not $binding) { throw 'Release Function package must contain one timer trigger.' }
+        $timerOptions = 'schedule', 'useMonitor', 'runOnStartup'
+        foreach ($key in @($binding.Keys | Where-Object { $_ -in $timerOptions })) {
+            $binding.Remove($key)
+        }
+        foreach ($key in $timerOptions) {
+            if ($activeOptions.Contains($key)) { $binding[$key] = $activeOptions[$key] }
+        }
+        $candidate.GetEntry($functionDefinitionEntry).Delete()
+        $writer = [IO.StreamWriter]::new($candidate.CreateEntry($functionDefinitionEntry).Open())
+        try {
+            $writer.Write((ConvertTo-Json -InputObject $definition -Depth 100 -ErrorAction Stop))
+        }
+        finally { $writer.Dispose() }
+    }
+    finally { $candidate.Dispose() }
+}
+
+function Get-UpdateFunctionPackageFileHashes {
+    param([string]$Path)
+    $hashes = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
     $zip = [IO.Compression.ZipFile]::OpenRead($Path)
     try {
-        $entry = $zip.GetEntry($EntryName)
-        if (-not $entry) { throw "Package '$Path' does not contain '$EntryName'." }
-        $stream = $entry.Open()
-        try { (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash }
-        finally { $stream.Dispose() }
+        foreach ($entry in $zip.Entries) {
+            if ($entry.FullName.EndsWith('/')) { continue }
+            $stream = $entry.Open()
+            try { $hash = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash }
+            finally { $stream.Dispose() }
+            if (-not $hashes.TryAdd($entry.FullName, $hash)) {
+                throw "Function package '$Path' contains duplicate file paths."
+            }
+        }
     }
     finally { $zip.Dispose() }
+    return ,$hashes
 }
 
 function Get-UpdateRunbookContent {
@@ -204,6 +324,8 @@ Get-Command az -ErrorAction Stop | Out-Null
 $automationApi = 'api-version=2024-10-23'
 $scheduleApi = 'api-version=2023-11-01'
 $webApi = 'api-version=2024-04-01'
+$functionDefinitionEntry = 'ExportAndGenerate/function.json'
+$timerReferencePattern = '\A%(?<setting>[a-zA-Z0-9_.]+)%\z'
 $scope = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroupName"
 $repeat = 'Rerun with -PublisherName to select the publishers you intend to update.'
 $resources = Invoke-UpdateAzureCli -Arguments @('resource','list','--resource-group',$ResourceGroupName,'--output','json') -Operation 'List resource group'
@@ -287,14 +409,15 @@ Write-Host "Rollback files: $backup"
 & $templatePublisher -StorageAccountName $stores[0] -WhatIf
 $previous = [Collections.Generic.List[object]]::new()
 $updates = [Collections.Generic.List[object]]::new()
-$appZip = Join-Path $backup 'candidate-function.zip'
+$releaseZip = Join-Path $backup 'release-function.zip'
+$functionCandidates = @{}
 
 if ($usesFunction) {
     if (Test-Path -LiteralPath $functionBuilder -PathType Leaf) {
-        & $functionBuilder -OutputPath $appZip
+        & $functionBuilder -OutputPath $releaseZip
     }
     else {
-        Compress-Archive -Path (Join-Path $prebuiltApp '*') -DestinationPath $appZip
+        Compress-Archive -Path (Join-Path $prebuiltApp '*') -DestinationPath $releaseZip
     }
 }
 if ($usesAutomation) {
@@ -312,8 +435,11 @@ foreach ($publisher in $selected) {
     else {
         $path = Join-Path $backupPath 'released-package.zip'
         Save-UpdateFunctionPackage -Publisher $publisher -Path $path
-        foreach ($entryName in 'ExportAndGenerate/run.ps1', 'ExportAndGenerate/function.json') {
-            Get-FunctionPackageEntryHash -Path $path -EntryName $entryName | Out-Null
+        $candidate = Join-Path $backupPath 'candidate-function.zip'
+        New-UpdateFunctionCandidate -Publisher $publisher -ActivePath $path -ReleasePath $releaseZip -Destination $candidate
+        $functionCandidates[$publisher.Id] = @{
+            Path = $candidate
+            FileHashes = Get-UpdateFunctionPackageFileHashes -Path $candidate
         }
     }
     $previous.Add([ordered]@{ id = $publisher.Id; path = $path; sha256 = (Get-FileHash -LiteralPath $path).Hash })
@@ -355,7 +481,8 @@ try {
             if (-not $verified) { throw "Published runbook content did not verify for $($publisher.Name)." }
         }
         else {
-            Invoke-UpdateAzureCli -Arguments @('functionapp','deployment','source','config-zip','--src',$appZip,'--name',$publisher.Name,
+            $candidate = $functionCandidates[$publisher.Id]
+            Invoke-UpdateAzureCli -Arguments @('functionapp','deployment','source','config-zip','--src',$candidate.Path,'--name',$publisher.Name,
                 '--resource-group',$ResourceGroupName,'--output','none') -Operation "Deploy $($publisher.Name)"
             $verified = $false
             for ($attempt = 0; $attempt -lt 12; $attempt++) {
@@ -366,10 +493,14 @@ try {
             if (-not $verified) { throw "ExportAndGenerate did not register in $($publisher.Name)." }
             $deployedPath = Join-Path $backup "deployed-$($publisher.Name).zip"
             Save-UpdateFunctionPackage -Publisher $publisher -Path $deployedPath
-            foreach ($entryName in 'ExportAndGenerate/run.ps1', 'ExportAndGenerate/function.json') {
-                if ((Get-FunctionPackageEntryHash -Path $appZip -EntryName $entryName) -cne
-                    (Get-FunctionPackageEntryHash -Path $deployedPath -EntryName $entryName)) {
-                    throw "Deployed Function package content did not verify for $($publisher.Name)."
+            # OneDeploy can repack the ZIP. Verify all file paths and contents.
+            $deployedHashes = Get-UpdateFunctionPackageFileHashes -Path $deployedPath
+            if ($deployedHashes.Count -ne $candidate.FileHashes.Count) {
+                throw "Deployed Function package did not match the candidate for $($publisher.Name)."
+            }
+            foreach ($entry in $candidate.FileHashes.GetEnumerator()) {
+                if ($deployedHashes[$entry.Key] -cne $entry.Value) {
+                    throw "Deployed Function package did not match the candidate for $($publisher.Name)."
                 }
             }
         }
