@@ -3,7 +3,9 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $false)]
-    [string]$OutputPath
+    [string]$OutputPath,
+
+    [string]$ReleaseVersion
 )
 
 . (Join-Path -Path $PSScriptRoot -ChildPath 'private\AzureArtifactBuildTools.ps1')
@@ -33,6 +35,9 @@ Write-Output 'Building Azure template publisher artifact...'
 
 $requiredLeafPaths = @(
     Join-Path $repoRoot 'Setup-AzureResources.ps1'
+    Join-Path $repoRoot 'Update-AzureResources.ps1'
+    Join-Path $repoRoot 'Move-AzureReportingToFlex.ps1'
+    Join-Path $repoRoot 'docs/azure-update.md'
     Join-Path $repoRoot 'azure\Invoke-DashboardPipeline.ps1'
     $templatePublisherPath
     Join-Path $repoRoot 'azure\function-app\ExportAndGenerate\run.ps1'
@@ -76,9 +81,20 @@ $stagingRoot = Join-Path $packageRoot 'payload'
 
 try {
     New-Item -Path $stagingRoot -ItemType Directory -Force | Out-Null
-    Copy-Item -Path (Join-Path $repoRoot 'Setup-AzureResources.ps1') -Destination $stagingRoot -Force
+    foreach ($entryPoint in 'Setup-AzureResources.ps1', 'Update-AzureResources.ps1', 'Move-AzureReportingToFlex.ps1') {
+        Copy-Item -LiteralPath (Join-Path $repoRoot $entryPoint) -Destination $stagingRoot -Force
+    }
+    $stagedDocs = Join-Path $stagingRoot 'docs'
+    New-Item -ItemType Directory -Path $stagedDocs | Out-Null
+    foreach ($guide in 'azure-update.md', 'azure-setup.md') {
+        Copy-Item -LiteralPath (Join-Path $repoRoot "docs/$guide") -Destination $stagedDocs
+    }
     Copy-Item -Path (Join-Path $repoRoot 'templates') -Destination $stagingRoot -Recurse -Force
     Copy-Item -Path (Join-Path $repoRoot 'azure') -Destination $stagingRoot -Recurse -Force
+
+    if ($ReleaseVersion) {
+        Set-Content -LiteralPath (Join-Path $stagingRoot 'azure/release-version.txt') -Value $ReleaseVersion -Encoding utf8
+    }
 
     $stagedProvisioningHelperPath = Join-Path $stagingRoot 'azure\AzureProvisioning.ps1'
     Copy-Item -Path $azureProvisioningSourcePath -Destination $stagedProvisioningHelperPath -Force
@@ -102,6 +118,7 @@ $outputItem = Get-Item -LiteralPath $OutputPath
 $manifestPath = Get-AzurePackageManifestPath -PackagePath $OutputPath
 $packageManifest = [PSCustomObject]@{
     generatedOnUtc = [datetime]::UtcNow.ToString('o')
+    releaseVersion = $ReleaseVersion
     packagePath = $outputItem.FullName
     packageSha256 = Get-FileContentSha256Hex -Path $outputItem.FullName
     packageSizeBytes = $outputItem.Length
@@ -117,6 +134,14 @@ $packageManifest = [PSCustomObject]@{
         manifestPaths = @($stagedModuleSummary.BundledManifestPaths)
     }
     payloadFiles = @(
+        [PSCustomObject]@{
+            path = 'Move-AzureReportingToFlex.ps1'
+            sha256 = Get-FileContentSha256Hex -Path (Join-Path $repoRoot 'Move-AzureReportingToFlex.ps1')
+        }
+        [PSCustomObject]@{
+            path = 'Update-AzureResources.ps1'
+            sha256 = Get-FileContentSha256Hex -Path (Join-Path $repoRoot 'Update-AzureResources.ps1')
+        }
         [PSCustomObject]@{
             path = 'Setup-AzureResources.ps1'
             sha256 = Get-FileContentSha256Hex -Path (Join-Path $repoRoot 'Setup-AzureResources.ps1')

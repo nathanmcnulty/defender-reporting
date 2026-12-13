@@ -1,0 +1,339 @@
+#Requires -Version 7.6
+[CmdletBinding()]
+param()
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+
+$updater = Join-Path $PSScriptRoot '../Update-AzureResources.ps1'
+$fixtureSubscription = '19fc8f94-ab46-4529-aac2-27f01539e1bc'
+$base = "/subscriptions/$fixtureSubscription/resourceGroups/reporting/providers"
+$fixtureAutomation = "$base/Microsoft.Automation/automationAccounts/report-auto"
+$fixtureSite = "$base/Microsoft.Web/sites/report-app"
+$fixtureSecondSite = "$base/Microsoft.Web/sites/report-app-second"
+$fixtureLegacy = "$base/Microsoft.Web/sites/report-legacy"
+$fixturePlan = "$base/Microsoft.Web/serverfarms/report-plan"
+$fixtureLegacyPlan = "$base/Microsoft.Web/serverfarms/legacy-plan"
+$fixtureLinkid = '47c9b380-3e66-4ef8-8134-3eef8045c253'
+$backup = Join-Path ([IO.Path]::GetTempPath()) ('update-mock-' + [guid]::NewGuid().ToString('N'))
+$mock = @{
+    IncludeLegacy = $false
+    PrivateSetting = 'test-secret-must-not-be-printed'
+    MutationCount = 0
+    DenyBackup = $false
+    DeployedZips = @{}
+    DownloadedPackages = @{}
+    OldZips = @{}
+    FirstSchedule = '0 35 8 * * Mon-Fri'
+    SecondSchedule = '%REPORT_TIMER%'
+    ResolvedSecondSchedule = '0 45 12 * * *'
+    RunbookPublished = $false
+    TemplatesDownloaded = $false
+    TemplatesPublished = 0
+    MaintenanceOwner = $null
+    TemplateDrift = $false
+    LockReleases = 0
+}
+
+function az {
+    $arguments = $args
+    $global:LASTEXITCODE = 0
+    if ($arguments[$arguments.IndexOf('--subscription') + 1] -ne $fixtureSubscription) { throw 'Wrong subscription.' }
+    if ($arguments[0] -eq 'resource') {
+        $data = @(
+            @{ id = $fixtureAutomation; name = 'report-auto'; type = 'Microsoft.Automation/automationAccounts' }
+            @{ id = $fixtureSecondSite; name = 'report-app-second'; type = 'Microsoft.Web/sites'; kind = 'functionapp,linux' }
+            @{ id = $fixtureSite; name = 'report-app'; type = 'Microsoft.Web/sites'; kind = 'functionapp,linux' }
+            @{ id = "$base/Microsoft.Storage/storageAccounts/reportstore"; name = 'reportstore'; type = 'Microsoft.Storage/storageAccounts' }
+        )
+        if ($mock.IncludeLegacy) { $data += @{ id = $fixtureLegacy; name = 'report-legacy'; type = 'Microsoft.Web/sites'; kind = 'functionapp' } }
+    }
+    elseif ($arguments[0..2] -join ' ' -eq 'account get-access-token --resource') {
+        return 'mock-token'
+    }
+    elseif ($arguments[0..2] -join ' ' -eq 'storage blob list' -and $mock.DenyBackup) {
+        $global:LASTEXITCODE = 1
+        return $mock.PrivateSetting
+    }
+    elseif ($arguments[0..2] -join ' ' -eq 'storage blob show') {
+        $data = @{ properties = @{ etag = '"fixture-package"' } }
+    }
+    elseif ($arguments[0..2] -join ' ' -eq 'storage blob list') {
+        if ('--num-results=*' -notin $arguments) { throw 'Azure CLI wildcard escaped the option argument.' }
+        $container = $arguments[$arguments.IndexOf('--container-name') + 1]
+        if ($container -eq 'templates') {
+            $templateTag = if ($mock.TemplateDrift -and $mock.MaintenanceOwner) { '"fixture-template-edited"' } else { '"fixture-template"' }
+            $data = @(@{ name = 'dashboard.html'; properties = @{ etag = $templateTag; contentSettings = @{ contentType = 'text/html' } }; metadata = @{} })
+        }
+        else { $data = @(@{ name = 'released-package.zip'; properties = @{ etag = '"fixture-package"' } }) }
+    }
+    elseif ($arguments[0..2] -join ' ' -eq 'storage blob download') {
+        $target = $arguments[$arguments.IndexOf('--file') + 1]
+        $blobName = $arguments[$arguments.IndexOf('--name') + 1]
+        if ($blobName -eq 'released-package.zip') {
+            $container = $arguments[$arguments.IndexOf('--container-name') + 1]
+            $previousZip = if ($mock.DeployedZips[$container]) { $mock.DeployedZips[$container] } else { $mock.OldZips[$container] }
+            Copy-Item -LiteralPath $previousZip -Destination $target
+            if ($mock.DeployedZips[$container]) {
+                $archive = [IO.Compression.ZipFile]::Open($target, [IO.Compression.ZipArchiveMode]::Update)
+                try { $archive.GetEntry('ExportAndGenerate/function.json').LastWriteTime = [datetime]'2000-01-01' }
+                finally { $archive.Dispose() }
+            }
+            $mock.DownloadedPackages[$container] = $true
+        }
+        else {
+            Set-Content -LiteralPath $target -Value '<html>Old dashboard</html>'
+            $mock.TemplatesDownloaded = $true
+        }
+        return
+    }
+    elseif ($arguments[0..2] -join ' ' -eq 'functionapp deployment source') {
+        if ($mock.DownloadedPackages.Count -ne 2 -or -not $mock.TemplatesDownloaded -or -not $mock.RunbookPublished) {
+            throw 'Function deployment started out of order.'
+        }
+        $app = $arguments[$arguments.IndexOf('--name') + 1]
+        $container = if ($app -eq 'report-app-second') { 'second-app-package' } else { 'app-package' }
+        $mock.DeployedZips[$container] = $arguments[$arguments.IndexOf('--src') + 1]
+        $mock.MutationCount++
+        return
+    }
+    elseif ($arguments[0] -eq 'rest') {
+        $url = [uri]$arguments[$arguments.IndexOf('--url') + 1]
+        $data = switch -Exact ($url.AbsolutePath) {
+            "$fixtureAutomation/runbooks" { @{ value = @(@{ name = 'Invoke-DashboardPipeline' }) } }
+            "$fixtureAutomation/runbooks/Invoke-DashboardPipeline" { @{ properties = @{ state = 'Published'; runtimeEnvironment = 'pwsh-release' } } }
+            "$fixtureAutomation/runtimeEnvironments/pwsh-release" { @{ properties = @{ runtime = @{ language = 'PowerShell'; version = '7.6' } } } }
+            "$fixtureAutomation/variables" { @{ value = @(@{ name = 'StorageAccountName'; properties = @{ isEncrypted = $false; value = '"reportstore"' } }) } }
+            "$fixtureAutomation/jobSchedules" { @{ value = @(@{ properties = @{ runbook = @{ name = 'Invoke-DashboardPipeline' }; schedule = @{ name = 'daily' }; jobScheduleId = $fixtureLinkid } }) } }
+            "$fixtureAutomation/jobSchedules/$fixtureLinkid" { @{ properties = @{ parameters = @{ StorageAccountName = 'reportstore' } } } }
+            "$fixtureAutomation/schedules/daily" { @{ properties = @{ isEnabled = $true } } }
+            "$fixtureSite/functions" { @{ value = @(@{ name = 'report-app/ExportAndGenerate'; properties = @{
+                config = @{ bindings = @(@{ type = 'timerTrigger'; schedule = $mock.FirstSchedule }) }
+            } }) } }
+            "$fixtureSecondSite/functions" { @{ value = @(@{ name = 'report-app-second/ExportAndGenerate'; properties = @{
+                config = @{ bindings = @(@{ type = 'timerTrigger'; schedule = $mock.SecondSchedule }) }
+            } }) } }
+            "$fixtureLegacy/functions" { @{ value = @(@{ name = 'report-legacy/ExportAndGenerate' }) } }
+            $fixtureSite { @{ kind = 'functionapp,linux'; properties = @{ state = 'Running'; serverFarmId = $fixturePlan; functionAppConfig = @{
+                runtime = @{ name = 'powershell'; version = '7.6' }
+                deployment = @{ storage = @{ value = 'https://reportstore.blob.core.windows.net/app-package' } }
+            } } } }
+            $fixtureSecondSite { @{ kind = 'functionapp,linux'; properties = @{ state = 'Running'; serverFarmId = $fixturePlan; functionAppConfig = @{
+                runtime = @{ name = 'powershell'; version = '7.6' }
+                deployment = @{ storage = @{ value = 'https://reportstore.blob.core.windows.net/second-app-package' } }
+            } } } }
+            $fixtureLegacy { @{ kind = 'functionapp'; properties = @{ state = 'Running'; serverFarmId = $fixtureLegacyPlan } } }
+            "$fixtureSite/config/appsettings/list" { @{ properties = @{ STORAGE_ACCOUNT_NAME = 'reportstore'; DASHBOARD_DELIVERY_MODE = 'Dual'; 'AzureWebJobs.ExportAndGenerate.Disabled' = 'true'; ClientSecret = $mock.PrivateSetting } } }
+            "$fixtureSecondSite/config/appsettings/list" { @{ properties = @{ STORAGE_ACCOUNT_NAME = 'reportstore'; REPORT_TIMER = $mock.ResolvedSecondSchedule } } }
+            "$fixtureLegacy/config/appsettings/list" { @{ properties = @{ STORAGE_ACCOUNT_NAME = 'legacyreportstore' } } }
+            $fixturePlan { @{ sku = @{ name = 'FC1' } } }
+            $fixtureLegacyPlan { @{ sku = @{ name = 'Y1'; tier = 'Dynamic' } } }
+            default { throw "Unexpected Azure operation $($url.AbsolutePath)." }
+        }
+    }
+    else {
+        $mock.MutationCount++
+        throw 'Unexpected write to Azure.'
+    }
+    ConvertTo-Json -InputObject $data -Depth 12 -Compress
+}
+
+function Invoke-MockWebRequest {
+    param($Uri, $Headers, $MaximumRedirection, $Method, $Authentication, $Token, $ConnectionTimeoutSeconds,
+        $OperationTimeoutSeconds, [switch]$SkipHttpErrorCheck, $Body, $ContentType)
+    if ($Uri -eq 'https://reportstore.blob.core.windows.net/dashboards/_publication/legacy-flex-migration.lock') {
+        if ($Authentication -ne 'Bearer' -or -not $Token -or $MaximumRedirection -ne 0 -or
+            $ConnectionTimeoutSeconds -ne 10 -or $OperationTimeoutSeconds -ne 10 -or -not $SkipHttpErrorCheck) {
+            throw 'Unsafe maintenance lock call.'
+        }
+        switch ($Method) {
+            Put {
+                if ($Headers['If-None-Match'] -ne '*' -or $ContentType -ne 'application/json') { throw 'Unconditional maintenance lock.' }
+                if ($mock.MaintenanceOwner) { return @{ StatusCode = 412 } }
+                $mock.MaintenanceOwner = $Body | ConvertFrom-Json -AsHashtable
+                return @{ StatusCode = 201 }
+            }
+            Get {
+                if (-not $mock.MaintenanceOwner) { return @{ StatusCode = 404 } }
+                return @{ StatusCode = 200; Headers = @{ ETag = '"maintenance"' }; Content = $mock.MaintenanceOwner | ConvertTo-Json -Compress }
+            }
+            Delete {
+                if ($Headers['If-Match'] -ne '"maintenance"') { throw 'Unconditional maintenance release.' }
+                $mock.MaintenanceOwner = $null
+                $mock.LockReleases++
+                return @{ StatusCode = 202 }
+            }
+        }
+    }
+    if ($Uri -notlike 'https://management.azure.com/*/runbooks/Invoke-DashboardPipeline/content?*' -or -not $Headers.Authorization -or $MaximumRedirection -ne 0) { throw 'Wrong read operation.' }
+    $content = if ($mock['RunbookPublished']) { '# Synthetic runbook' + [Environment]::NewLine } else { 'verified previous runbook content' }
+    @{ Content = $content }
+}
+
+function Invoke-MockRestMethod {
+    param($Uri, $Method, $Headers, $ContentType, $Body, $InFile)
+    if ($mock.DownloadedPackages.Count -ne 2 -or -not $mock.TemplatesDownloaded) { throw 'Runbook write preceded backups.' }
+    if (-not $Headers.Authorization) { throw 'Unauthenticated mock write.' }
+    if ($Uri -like '*/draft/content?*' -and $Method -eq 'Put' -and $ContentType -eq 'text/powershell' -and $InFile) {
+        $mock.RunbookUploaded = $true
+    }
+    elseif ($Uri -like '*/publish?*' -and $Method -eq 'Post' -and $ContentType -eq 'application/json' -and $Body -eq '{}' -and $mock['RunbookUploaded']) {
+        $mock.RunbookPublished = $true
+    }
+    else { throw 'Unexpected runbook write.' }
+    $mock.MutationCount++
+}
+
+function Save-MockActiveZip {
+    param([string]$FunctionJson, [string]$FileName)
+    $path = Join-Path $backup $FileName
+    $zip = [IO.Compression.ZipFile]::Open($path, [IO.Compression.ZipArchiveMode]::Create)
+    try {
+        $writer = [IO.StreamWriter]::new($zip.CreateEntry('ExportAndGenerate/run.ps1').Open())
+        try { $writer.Write('# Previous synthetic code') }
+        finally { $writer.Dispose() }
+        if ($FunctionJson) {
+            $writer = [IO.StreamWriter]::new($zip.CreateEntry('ExportAndGenerate/function.json').Open())
+            try { $writer.Write($FunctionJson) }
+            finally { $writer.Dispose() }
+        }
+    }
+    finally { $zip.Dispose() }
+    $path
+}
+
+Set-Alias -Name Invoke-WebRequest -Value Invoke-MockWebRequest -Scope Script
+Set-Alias -Name Invoke-RestMethod -Value Invoke-MockRestMethod -Scope Script
+
+try {
+    $fixturePlanText = (& $updater -SubscriptionId $fixtureSubscription -ResourceGroupName reporting -BackupDirectory $backup -WhatIf *>&1) -join "`n"
+    foreach ($expected in 'report-auto', 'report-app', 'daily (enabled)', 'Timer disabled', $mock.FirstSchedule, $mock.SecondSchedule, 'reportstore') {
+        if (-not $fixturePlanText.Contains($expected)) { throw "Plan is missing $expected. $fixturePlanText" }
+    }
+    if ($fixturePlanText.Contains($mock.PrivateSetting) -or $fixturePlanText.Contains($mock.ResolvedSecondSchedule) -or (Test-Path -LiteralPath $backup)) { throw 'WhatIf wrote files or logged secret settings.' }
+
+    $errorText = try {
+        & $updater -SubscriptionId $fixtureSubscription -ResourceGroupName reporting -PublisherName report-app -BackupDirectory $backup -WhatIf 6>$null
+        throw 'Expected shared store scope check.'
+    }
+    catch { $_.Exception.Message }
+    if ($errorText -notlike "*shared templates*report-auto*") { throw "Shared store check failed. $errorText" }
+
+    $mock.IncludeLegacy = $true
+    $errorText = try {
+        & $updater -SubscriptionId $fixtureSubscription -ResourceGroupName reporting -BackupDirectory $backup -WhatIf 6>$null
+        throw 'Expected legacy plan guard.'
+    }
+    catch { $_.Exception.Message }
+    if ($errorText -notlike '*contains blocked publishers*') { throw "Legacy detection failed. $errorText" }
+    & $updater -SubscriptionId $fixtureSubscription -ResourceGroupName reporting -PublisherName report-app,report-app-second,report-auto -BackupDirectory $backup -WhatIf 6>$null
+
+    $mock.IncludeLegacy = $false
+    $mock.DenyBackup = $true
+    # A source checkout may lack Az.Accounts. Model the already packaged release instead.
+    $fixture = Join-Path $backup 'fixture'
+    New-Item -Path (Join-Path $fixture 'azure/function-app/Modules/Az.Accounts') -ItemType Directory -Force | Out-Null
+    New-Item -Path (Join-Path $fixture 'azure/function-app/ExportAndGenerate') -ItemType Directory -Force | Out-Null
+    $firstJson = '{"bindings":[{"name":"OldTimer","type":"timerTrigger","direction":"in","schedule":"0 35 8 * * Mon-Fri","useMonitor":false,"runOnStartup":false}],"previousProperty":"discard"}'
+    $secondJson = '{"bindings":[{"name":"OldTimer","type":"timerTrigger","direction":"in","schedule":"%REPORT_TIMER%"}]}'
+    $mock.OldZips['app-package'] = Save-MockActiveZip $firstJson first.zip
+    $mock.OldZips['second-app-package'] = Save-MockActiveZip $secondJson second.zip
+    Set-Content (Join-Path $fixture 'azure/function-app/ExportAndGenerate/run.ps1') '# New synthetic code'
+    Set-Content (Join-Path $fixture 'azure/function-app/ExportAndGenerate/function.json') '{"bindings":[{"name":"Timer","type":"timerTrigger","direction":"in","schedule":"0 0 2 * * *","useMonitor":true}],"releaseProperty":"keep"}'
+    Set-Content (Join-Path $fixture 'azure/Invoke-DashboardPipeline.ps1') '# Synthetic runbook'
+    Set-Content (Join-Path $fixture 'azure/Upload-Templates.ps1') @'
+[CmdletBinding(SupportsShouldProcess)]
+param($StorageAccountName, [securestring]$AccessToken)
+if ($PSCmdlet.ShouldProcess($StorageAccountName, 'Mock upload')) {
+    if ($mock.DeployedZips.Count -ne 2 -or -not $mock.RunbookPublished -or -not $AccessToken) {
+        throw 'Template publication prerequisites are missing.'
+    }
+    $mock.TemplatesPublished++
+}
+'@
+    Copy-Item -LiteralPath $updater -Destination $fixture
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot '../azure/PublisherOperations.ps1') -Destination (Join-Path $fixture 'azure')
+    $errorText = try {
+        & (Join-Path $fixture 'Update-AzureResources.ps1') -SubscriptionId $fixtureSubscription -ResourceGroupName reporting -BackupDirectory (Join-Path $backup 'rollback') -Confirm:$false 6>$null
+        throw 'Expected backup failure.'
+    }
+    catch { $_.Exception.Message }
+    if ($errorText -notlike '*List deployment blobs*Azure CLI exit 1*' -or $errorText.Contains($mock.PrivateSetting)) {
+        throw "Unexpected backup failure. $errorText"
+    }
+    if ($mock.MutationCount) { throw 'Updater mutated Azure before backup completed.' }
+    $mock.DenyBackup = $false
+    $scopeArguments = @{
+        SubscriptionId = $fixtureSubscription; ResourceGroupName = 'reporting'
+        BackupDirectory = (Join-Path $backup 'rollback'); Confirm = $false
+    }
+    $mock.MaintenanceOwner = @{ id = 'other-migration' }
+    $failure = try { & (Join-Path $fixture 'Update-AzureResources.ps1') @scopeArguments 6>$null; '' } catch { $_.Exception.Message }
+    if ($failure -notlike '*maintenance ownership*' -or $mock.MutationCount -or
+        $mock.MaintenanceOwner.id -ne 'other-migration' -or $mock.LockReleases) {
+        throw "Updater did not honor competing publisher maintenance. $failure"
+    }
+    $mock.MaintenanceOwner = $null
+    $mock.TemplateDrift = $true
+    $failure = try { & (Join-Path $fixture 'Update-AzureResources.ps1') @scopeArguments 6>$null; '' } catch { $_.Exception.Message }
+    if ($failure -notlike '*Templates changed since backup*' -or $mock.MutationCount -or
+        $mock.MaintenanceOwner -or $mock.LockReleases -ne 1) {
+        throw "Updater did not guard concurrently modified templates. $failure"
+    }
+    $mock.TemplateDrift = $false
+    $failureCases = @(
+        @{ Json = ''; Error = '*must contain one ExportAndGenerate/function.json*' }
+        @{ Json = '{'; Error = '*invalid function.json*' }
+        @{ Json = '{"bindings":[{"type":"timerTrigger"},{"type":"timerTrigger"}]}'; Error = '*must contain one valid timer trigger*' }
+        @{ Json = $firstJson.Replace('"runOnStartup":false', '"RunOnStartup":true'); Error = '*has runOnStartup enabled*' }
+        @{ Json = $firstJson.Replace('0 35 8', '0 36 8'); Error = '*different timer schedule*' }
+        @{ Json = $secondJson.Replace('%REPORT_TIMER%', '%UNRESOLVED%'); Error = '*without a verifiable timer schedule*' }
+    )
+    $goodPackage = $mock.OldZips['app-package']
+    for ($i = 0; $i -lt $failureCases.Count; $i++) {
+        $case = $failureCases[$i]
+        $mock.OldZips['app-package'] = Save-MockActiveZip $case.Json "bad-$i.zip"
+        $errorText = try {
+            & (Join-Path $fixture 'Update-AzureResources.ps1') -SubscriptionId $fixtureSubscription -ResourceGroupName reporting -BackupDirectory (Join-Path $backup 'rollback') -Confirm:$false 6>$null
+            throw 'Expected timer validation failure.'
+        }
+        catch { $_.Exception.Message }
+        if ($errorText -notlike $case.Error -or $mock.MutationCount) {
+            throw "Unexpected timer validation result. $errorText"
+        }
+    }
+    $mock.OldZips['app-package'] = $goodPackage
+    $result = & (Join-Path $fixture 'Update-AzureResources.ps1') -SubscriptionId $fixtureSubscription -ResourceGroupName reporting -BackupDirectory (Join-Path $backup 'rollback') -Confirm:$false 6>$null
+    if ($result.Status -ne 'Deployed' -or $result.RefreshVerified -or $result.PublisherIds.Count -ne 3 -or
+        $mock.MutationCount -ne 4 -or $mock.TemplatesPublished -ne 1 -or
+        -not (Test-Path -LiteralPath (Join-Path $result.BackupPath 'backup.json') -PathType Leaf)) {
+        throw 'Confirmed dual update did not produce the expected receipt.'
+    }
+    if ($mock.DeployedZips['app-package'] -eq $mock.DeployedZips['second-app-package']) {
+        throw 'The updater deployed the same candidate path to both Function Apps.'
+    }
+    foreach ($container in 'app-package','second-app-package') {
+        $zip = [IO.Compression.ZipFile]::OpenRead($mock.DeployedZips[$container])
+        try {
+            $reader = [IO.StreamReader]::new($zip.GetEntry('ExportAndGenerate/function.json').Open())
+            try { $definition = $reader.ReadToEnd() | ConvertFrom-Json -AsHashtable }
+            finally { $reader.Dispose() }
+        }
+        finally { $zip.Dispose() }
+        $binding = $definition['bindings'][0]
+        if ($definition['releaseProperty'] -cne 'keep' -or $definition.Contains('previousProperty') -or $binding['name'] -cne 'Timer') {
+            throw 'Timer customization did not retain the release function definition.'
+        }
+        if ($container -eq 'app-package') {
+            if ($binding['schedule'] -cne $mock.FirstSchedule -or $binding['useMonitor'] -ne $false -or $binding['runOnStartup'] -ne $false) {
+                throw 'The first candidate lost the existing literal timer settings.'
+            }
+        }
+        elseif ($binding['schedule'] -cne $mock.SecondSchedule -or $binding.Contains('useMonitor') -or $binding.Contains('runOnStartup')) {
+            throw 'The second candidate lost the existing app-setting reference or timer defaults.'
+        }
+    }
+    Write-Output 'Azure updater discovery, WhatIf, per-app timer preservation, legacy plan and pre-write checks passed.'
+}
+finally {
+    if (Test-Path -LiteralPath $backup) { Remove-Item -LiteralPath $backup -Recurse -Force }
+}

@@ -196,6 +196,9 @@ $Script:PipelineCurrentStageEnteredOnUtc = $Script:PipelineStartedOnUtc
 $Script:PipelineNormalizedPayloadCacheHit = $null
 $Script:PipelineExecutionHostDescriptor = Resolve-PipelineExecutionHostDescriptor
 $Script:PipelineExecutionHost = [string]$Script:PipelineExecutionHostDescriptor.Name
+$Script:PipelineFunctionRuntimeSha256 = if ($Script:PipelineExecutionHost -eq 'FunctionApp' -and $PSCommandPath) {
+	(Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash.ToLowerInvariant()
+}
 $Script:PipelineMemorySamples = [System.Collections.Generic.List[object]]::new()
 $Script:PipelinePeakWorkingSetMb = 0.0
 $Script:PipelinePeakWorkingSetStage = $null
@@ -2129,6 +2132,9 @@ function Invoke-WebRequestWithRetry {
 		[ValidateRange(1, 3600)]
 		[int]$TimeoutSec,
 
+		[ValidateRange(1, 3600)]
+		[int]$OperationTimeoutSec,
+
 		[Parameter(Mandatory = $false)]
 		[switch]$RetryTransientTransportFailures
 	)
@@ -2152,6 +2158,7 @@ function Invoke-WebRequestWithRetry {
 			if ($InFile) { $webParams['InFile'] = $InFile }
 			if ($ContentType) { $webParams['ContentType'] = $ContentType }
 			if ($PSBoundParameters.ContainsKey('TimeoutSec')) { $webParams['TimeoutSec'] = $TimeoutSec }
+			if ($PSBoundParameters.ContainsKey('OperationTimeoutSec')) { $webParams['OperationTimeoutSeconds'] = $OperationTimeoutSec }
 
 			return Invoke-WebRequest @webParams
 		}
@@ -22543,7 +22550,7 @@ function ConvertTo-NormalizedData {
 		PayloadPath = $writerCloseResult.PayloadPath
 	}
 }
-# ArtifactFingerprint: 9790ed53c45a8ebdbbe422539594e81d96dfe26a4c05b04ae7c38687a9d2bda7
+# ArtifactFingerprint: 865ddd01869ce27b4a8fa0743435279f882ea13442616cac3d267df4f1c842ba
 
 
 
@@ -22741,7 +22748,7 @@ function Get-PipelineStatusSnapshot {
 
 	$name = $Script:PipelineStatusBlobName
 	try {
-		$response = Invoke-WebRequestWithRetry -Uri "https://$AccountName.blob.core.windows.net/$($Script:BlobContainers.Dashboards)/$name" -Method Get -Headers (Get-BlobHeader -StorageToken $StorageToken)
+		$response = Invoke-WebRequest -Uri "https://$AccountName.blob.core.windows.net/$($Script:BlobContainers.Dashboards)/$name" -Method Get -Headers (Get-BlobHeader -StorageToken $StorageToken) -ConnectionTimeoutSeconds 10 -OperationTimeoutSeconds 10 -ErrorAction Stop
 	}
 	catch {
 		if ((Get-BlobErrorStatusCode -ErrorRecord $_) -eq 404) { return @{ ETag = $null; Status = $null } }
@@ -22751,6 +22758,7 @@ function Get-PipelineStatusSnapshot {
 	if (-not $etag) { throw 'Pipeline status returned no ETag.' }
 	return @{
 		ETag = $etag
+		Sha256 = [string]($response.Headers['x-ms-meta-sha256'] | Select-Object -First 1)
 		Status = $response.Content | ConvertFrom-Json -AsHashtable -DateKind String
 	}
 }
@@ -22784,6 +22792,8 @@ function Write-PipelineExecutionStatus {
 	}
 
 	$statusFilePath = Join-Path ([System.IO.Path]::GetTempPath()) ("pipeline-status-{0}.json" -f $Script:PipelineRunId)
+	$terminal = $Status -ne 'running'
+	$operation = 'prepare status'
 
 	try {
 		$memorySnapshot = Add-PipelineMemorySample -Sample (Get-PipelineMemorySnapshot -Label ("status:" + $Stage))
@@ -22811,6 +22821,14 @@ function Write-PipelineExecutionStatus {
 			memoryTimelineTail = @($Script:PipelineMemorySamples)
 		}
 
+		$functionAppName = [Environment]::GetEnvironmentVariable('WEBSITE_SITE_NAME')
+		if ($Script:PipelineExecutionHost -eq 'FunctionApp' -and $functionAppName -match '^[a-z0-9-]{2,60}$') {
+			$statusDocument.functionAppName = $functionAppName
+			if ($Script:PipelineFunctionRuntimeSha256) {
+				$statusDocument.functionRuntimeSha256 = $Script:PipelineFunctionRuntimeSha256
+			}
+		}
+
 		if ($Status -ne 'running') {
 			$statusDocument.exportGeneration = $Script:CommittedExportGeneration
 			$statusDocument.publicationOutcome = $Script:DashboardPublicationOutcome
@@ -22835,6 +22853,8 @@ function Write-PipelineExecutionStatus {
 
 		$statusDocument | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $statusFilePath -Encoding utf8
 		for ($attempt = 0; $attempt -lt 3; $attempt++) {
+			$operation = 'read current status'
+			if ($terminal) { Write-Host "  [status:$Status] $operation (attempt $($attempt + 1))" }
 			$snapshot = Get-PipelineStatusSnapshot -AccountName $AccountName -StorageToken $StorageToken
 			$conditions = @{ 'If-None-Match' = '*' }
 			if ($snapshot.ETag) {
@@ -22849,17 +22869,33 @@ function Write-PipelineExecutionStatus {
 				$conditions = @{ 'If-Match' = $snapshot.ETag }
 			}
 			try {
-				Set-BlobContent -AccountName $AccountName -Container $Script:BlobContainers.Dashboards -BlobName $Script:PipelineStatusBlobName -SourcePath $statusFilePath -StorageToken $StorageToken -ContentType 'application/json' -AccessTier $Script:BlobAccessTiers.Dashboards -Conditions $conditions
+				$operation = 'write status'
+				if ($terminal) { Write-Host "  [status:$Status] $operation" }
+				Set-BlobContent -AccountName $AccountName -Container $Script:BlobContainers.Dashboards -BlobName $Script:PipelineStatusBlobName -SourcePath $statusFilePath -StorageToken $StorageToken -ContentType 'application/json' -AccessTier $Script:BlobAccessTiers.Dashboards -Conditions $conditions -BoundedStatusRequest
+				if ($terminal) { Write-Host "  [status:$Status] write acknowledged" }
 				return $true
 			}
 			catch {
-				if ((Get-BlobErrorStatusCode -ErrorRecord $_) -ne 412) { throw }
+				$writeError = $_
+				$code = Get-BlobErrorStatusCode -ErrorRecord $writeError
+				if ($code -eq 412) { continue }
+				if (-not $code -or $code -in 408,500,502,503,504) {
+					# An interrupted PUT may have committed before losing the response.
+					$operation = 'verify status after write failure'
+					if ($terminal) { Write-Host "  [status:$Status] $operation" }
+					$observed = Get-PipelineStatusSnapshot -AccountName $AccountName -StorageToken $StorageToken
+					if ($observed['Sha256'] -ceq (Get-FileSha256Hex -Path $statusFilePath)) { return $true }
+				}
+				throw $writeError
 			}
 		}
 		return $false
 	}
 	catch {
-		Write-Verbose ("Pipeline status write failed: {0}" -f $_.Exception.Message)
+		if ($terminal) {
+			Write-Warning ("Terminal pipeline status could not {0} ({1}). Inspect the publication receipt for committed roots." -f $operation, $_.Exception.GetType().Name)
+		}
+		else { Write-Verbose ("Pipeline status write failed: {0}" -f $_.Exception.Message) }
 		return $false
 	}
 	finally {
@@ -23148,7 +23184,9 @@ function Get-BlobContent {
 		[string]$DestinationPath,
 
 		[Parameter(Mandatory = $true)]
-		[string]$StorageToken
+		[string]$StorageToken,
+
+		[switch]$VerifiedReplay
 	)
 
 	$baseUrl = "https://$AccountName.blob.core.windows.net"
@@ -23160,7 +23198,14 @@ function Get-BlobContent {
 		New-Item -Path $parentDir -ItemType Directory -Force | Out-Null
 	}
 
-	Invoke-WebRequestWithRetry -Uri $uri -Headers $headers -Method Get -OutFile $DestinationPath | Out-Null
+	$request = @{ Uri = $uri; Headers = $headers; Method = 'Get'; OutFile = $DestinationPath }
+	if ($VerifiedReplay) {
+		$request.TimeoutSec = 30
+		$request.OperationTimeoutSec = 20
+		$request.MaxRetries = 2
+		$request.RetryTransientTransportFailures = $true
+	}
+	Invoke-WebRequestWithRetry @request | Out-Null
 }
 
 function Get-BlobTextContent {
@@ -23226,7 +23271,9 @@ function Set-BlobContent {
 		[ValidateSet('Hot', 'Cool', 'Cold', 'Archive')]
 		[string]$AccessTier,
 
-		[hashtable]$Conditions = @{}
+		[hashtable]$Conditions = @{},
+
+		[switch]$BoundedStatusRequest
 	)
 
 	$baseUrl = "https://$AccountName.blob.core.windows.net"
@@ -23239,7 +23286,12 @@ function Set-BlobContent {
 	}
 	foreach ($name in $Conditions.Keys) { $headers[$name] = $Conditions[$name] }
 
-	Invoke-WebRequestWithRetry -Uri $uri -Method Put -Headers $headers -InFile $SourcePath -ContentType $ContentType | Out-Null
+	if ($BoundedStatusRequest) {
+		Invoke-WebRequest -Uri $uri -Method Put -Headers $headers -InFile $SourcePath -ContentType $ContentType -ConnectionTimeoutSeconds 10 -OperationTimeoutSeconds 10 -ErrorAction Stop | Out-Null
+	}
+	else {
+		Invoke-WebRequestWithRetry -Uri $uri -Method Put -Headers $headers -InFile $SourcePath -ContentType $ContentType | Out-Null
+	}
 }
 
 function Get-DashboardBlobContentType {
@@ -23309,7 +23361,8 @@ function Remove-Blob {
 	$headers = Get-BlobHeader -StorageToken $StorageToken
 
 	try {
-		Invoke-WebRequestWithRetry -Uri $uri -Headers $headers -Method Delete | Out-Null
+		# Cleanup follows a verified commit. Leave remaining blobs for a later run on failure.
+		Invoke-WebRequest -Uri $uri -Headers $headers -Method Delete -ConnectionTimeoutSeconds 10 -OperationTimeoutSeconds 10 -ErrorAction Stop | Out-Null
 	}
 	catch {
 		$statusCode = Get-BlobErrorStatusCode -ErrorRecord $_
@@ -23374,7 +23427,7 @@ function Invoke-DashboardPublicationLease {
 		$headers['x-ms-proposed-lease-id'] = $LeaseId
 	}
 	else { $headers['x-ms-lease-id'] = $LeaseId }
-	Invoke-WebRequest -Uri "https://$AccountName.blob.core.windows.net/$($Script:BlobContainers.Dashboards)/$BlobName`?comp=lease" -Method Put -Headers $headers -ErrorAction Stop | Out-Null
+	Invoke-WebRequest -Uri "https://$AccountName.blob.core.windows.net/$($Script:BlobContainers.Dashboards)/$BlobName`?comp=lease" -Method Put -Headers $headers -ConnectionTimeoutSeconds 10 -OperationTimeoutSeconds 10 -ErrorAction Stop | Out-Null
 }
 
 function Start-DashboardPublicationLock {
@@ -23402,7 +23455,7 @@ function Start-DashboardPublicationLock {
 						try {
 							foreach ($blob in $State.Names.ToArray()) {
 								$headers = @{ Authorization = "Bearer $($State.StorageToken)"; 'x-ms-version' = '2020-10-02'; 'x-ms-date' = [datetime]::UtcNow.ToString('R'); 'x-ms-lease-action' = 'renew'; 'x-ms-lease-id' = $State.LeaseId }
-								Invoke-WebRequest -Uri "https://$($State.AccountName).blob.core.windows.net/$Container/$blob`?comp=lease" -Method Put -Headers $headers -TimeoutSec 10 -ErrorAction Stop | Out-Null
+								Invoke-WebRequest -Uri "https://$($State.AccountName).blob.core.windows.net/$Container/$blob`?comp=lease" -Method Put -Headers $headers -ConnectionTimeoutSeconds 10 -OperationTimeoutSeconds 10 -ErrorAction Stop | Out-Null
 							}
 						}
 						catch { $State.Failed = $true; break }
@@ -23483,7 +23536,7 @@ function Get-ExportPublicationSnapshot {
 
 	# A single GET binds the manifest and the CAS token to the same generation.
 	try {
-		$response = Invoke-WebRequestWithRetry -Uri "https://$AccountName.blob.core.windows.net/$($Script:BlobContainers.Exports)/_publication/exports.current.json" -Method Get -Headers (Get-BlobHeader -StorageToken $StorageToken)
+		$response = Invoke-WebRequestWithRetry -Uri "https://$AccountName.blob.core.windows.net/$($Script:BlobContainers.Exports)/_publication/exports.current.json" -Method Get -Headers (Get-BlobHeader -StorageToken $StorageToken) -TimeoutSec 10 -OperationTimeoutSec 10 -MaxRetries 2 -RetryTransientTransportFailures
 	}
 	catch {
 		if ((Get-BlobErrorStatusCode -ErrorRecord $_) -eq 404) { return [pscustomobject]@{ ETag = $null; Manifest = $null } }
@@ -23503,7 +23556,7 @@ function Receive-ExportGeneration {
 	Assert-ExportGenerationManifest -Manifest $Snapshot.Manifest
 	foreach ($file in $Snapshot.Manifest.Files) {
 		$path = if ($VerifyOnly) { Join-Path $DestinationPath verify-replay } else { Join-Path $DestinationPath $file.Name }
-		Get-BlobContent -AccountName $AccountName -Container $Script:BlobContainers.Exports -BlobName $file.BlobName -DestinationPath $path -StorageToken $StorageToken
+		Get-BlobContent -AccountName $AccountName -Container $Script:BlobContainers.Exports -BlobName $file.BlobName -DestinationPath $path -StorageToken $StorageToken -VerifiedReplay:$VerifyOnly
 		if ((Get-Item -LiteralPath $path).Length -ne $file.Length -or (Get-FileSha256Hex -Path $path) -cne $file.Sha256) {
 			throw 'Export generation verification failed; no legacy fallback is permitted.'
 		}
@@ -23556,7 +23609,9 @@ function Publish-ExportGeneration {
 		if ($identical -and $files.Count -eq $previous.Count) {
 			# Verify stored bytes one member at a time. The final pointer read
 			# is the no-write equivalent of the changed generation's CAS.
+			Write-Host "  [publication] Verifying unchanged export generation ($($files.Count) files)."
 			Receive-ExportGeneration -AccountName $AccountName -StorageToken $StorageToken -Snapshot $Snapshot -DestinationPath $scratch -VerifyOnly
+			Write-Host '  [publication] Checking the unchanged export pointer.'
 			$current = Get-ExportPublicationSnapshot -AccountName $AccountName -StorageToken $StorageToken
 			if ($null -eq $current.Manifest -or $current.ETag -cne $Snapshot.ETag -or $current.Manifest.Generation -cne $Snapshot.Manifest.Generation) {
 				throw 'Export generation changed during replay.'
@@ -23726,6 +23781,7 @@ function Export-ToBlobStorage {
 
 	# Upload dashboard output bundle
 	if (Test-Path $DashboardPath) {
+		Write-Host '  [publication] Export generation confirmed. Preparing dashboard publication.'
 		$resolvedDashboardRoot = if ([string]::IsNullOrWhiteSpace($DashboardRootPath)) {
 			Split-Path -Path $DashboardPath -Parent
 		}
@@ -23806,6 +23862,7 @@ function Export-ToBlobStorage {
 			Assert-DashboardPublicationLock -Lock $publicationLock
 			Set-BlobContent -AccountName $AccountName -Container $Script:BlobContainers.Dashboards -BlobName ($recoveryPrefix + 'candidate.manifest.json') -SourcePath $manifestPath -StorageToken $StorageToken -ContentType 'application/json' -Conditions @{'If-None-Match' = '*'}
 			$verifiedAssetCount = 0
+			$artifactHashes = @{}
 			foreach ($dashboardFile in ($dashboardFiles | Where-Object { $_.BlobName -notin $Script:DashboardTrackedBlobNames } | Sort-Object BlobName)) {
 				if ($dashboardFile.BlobName -notmatch '\.assets/generations/[0-9a-f]{32}/') { throw 'Hosted publication refuses mutable asset paths.' }
 				if ($existingNames -contains $dashboardFile.BlobName) { throw "Generation asset already exists: $($dashboardFile.BlobName)" }
@@ -23813,7 +23870,9 @@ function Export-ToBlobStorage {
 				Set-BlobContent -AccountName $AccountName -Container $Script:BlobContainers.Dashboards -BlobName $dashboardFile.BlobName -SourcePath $dashboardFile.FullName -StorageToken $StorageToken -ContentType (Get-DashboardBlobContentType -BlobName $dashboardFile.BlobName) -AccessTier $Script:BlobAccessTiers.Dashboards -Conditions @{'If-None-Match' = '*'}
 				$verificationPath = Join-Path $backupRoot 'verified-asset'
 				Get-BlobContent -AccountName $AccountName -Container $Script:BlobContainers.Dashboards -BlobName $dashboardFile.BlobName -DestinationPath $verificationPath -StorageToken $StorageToken
-				if ((Get-FileSha256Hex -Path $verificationPath) -ne (Get-FileSha256Hex -Path $dashboardFile.FullName)) { throw "Staged asset hash mismatch: $($dashboardFile.BlobName)" }
+				$assetHash = Get-FileSha256Hex -Path $dashboardFile.FullName
+				if ((Get-FileSha256Hex -Path $verificationPath) -ne $assetHash) { throw "Staged asset hash mismatch: $($dashboardFile.BlobName)" }
+				$artifactHashes[$dashboardFile.BlobName] = $assetHash
 				$verifiedAssetCount++
 			}
 			if ($verifiedAssetCount -ne $manifestAssets.Count) { throw 'Staged asset manifest count mismatch.' }
@@ -23833,6 +23892,7 @@ function Export-ToBlobStorage {
 				$rootHash = Get-FileSha256Hex -Path $dashboardFile.FullName
 				if ((Get-FileSha256Hex -Path (Join-Path $backupRoot 'verified-root')) -ne $rootHash) { throw 'Published root hash mismatch.' }
 				$verifiedRoots[$dashboardFile.BlobName] = $rootHash
+				$artifactHashes[$dashboardFile.BlobName] = $rootHash
 			}
 			$Script:DashboardPublicationOutcome = 'DashboardPublished'
 			if ($PublicationRunId) {
@@ -23844,6 +23904,7 @@ function Export-ToBlobStorage {
 						exportGeneration = $Script:CommittedExportGeneration
 						sourceHealth = $PublicationSourceHealth
 						rootSha256 = $verifiedRoots
+						artifactSha256 = $artifactHashes
 					}
 					Write-DashboardPublicationReceipt -Lock $publicationLock -ExistingNames $existingNames -WorkPath $backupRoot -Receipt $receipt
 				}
@@ -24867,10 +24928,18 @@ catch {
 		[string]$_
 	}
 
+	# PowerShell's web error record can include request headers when the host renders it.
+	if (-not [string]::IsNullOrWhiteSpace($storageToken)) {
+		$failureMessage = $failureMessage.Replace($storageToken, '[redacted]')
+	}
+	$failureStack = ([string]$_.ScriptStackTrace)
+	if (-not [string]::IsNullOrWhiteSpace($storageToken)) {
+		$failureStack = $failureStack.Replace($storageToken, '[redacted]')
+	}
 	if (-not [string]::IsNullOrWhiteSpace($StorageAccountName) -and -not [string]::IsNullOrWhiteSpace($storageToken)) {
 		[void](Write-PipelineExecutionStatus -AccountName $StorageAccountName -StorageToken $storageToken -Status 'failed' -Message $failureMessage -AdditionalProperties @{
 				error = $failureMessage
-				stackTrace = [string]$_.ScriptStackTrace
+				stackTrace = $failureStack
 			publicationOutcome = $Script:DashboardPublicationOutcome
 			})
 	}
@@ -24878,14 +24947,14 @@ catch {
 	Write-Output "========================================"
 	Write-Output "  Pipeline Failed!"
 	Write-Output "========================================"
-	Write-Output "Error: $_"
+	Write-Output "Error: $failureMessage"
 	Write-Output "Stack trace:"
-	Write-Output $_.ScriptStackTrace
+	Write-Output $failureStack
 
 	# Cleanup on failure
 	if ($tempRoot -and (Test-Path $tempRoot)) {
 		Remove-Item -Path $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
 	}
 
-	throw
+	throw $failureMessage
 }

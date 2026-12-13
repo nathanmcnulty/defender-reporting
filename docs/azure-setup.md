@@ -16,6 +16,8 @@ The Caddy startup script derives dependencies using the same shared dependency p
 
 This page covers the Azure-specific parts of the project: permissions, authentication choices, infrastructure provisioning, and the optional Entra-protected Container App host.
 
+For an existing deployment, use the [Azure updater](azure-update.md) from the release ZIP.
+
 ## What the Azure provisioning script creates
 
 `Setup-AzureResources.ps1` provisions infrastructure using one of two mutually exclusive compute types:

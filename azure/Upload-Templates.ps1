@@ -21,6 +21,9 @@
 .PARAMETER MetadataPath
     Optional path for a JSON manifest describing the published template tree.
 
+.PARAMETER AccessToken
+    Optional Azure Storage token from an already selected identity.
+
 .EXAMPLE
     .\azure\Upload-Templates.ps1 -StorageAccountName "stdefenderreporting"
 #>
@@ -37,7 +40,9 @@ param(
     [string]$TemplatesPath,
 
     [Parameter(Mandatory = $false)]
-    [string]$MetadataPath
+    [string]$MetadataPath,
+
+    [securestring]$AccessToken
 )
 
 Set-StrictMode -Version Latest
@@ -428,7 +433,12 @@ if (-not $PSCmdlet.ShouldProcess(("$StorageAccountName/$ContainerName"), ("Uploa
 }
 
 Write-Output 'Authenticating to Azure Storage...'
-$storageToken = Get-DashboardTemplatePublishStorageAccessToken
+$storageToken = if ($AccessToken) {
+    ConvertTo-DashboardTemplatePublishPlainTextToken -Token $AccessToken
+}
+else {
+    Get-DashboardTemplatePublishStorageAccessToken
+}
 
 Write-Output ("Uploading dashboard templates to '{0}' container..." -f $ContainerName)
 foreach ($templateFile in $publishState.Files) {
@@ -447,4 +457,4 @@ foreach ($templateFile in $publishState.Files) {
 Write-Output ("Published dashboard templates to: https://{0}.blob.core.windows.net/{1}/" -f $StorageAccountName, $ContainerName)
 Write-Output 'The dashboard pipeline runbook and Function App will download these templates at generation time.'
 
-# ArtifactFingerprint: 8d91a4eca0a350be723ec561573f019e35bfccd3c41aab6c444f31973a00c11f
+# ArtifactFingerprint: f565b9c51f1db91b8ea6e33df6714f817a296938d6d199060ca07664eacab04d

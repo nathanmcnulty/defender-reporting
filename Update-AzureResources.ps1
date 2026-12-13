@@ -1,0 +1,273 @@
+#Requires -Version 7.6
+<#
+.SYNOPSIS
+    Discovers and updates existing Defender Reporting publishers.
+.EXAMPLE
+    ./Update-AzureResources.ps1 -SubscriptionId <guid> -ResourceGroupName rg-reporting -WhatIf
+#>
+[CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'High')]
+param(
+    [Parameter(Mandatory)][guid]$SubscriptionId,
+    [Parameter(Mandatory)][ValidatePattern('^[a-zA-Z0-9_.()-]{1,90}(?<!\.)$')][string]$ResourceGroupName,
+    [string[]]$PublisherName,
+    [string]$BackupDirectory = (Join-Path $PWD 'defender-reporting-backups')
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+. (Join-Path $PSScriptRoot 'azure/PublisherOperations.ps1')
+
+Get-Command az -ErrorAction Stop | Out-Null
+$scope = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroupName"
+$repeat = 'Rerun with -PublisherName to select the publishers you intend to update.'
+$resources = Invoke-UpdateAzureCli -Arguments @('resource','list','--resource-group',$ResourceGroupName,'--output','json') -Operation 'List resource group'
+$publishers = @(foreach ($resource in $resources) {
+    if ($resource['id'] -notlike "$scope/providers/*") { throw 'Azure returned a resource outside the requested group.' }
+    Get-ReportingPublisher -Resource $resource
+})
+$reportingApps = @($publishers | Where-Object Package)
+foreach ($app in $reportingApps) {
+    if (@($reportingApps | Where-Object { $_.Package.Account -eq $app.Package.Account -and
+                $_.Package.Container -eq $app.Package.Container }).Count -gt 1) {
+        $app.Blocked = 'Multiple detected Function Apps use the same deployment container.'
+    }
+}
+if (-not $publishers.Count) { throw 'No Defender Reporting publishers were identified in the resource group.' }
+foreach ($publisher in $publishers) {
+    $selection = if ($PublisherName -and $publisher.Name -notin $PublisherName) { 'Not selected' }
+    elseif ($publisher.Blocked) { "Blocked. $($publisher.Blocked)" }
+    elseif ($publisher.Package) { "Deploy Function ZIP to $($publisher.Package.Account)/$($publisher.Package.Container)" }
+    else { 'Publish reporting runbook' }
+    Write-Host ("{0} [{1}] | {2} | {3} | Storage {4} | {5}" -f $publisher.Name, $publisher.Kind, $publisher.Schedule,
+        $publisher.DeliveryMode, ($publisher.Storage -join ', '), $selection)
+}
+foreach ($name in $PublisherName) {
+    if (@($publishers | Where-Object Name -EQ $name).Count -ne 1) { throw "Publisher name '$name' is missing or ambiguous." }
+}
+$selected = @($publishers | Where-Object { -not $PublisherName -or $_.Name -in $PublisherName })
+if ($selected | Where-Object Blocked) { throw "The selected set contains blocked publishers. $repeat" }
+$stores = @($selected.Storage | Sort-Object -Unique)
+foreach ($publisher in ($publishers | Where-Object { $_ -notin $selected })) {
+    foreach ($account in $publisher.Storage) {
+        if ($account -in $stores) {
+            throw "Updating shared templates in '$account' would also affect unselected publisher '$($publisher.Name)'. Select all publishers that share the store, or complete the migration first."
+        }
+    }
+}
+$groupStores = @($resources | Where-Object { $_['type'] -eq 'Microsoft.Storage/storageAccounts' } |
+    ForEach-Object { $_['name'] })
+$otherStores = @($stores | Where-Object { $_ -notin $groupStores })
+if ($otherStores.Count) {
+    $storageAccounts = Invoke-UpdateAzureCli -Arguments @('storage','account','list','--output','json') -Operation 'Verify reporting storage accounts outside the group'
+    foreach ($account in $otherStores) {
+        if ($account -notin @($storageAccounts | ForEach-Object { $_['name'] })) {
+            throw "Reporting storage account '$account' is not visible in the selected subscription."
+        }
+    }
+}
+
+$releaseMarker = Join-Path $PSScriptRoot 'azure/release-version.txt'
+$runbookPath = Join-Path $PSScriptRoot 'azure/Invoke-DashboardPipeline.ps1'
+$templatePublisher = Join-Path $PSScriptRoot 'azure/Upload-Templates.ps1'
+$prebuiltApp = Join-Path $PSScriptRoot 'azure/function-app'
+$functionBuilder = Join-Path $PSScriptRoot 'build/Build-FunctionAppPackage.ps1'
+$localVersion = if (Test-Path -LiteralPath $releaseMarker -PathType Leaf) { (Get-Content -LiteralPath $releaseMarker -Raw).Trim() } else { 'local source' }
+$usesAutomation = $selected.Kind -contains 'Automation'
+$usesFunction = $selected.Kind -contains 'Function'
+$reportedVersion = if ($usesAutomation) { (Get-FileHash -LiteralPath $runbookPath -Algorithm SHA256).Hash }
+if (-not (Test-Path -LiteralPath $templatePublisher -PathType Leaf)) { throw 'The Azure template publisher is missing.' }
+if ($usesFunction -and -not (Test-Path -LiteralPath $functionBuilder -PathType Leaf) -and
+    (-not (Test-Path -LiteralPath (Join-Path $prebuiltApp 'ExportAndGenerate/run.ps1') -PathType Leaf) -or
+     -not (Test-Path -LiteralPath (Join-Path $prebuiltApp 'Modules/Az.Accounts') -PathType Container))) {
+    throw 'Incomplete Function App package. Use the extracted Azure release ZIP.'
+}
+
+Write-Host "Subscription $SubscriptionId, resource group $ResourceGroupName"
+Write-Host "Release $localVersion"
+Write-Host "Replace dashboard templates in $($stores -join ', '). Existing schedules, identities and configuration stay in place."
+if ($usesFunction) { Write-Host 'Function deployment can restart the selected app.' }
+Write-Host "Create rollback files under $BackupDirectory before deploying."
+if (-not $PSCmdlet.ShouldProcess("$ResourceGroupName ($($selected.Name -join ', '))", "Back up and update Defender Reporting to $localVersion")) { return }
+
+$backup = Join-Path $BackupDirectory ([guid]::NewGuid().ToString('N'))
+if ($IsWindows) {
+    [IO.Directory]::CreateDirectory($backup) | Out-Null
+}
+else {
+    $privateMode = [IO.UnixFileMode]::UserRead -bor [IO.UnixFileMode]::UserWrite -bor [IO.UnixFileMode]::UserExecute
+    [IO.Directory]::CreateDirectory($backup, $privateMode) | Out-Null
+}
+Write-Host "Rollback files: $backup"
+& $templatePublisher -StorageAccountName $stores[0] -WhatIf
+$previous = [Collections.Generic.List[object]]::new()
+$updates = [Collections.Generic.List[object]]::new()
+$releaseZip = Join-Path $backup 'release-function.zip'
+$functionCandidates = @{}
+
+if ($usesFunction) {
+    if (Test-Path -LiteralPath $functionBuilder -PathType Leaf) {
+        & $functionBuilder -OutputPath $releaseZip
+    }
+    else {
+        Compress-Archive -Path (Join-Path $prebuiltApp '*') -DestinationPath $releaseZip
+    }
+}
+if ($usesAutomation) {
+    $token = Invoke-UpdateAzureCli -Arguments @('account','get-access-token','--resource','https://management.azure.com/','--query','accessToken','--output','tsv') -Operation 'Get ARM access token' -Raw
+}
+foreach ($publisher in $selected) {
+    $backupPath = Join-Path $backup "$($publisher.Kind)-$($publisher.Name)"
+    New-Item -ItemType Directory -Path $backupPath | Out-Null
+    if ($publisher.Kind -eq 'Automation') {
+        $path = Join-Path $backupPath 'runbook.ps1'
+        $content = Get-UpdateRunbookContent -Id $publisher.Id -AccessToken $token
+        if ([string]::IsNullOrWhiteSpace($content)) { throw "Published runbook backup is empty for $($publisher.Name)." }
+        [IO.File]::WriteAllText($path, $content)
+    }
+    else {
+        $path = Join-Path $backupPath 'released-package.zip'
+        $originalPackage = Save-UpdateFunctionPackage -Publisher $publisher -Path $path -PassThru
+        $candidate = Join-Path $backupPath 'candidate-function.zip'
+        New-UpdateFunctionCandidate -Publisher $publisher -ActivePath $path -ReleasePath $releaseZip -Destination $candidate -Confirm:$false
+        $functionCandidates[$publisher.Id] = @{
+            Path = $candidate
+            FileHashes = Get-UpdateFunctionPackageFileHash -Path $candidate
+            OriginalRevision = $originalPackage.Identity
+        }
+    }
+    $previous.Add([ordered]@{ id = $publisher.Id; path = $path; sha256 = (Get-FileHash -LiteralPath $path).Hash })
+}
+
+foreach ($account in $stores) {
+    # Map blobs to local ordinal file names. Storage blob names are never local paths.
+    $folder = Join-Path $backup "templates-$account"
+    New-Item -ItemType Directory -Path $folder | Out-Null
+    $blobs = Invoke-UpdateAzureCli -Arguments @('storage','blob','list','--auth-mode','login','--account-name',$account,
+        '--container-name','templates','--num-results=*','--output','json') -Operation "List template backups for $account"
+    $index = 0
+    foreach ($blob in $blobs) {
+        $path = Join-Path $folder ('{0:D4}.blob' -f $index++)
+        $etag = $blob['properties']['etag']
+        if (-not $etag) { throw "Azure did not return an ETag for a template in $account." }
+        Save-UpdateBlob -Account $account -Container 'templates' -Name $blob['name'] -Path $path -ETag $etag
+        $previous.Add([ordered]@{ store = $account; container = 'templates'; blob = $blob['name']; path = $path
+            sha256 = (Get-FileHash -LiteralPath $path).Hash; etag = $etag; contentSettings = $blob['properties']['contentSettings']; metadata = $blob['metadata'] })
+    }
+}
+ConvertTo-Json -InputObject @($previous.ToArray()) -Depth 8 | Set-Content -LiteralPath (Join-Path $backup 'backup.json')
+
+# Fence ordinary updates and migrations on the same reporting store.
+$storageToken = Invoke-UpdateAzureCli -Arguments @('account','get-access-token','--resource','https://storage.azure.com/','--query','accessToken','--output','tsv') -Operation 'Get storage access token' -Raw
+$secureStorageToken = [Net.NetworkCredential]::new('', $storageToken).SecurePassword
+$storageToken = $null
+$owner = [guid]::NewGuid().ToString('N')
+$lockBody = @{ id = $owner; operation = 'PublisherUpdate'; startedOnUtc = [datetime]::UtcNow.ToString('o'); publishers = $selected.Id } | ConvertTo-Json -Compress
+$attemptedLocks = [Collections.Generic.List[string]]::new()
+try {
+    foreach ($account in $stores) {
+        $attemptedLocks.Add($account)
+        $acquired = Invoke-ReportingBlobRequest -AccessToken $secureStorageToken -Store $account -Container dashboards `
+            -Method Put -Conditions @{ 'If-None-Match' = '*' } -Body $lockBody
+        if ($acquired.StatusCode -ne 201) { throw "Could not acquire maintenance ownership on '$account' (HTTP $($acquired.StatusCode)). Check for a migration or another update." }
+    }
+    foreach ($publisher in $selected) {
+        if ($publisher.Kind -eq 'Automation') {
+            $saved = $previous | Where-Object { $_['id'] -eq $publisher.Id } | Select-Object -First 1
+            if ((Get-UpdateRunbookContent -Id $publisher.Id -AccessToken $token) -cne [IO.File]::ReadAllText($saved['path'])) {
+                throw "Published runbook changed since backup for $($publisher.Name)."
+            }
+        }
+        elseif ((Get-UpdateFunctionRevision $publisher).Identity -cne $functionCandidates[$publisher.Id].OriginalRevision) {
+            throw "Function package changed since backup for $($publisher.Name)."
+        }
+    }
+    foreach ($account in $stores) {
+        $current = @(Invoke-UpdateAzureCli -Arguments @('storage','blob','list','--auth-mode','login','--account-name',$account,
+            '--container-name','templates','--num-results=*','--output','json') -Operation "Recheck template backups for $account")
+        $saved = @($previous | Where-Object { $_['store'] -eq $account })
+        $etags = @{}
+        foreach ($blob in $current) { $etags[$blob['name']] = $blob['properties']['etag'] }
+        if ($current.Count -ne $saved.Count -or @($saved | Where-Object { $etags[$_['blob']] -cne $_['etag'] }).Count) {
+            throw "Templates changed since backup for '$account'."
+        }
+    }
+    foreach ($publisher in $selected) {
+        Write-Host "Updating $($publisher.Name)..."
+        if ($publisher.Kind -eq 'Automation') {
+            $base = "https://management.azure.com$($publisher.Id)/runbooks/Invoke-DashboardPipeline"
+            $headers = @{ Authorization = "Bearer $token" }
+            Invoke-RestMethod -Uri "$base/draft/content?${automationApi}" -Method Put -Headers $headers -ContentType 'text/powershell' -InFile $runbookPath | Out-Null
+            Invoke-RestMethod -Uri "$base/publish?${automationApi}" -Method Post -Headers $headers -ContentType 'application/json' -Body '{}' | Out-Null
+            $expected = [IO.File]::ReadAllText($runbookPath)
+            $verified = $false
+            for ($attempt = 0; $attempt -lt 12; $attempt++) {
+                $published = Get-UpdateRunbookContent -Id $publisher.Id -AccessToken $token
+                if ($published.TrimStart([char]0xFEFF) -ceq $expected) { $verified = $true; break }
+                Start-Sleep -Seconds 5
+            }
+            if (-not $verified) { throw "Published runbook content did not verify for $($publisher.Name)." }
+        }
+        else {
+            $candidate = $functionCandidates[$publisher.Id]
+            Invoke-UpdateAzureCli -Arguments @('functionapp','deployment','source','config-zip','--src',$candidate.Path,'--name',$publisher.Name,
+                '--resource-group',$ResourceGroupName,'--output','none') -Operation "Deploy $($publisher.Name)"
+            $verified = $false
+            for ($attempt = 0; $attempt -lt 12; $attempt++) {
+                $functions = Get-UpdateArmCollection "$($publisher.Id)/functions?${webApi}" "Verify registration in $($publisher.Name)"
+                if ($functions | Where-Object { ($_['name'] -split '/')[-1] -eq 'ExportAndGenerate' }) { $verified = $true; break }
+                Start-Sleep -Seconds 5
+            }
+            if (-not $verified) { throw "ExportAndGenerate did not register in $($publisher.Name)." }
+            $deployedPath = Join-Path $backup "deployed-$($publisher.Name).zip"
+            Save-UpdateFunctionPackage -Publisher $publisher -Path $deployedPath
+            # OneDeploy can repack the ZIP. Verify all file paths and contents.
+            $deployedHashes = Get-UpdateFunctionPackageFileHash -Path $deployedPath
+            if ($deployedHashes.Count -ne $candidate.FileHashes.Count) {
+                throw "Deployed Function package did not match the candidate for $($publisher.Name)."
+            }
+            foreach ($entry in $candidate.FileHashes.GetEnumerator()) {
+                if ($deployedHashes[$entry.Key] -cne $entry.Value) {
+                    throw "Deployed Function package did not match the candidate for $($publisher.Name)."
+                }
+            }
+        }
+        $updates.Add($publisher.Id)
+    }
+    # The template publisher authenticates independently using Az.Accounts or Azure CLI.
+    # Use the Azure CLI identity that performed the backup, with the explicit subscription.
+    foreach ($account in $stores) {
+        & $templatePublisher -StorageAccountName $account -AccessToken $secureStorageToken -Confirm:$false
+        $updates.Add("$account/templates")
+    }
+}
+catch {
+    throw "Update stopped. Completed operations: $($updates -join ', '). Verify the last attempted operation before retrying. Rollback files: $backup. $($_.Exception.Message)"
+}
+finally {
+    foreach ($account in $attemptedLocks) {
+        try {
+            $lock = Invoke-ReportingBlobRequest -AccessToken $secureStorageToken -Store $account -Container dashboards
+            if ($lock.StatusCode -eq 404) { continue }
+            if ($lock.StatusCode -ne 200) { throw 'Could not read maintenance ownership.' }
+            $currentOwner = ($lock.Content | ConvertFrom-Json -AsHashtable)['id']
+            if ($currentOwner -cne $owner) { continue }
+            $etag = $lock.Headers['ETag'] | Select-Object -First 1
+            if (-not $etag) { throw 'Maintenance ownership has no ETag.' }
+            $released = Invoke-ReportingBlobRequest -AccessToken $secureStorageToken -Store $account -Container dashboards `
+                -Method Delete -Conditions @{ 'If-Match' = $etag }
+            if ($released.StatusCode -ne 202) { throw 'Could not release maintenance ownership.' }
+        }
+        catch { Write-Warning "Could not confirm maintenance-lock release in '$account' for update '$owner'. Review the store before retrying." }
+    }
+}
+
+[pscustomobject]@{
+    Status = 'Deployed'
+    Release = $localVersion
+    PublisherIds = $selected.Id
+    TemplateStores = $stores
+    RunbookSha256 = $reportedVersion
+    BackupPath = $backup
+    RefreshVerified = $false
+}

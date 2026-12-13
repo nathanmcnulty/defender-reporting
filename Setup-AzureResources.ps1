@@ -175,7 +175,7 @@
     Author: Nathan McNulty
     
     Prerequisites:
-    - Az.Accounts PowerShell module (for Invoke-AzRestMethod)
+    - Az.Accounts PowerShell module for provisioning
     - Microsoft.Graph.Authentication module (optional fallback when the Az-issued
       Microsoft Graph token lacks the required delegated scopes)
     - Authenticated Azure session (Connect-AzAccount)
@@ -191,7 +191,6 @@
     - AdvancedQuery.Read.All (for Advanced Hunting queries)
 #>
 
-#Requires -Modules Az.Accounts
 
 [CmdletBinding(SupportsShouldProcess)]
 param(
@@ -371,7 +370,9 @@ function Get-StorageBlobRestHeaderSet {
     [OutputType([hashtable])]
     param()
 
-    $accessToken = (& az account get-access-token --resource https://storage.azure.com/ --query accessToken -o tsv 2>&1 | Out-String).Trim()
+    $tokenArguments = @('account','get-access-token','--resource','https://storage.azure.com/','--query','accessToken','-o','tsv')
+    if ($SubscriptionId) { $tokenArguments += @('--subscription', $SubscriptionId) }
+    $accessToken = (& az @tokenArguments 2>&1 | Out-String).Trim()
     if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($accessToken)) {
         throw 'Failed to acquire an Azure Storage access token for blob REST operations.'
     }
@@ -869,6 +870,7 @@ try {
     Write-Host "Step 1: Verifying Azure connection..." -ForegroundColor Cyan
     Write-Host ("  PowerShell runtime: {0} ({1})" -f $PSVersionTable.PSVersion, $PSVersionTable.PSEdition) -ForegroundColor Gray
 
+    Import-Module Az.Accounts -ErrorAction Stop
     $context = Get-AzContext
     if (-not $context) {
         Write-Host "  Not connected to Azure. Launching Connect-AzAccount..." -ForegroundColor Yellow
