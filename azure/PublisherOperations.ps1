@@ -269,7 +269,7 @@ function Get-UpdateFunctionRevision {
     $account = $Publisher.Package.Account
     $container = $Publisher.Package.Container
     $entries = @(Invoke-UpdateAzureCli -Arguments @('storage','blob','list','--auth-mode','login','--account-name',$account,
-        '--container-name',$container,'--num-results','*','--output','json') -Operation "List deployment blobs for $($Publisher.Name)")
+        '--container-name',$container,'--num-results=*','--output','json') -Operation "List deployment blobs for $($Publisher.Name)")
     $pointers = @($entries | Where-Object { $_['name'] -cmatch '^kudu-state(?:-[0-9a-f]{64})?\.json$' })
     if ($pointers.Count -gt 1) { throw "Multiple deployment state blobs found for $($Publisher.Name). Use a dedicated deployment container." }
 

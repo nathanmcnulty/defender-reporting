@@ -257,7 +257,7 @@ function Assert-MigrationTemplateParity {
     $catalog = @{}
     foreach ($store in $state.SourceStore,$state.StageStore) {
         $names = Invoke-UpdateAzureCli -Arguments @('storage','blob','list','--account-name',$store,'--container-name','templates',
-            '--auth-mode','login','--num-results','*','--query','[].name','--output','json') -Operation "Inventory templates in $store"
+            '--auth-mode','login','--num-results=*','--query','[].name','--output','json') -Operation "Inventory templates in $store"
         $catalog[$store] = @($names | Sort-Object)
     }
     $source = $catalog[$state.SourceStore]

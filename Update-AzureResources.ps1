@@ -144,7 +144,7 @@ foreach ($account in $stores) {
     $folder = Join-Path $backup "templates-$account"
     New-Item -ItemType Directory -Path $folder | Out-Null
     $blobs = Invoke-UpdateAzureCli -Arguments @('storage','blob','list','--auth-mode','login','--account-name',$account,
-        '--container-name','templates','--num-results','*','--output','json') -Operation "List template backups for $account"
+        '--container-name','templates','--num-results=*','--output','json') -Operation "List template backups for $account"
     $index = 0
     foreach ($blob in $blobs) {
         $path = Join-Path $folder ('{0:D4}.blob' -f $index++)
@@ -184,7 +184,7 @@ try {
     }
     foreach ($account in $stores) {
         $current = @(Invoke-UpdateAzureCli -Arguments @('storage','blob','list','--auth-mode','login','--account-name',$account,
-            '--container-name','templates','--num-results','*','--output','json') -Operation "Recheck template backups for $account")
+            '--container-name','templates','--num-results=*','--output','json') -Operation "Recheck template backups for $account")
         $saved = @($previous | Where-Object { $_['store'] -eq $account })
         $etags = @{}
         foreach ($blob in $current) { $etags[$blob['name']] = $blob['properties']['etag'] }

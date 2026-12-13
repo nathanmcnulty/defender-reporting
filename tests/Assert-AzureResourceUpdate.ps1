@@ -58,6 +58,7 @@ function az {
         $data = @{ properties = @{ etag = '"fixture-package"' } }
     }
     elseif ($arguments[0..2] -join ' ' -eq 'storage blob list') {
+        if ('--num-results=*' -notin $arguments) { throw 'Azure CLI wildcard escaped the option argument.' }
         $container = $arguments[$arguments.IndexOf('--container-name') + 1]
         if ($container -eq 'templates') {
             $templateTag = if ($mock.TemplateDrift -and $mock.MaintenanceOwner) { '"fixture-template-edited"' } else { '"fixture-template"' }

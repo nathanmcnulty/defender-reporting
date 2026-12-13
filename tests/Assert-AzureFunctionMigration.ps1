@@ -53,6 +53,7 @@ function az {
                 blob {
                     switch ($a[2]) {
                         list {
+                            if ('--num-results=*' -notin $a) { throw 'Azure CLI wildcard escaped the option argument.' }
                             if ($a[$a.IndexOf('--container-name') + 1] -eq 'app-package') {
                                 $items = @(
                                     @{ name = "$($fixture.ActiveDeployment).zip"; properties = @{ etag = '"deployed"' } }
