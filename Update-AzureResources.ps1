@@ -235,6 +235,7 @@ function Read-UpdateFunctionDefinition {
 }
 
 function New-UpdateFunctionCandidate {
+    [CmdletBinding(SupportsShouldProcess)]
     param($Publisher, [string]$ActivePath, [string]$ReleasePath, [string]$Destination)
     $description = "Active Function package for $($Publisher.Name)"
     $source = [IO.Compression.ZipFile]::OpenRead($ActivePath)
@@ -270,6 +271,7 @@ function New-UpdateFunctionCandidate {
         throw "$description has runOnStartup enabled. Routine updates may restart the app."
     }
 
+    if (-not $PSCmdlet.ShouldProcess($Destination, 'Build Function ZIP with the existing timer')) { return }
     Copy-Item -LiteralPath $ReleasePath -Destination $Destination
     $candidate = [IO.Compression.ZipFile]::Open($Destination, [IO.Compression.ZipArchiveMode]::Update)
     try {
@@ -293,7 +295,7 @@ function New-UpdateFunctionCandidate {
     finally { $candidate.Dispose() }
 }
 
-function Get-UpdateFunctionPackageFileHashes {
+function Get-UpdateFunctionPackageFileHash {
     param([string]$Path)
     $hashes = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
     $zip = [IO.Compression.ZipFile]::OpenRead($Path)
@@ -436,10 +438,10 @@ foreach ($publisher in $selected) {
         $path = Join-Path $backupPath 'released-package.zip'
         Save-UpdateFunctionPackage -Publisher $publisher -Path $path
         $candidate = Join-Path $backupPath 'candidate-function.zip'
-        New-UpdateFunctionCandidate -Publisher $publisher -ActivePath $path -ReleasePath $releaseZip -Destination $candidate
+        New-UpdateFunctionCandidate -Publisher $publisher -ActivePath $path -ReleasePath $releaseZip -Destination $candidate -Confirm:$false
         $functionCandidates[$publisher.Id] = @{
             Path = $candidate
-            FileHashes = Get-UpdateFunctionPackageFileHashes -Path $candidate
+            FileHashes = Get-UpdateFunctionPackageFileHash -Path $candidate
         }
     }
     $previous.Add([ordered]@{ id = $publisher.Id; path = $path; sha256 = (Get-FileHash -LiteralPath $path).Hash })
@@ -494,7 +496,7 @@ try {
             $deployedPath = Join-Path $backup "deployed-$($publisher.Name).zip"
             Save-UpdateFunctionPackage -Publisher $publisher -Path $deployedPath
             # OneDeploy can repack the ZIP. Verify all file paths and contents.
-            $deployedHashes = Get-UpdateFunctionPackageFileHashes -Path $deployedPath
+            $deployedHashes = Get-UpdateFunctionPackageFileHash -Path $deployedPath
             if ($deployedHashes.Count -ne $candidate.FileHashes.Count) {
                 throw "Deployed Function package did not match the candidate for $($publisher.Name)."
             }
