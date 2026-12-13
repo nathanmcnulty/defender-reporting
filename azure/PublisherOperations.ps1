@@ -12,7 +12,7 @@ $timerReferencePattern = '\A%(?<setting>[a-zA-Z0-9_.]+)%\z'
 $reportingMaintenanceLock = '_publication/legacy-flex-migration.lock'
 
 function Invoke-ReportingBlobRequest {
-    param([securestring]$AccessToken, [string]$Store, [string]$Container, [string]$Name, [string]$Method = 'Get',
+    param([securestring]$AccessToken, [string]$Store, [string]$Container, [string]$Name = $reportingMaintenanceLock, [string]$Method = 'Get',
           [hashtable]$Conditions = @{}, [string]$Body, [string]$OutFile)
     $headers = @{ 'x-ms-version' = '2020-10-02'; 'x-ms-date' = [datetime]::UtcNow.ToString('R') }
     foreach ($key in $Conditions.Keys) { $headers[$key] = $Conditions[$key] }

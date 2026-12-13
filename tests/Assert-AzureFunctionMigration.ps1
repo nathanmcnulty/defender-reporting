@@ -125,8 +125,10 @@ function az {
             if ($a[1] -eq 'deployment') {
                 if (-not $app.Disabled -or $app.Store -ne 'stagestore') { throw 'Stage attempted to deploy an active or shared publisher.' }
                 Copy-Item -LiteralPath $a[$a.IndexOf('--src') + 1] -Destination $fixture.Deployed
-                $binding = & unzip -p $fixture.Deployed ExportAndGenerate/function.json | ConvertFrom-Json
-                $app.Schedule = $binding.bindings[0].schedule
+                $archive = [IO.Compression.ZipFile]::OpenRead($fixture.Deployed)
+                try { $binding = Read-UpdateFunctionDefinition -Zip $archive -Description 'Fixture ZIP' }
+                finally { $archive.Dispose() }
+                $app.Schedule = $binding['bindings'][0]['schedule']
                 $fixture.Changes.Add("deploy:$name")
             }
             elseif ($a[1] -eq 'config') {

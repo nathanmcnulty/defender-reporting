@@ -167,7 +167,7 @@ $attemptedLocks = [Collections.Generic.List[string]]::new()
 try {
     foreach ($account in $stores) {
         $attemptedLocks.Add($account)
-        $acquired = Invoke-ReportingBlobRequest -AccessToken $secureStorageToken -Store $account -Container dashboards -Name $reportingMaintenanceLock `
+        $acquired = Invoke-ReportingBlobRequest -AccessToken $secureStorageToken -Store $account -Container dashboards `
             -Method Put -Conditions @{ 'If-None-Match' = '*' } -Body $lockBody
         if ($acquired.StatusCode -ne 201) { throw "Could not acquire maintenance ownership on '$account' (HTTP $($acquired.StatusCode)). Check for a migration or another update." }
     }
@@ -247,14 +247,14 @@ catch {
 finally {
     foreach ($account in $attemptedLocks) {
         try {
-            $lock = Invoke-ReportingBlobRequest -AccessToken $secureStorageToken -Store $account -Container dashboards -Name $reportingMaintenanceLock
+            $lock = Invoke-ReportingBlobRequest -AccessToken $secureStorageToken -Store $account -Container dashboards
             if ($lock.StatusCode -eq 404) { continue }
             if ($lock.StatusCode -ne 200) { throw 'Could not read maintenance ownership.' }
             $currentOwner = ($lock.Content | ConvertFrom-Json -AsHashtable)['id']
             if ($currentOwner -cne $owner) { continue }
             $etag = $lock.Headers['ETag'] | Select-Object -First 1
             if (-not $etag) { throw 'Maintenance ownership has no ETag.' }
-            $released = Invoke-ReportingBlobRequest -AccessToken $secureStorageToken -Store $account -Container dashboards -Name $reportingMaintenanceLock `
+            $released = Invoke-ReportingBlobRequest -AccessToken $secureStorageToken -Store $account -Container dashboards `
                 -Method Delete -Conditions @{ 'If-Match' = $etag }
             if ($released.StatusCode -ne 202) { throw 'Could not release maintenance ownership.' }
         }
