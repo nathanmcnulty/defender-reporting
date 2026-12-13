@@ -19,6 +19,7 @@ $fixture = @{
     KuduStateBlob = ('kudu-state-' + ('1' * 64) + '.json')
     AmbiguousDeployment = $false
     ForeignPackagePath = $false
+    ArtifactVerifications = 0
 }
 $fixture.Base = "/subscriptions/$($fixture.Subscription)/resourceGroups/reporting/providers"
 $fixture.Root = Join-Path ([IO.Path]::GetTempPath()) ('reporting-migration-' + [guid]::NewGuid().ToString('N'))
@@ -69,10 +70,11 @@ function az {
                             $etag = $a[$a.IndexOf('--if-match') + 1]
                             if ($blobName -eq $fixture.KuduStateBlob -and $etag -eq '"state"') {
                                 $packageName = if ($fixture.ForeignPackagePath) { 'someone-elses-container/package.zip' } else { "$($fixture.ActiveDeployment).zip" }
-                                @{ ActiveDeploymentId = $fixture.ActiveDeployment; LatestDeploymentId = $fixture.ActiveDeployment
+                                $deployment = @{ ActiveDeploymentId = $fixture.ActiveDeployment; LatestDeploymentId = $fixture.ActiveDeployment
                                     Deployments = @{ $fixture.ActiveDeployment = @{
                                         Id = $fixture.ActiveDeployment; Complete = $true; Status = 4; UploadedPackageName = $packageName
-                                    } } } | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $target
+                                    } } }
+                                [IO.File]::WriteAllText($target, ($deployment | ConvertTo-Json -Depth 8))
                             }
                             elseif ($blobName -eq "$($fixture.ActiveDeployment).zip" -and $etag -eq '"deployed"') {
                                 Copy-Item -LiteralPath $fixture.Deployed -Destination $target
@@ -237,9 +239,10 @@ try {
     Copy-Item -LiteralPath (Join-Path $repoRoot 'azure/function-app/ExportAndGenerate/function.json') -Destination (Join-Path $fixture.Root 'azure/function-app/ExportAndGenerate')
     Set-Content -LiteralPath (Join-Path $fixture.Root 'azure/function-app/ExportAndGenerate/run.ps1') '# Synthetic'
     Set-Content -LiteralPath (Join-Path $fixture.Root 'Setup-AzureResources.ps1') @'
-[CmdletBinding()]
+[CmdletBinding(SupportsShouldProcess)]
 param($SubscriptionId, $ComputeType, [switch]$VerifyDashboardOnly, $StorageAccountName, $DashboardDeliveryMode, $ValidationNotBefore)
-if (-not $VerifyDashboardOnly -or -not $ValidationNotBefore) { throw 'Unexpected verifier invocation.' }
+if (-not $VerifyDashboardOnly -or -not $ValidationNotBefore -or $WhatIfPreference) { throw 'Unexpected verifier invocation.' }
+$fixture.ArtifactVerifications++
 '@
     $journal = Join-Path $fixture.Root 'migration.json'
     $baseArguments = @{
@@ -274,6 +277,11 @@ if (-not $VerifyDashboardOnly -or -not $ValidationNotBefore) { throw 'Unexpected
     $fixture.Locked = $true
     Assert-FixtureRejection Cutover 'lease state is unavailable or active'
     $fixture.Locked = $false
+    $priorVerifications = $fixture.ArtifactVerifications
+    & $entry @baseArguments -Action Cutover -WhatIf 6>$null
+    if ($fixture.ArtifactVerifications -ne ($priorVerifications + 1) -or $fixture.Changes.Count -ne 1) {
+        throw 'Cutover preview did not exercise local artifact verification safely.'
+    }
     $switched = & $entry @baseArguments -Action Cutover -Confirm:$false 6>$null
     if ($switched.Status -ne 'Active' -or -not $fixture.Apps['old-report'].Disabled -or $fixture.Apps['old-report'].State -ne 'Stopped' -or
         $fixture.Apps['new-report'].Disabled -or $fixture.Apps['new-report'].Store -ne 'reportstore' -or

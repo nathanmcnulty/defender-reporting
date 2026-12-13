@@ -371,7 +371,9 @@ function Get-StorageBlobRestHeaderSet {
     [OutputType([hashtable])]
     param()
 
-    $accessToken = (& az account get-access-token --resource https://storage.azure.com/ --query accessToken -o tsv 2>&1 | Out-String).Trim()
+    $tokenArguments = @('account','get-access-token','--resource','https://storage.azure.com/','--query','accessToken','-o','tsv')
+    if ($SubscriptionId) { $tokenArguments += @('--subscription', $SubscriptionId) }
+    $accessToken = (& az @tokenArguments 2>&1 | Out-String).Trim()
     if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($accessToken)) {
         throw 'Failed to acquire an Azure Storage access token for blob REST operations.'
     }

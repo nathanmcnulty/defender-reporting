@@ -158,7 +158,9 @@ function Assert-MigrationPublication {
         [datetimeoffset]$current['startedOnUtc'] -lt $After) {
         throw "No current, successful dashboard publication from $App since $After."
     }
-    & $setup -SubscriptionId $SubscriptionId -ComputeType FunctionApp -VerifyDashboardOnly -StorageAccountName $Store -DashboardDeliveryMode $Mode -ValidationNotBefore $After | Out-Host
+    # Verification reads Azure and needs local download scratch even during a migration preview.
+    & $setup -SubscriptionId $SubscriptionId -ComputeType FunctionApp -VerifyDashboardOnly -StorageAccountName $Store `
+        -DashboardDeliveryMode $Mode -ValidationNotBefore $After -WhatIf:$false -Confirm:$false | Out-Host
     $readback = (Get-MigrationBlobJson $Store $statusName)['Document']
     if ($readback['runId'] -cne $current['runId'] -or $readback['status'] -ne 'succeeded') {
         throw 'The publication changed during verification. Try again between scheduled runs.'
