@@ -544,7 +544,8 @@ function attachVirtualTables(scrollContainer, vtRowData) {
         if (!tbody) continue;
         if (items.length > VIRTUAL_SCROLL_THRESHOLD) {
             pagedTableNumber++;
-            activeVirtualTables.push(attachPagedEvidenceTable(tbody, items, rowBuilder, `Evidence table ${pagedTableNumber} pages`));
+            activeVirtualTables.push(attachPagedTable(tbody, items, rows => rows.map(rowBuilder).join(''),
+                `Evidence table ${pagedTableNumber} pages`, tbody.closest('.modal-table-container')));
         } else {
             tbody.innerHTML = items.map(rowBuilder).join('');
         }

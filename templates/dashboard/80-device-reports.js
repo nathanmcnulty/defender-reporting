@@ -841,6 +841,40 @@ function renderRemediationsByDeviceTablePage() {
     remediationsByDeviceLoadedCount = state.loadedCount;
 }
 
+function prepareDeviceRemediationOverflow(disclosure, remediations, deviceName) {
+    const tableContainer = disclosure.querySelector('.remediation-overflow-table');
+    const tbody = tableContainer.querySelector('tbody');
+    let pagination = null;
+
+    const clearRows = () => {
+        for (const badge of tbody.querySelectorAll('[data-tooltip-id]')) {
+            delete severityTooltipData[badge.dataset.tooltipId];
+        }
+        hideGlobalTooltip();
+    };
+    const renderRows = rows => {
+        clearRows();
+        return buildRemediationsByDeviceRowHtml(rows);
+    };
+
+    disclosure.addEventListener('toggle', () => {
+        if (!disclosure.isConnected) return;
+        if (disclosure.open && !tbody.childElementCount) {
+            if (remediations.length > PAGED_TABLE_PAGE_SIZE) {
+                pagination = attachPagedTable(tbody, remediations, renderRows,
+                    `Remaining remediation pages for ${deviceName}`, tableContainer);
+            } else {
+                tbody.innerHTML = renderRows(remediations);
+            }
+        } else if (!disclosure.open) {
+            pagination?.destroy();
+            pagination = null;
+            clearRows();
+            tbody.replaceChildren();
+        }
+    });
+}
+
 /**
  * Append a single device card to the container
  */
@@ -878,7 +912,9 @@ function appendRemediationsByDeviceCard(container, summary, index) {
     const sortedRemediations = getSortedDeviceRemediations(data.remediations);
     const remediationDisplay = splitDeviceRemediationsForDisplay(sortedRemediations);
     const remediationRows = buildRemediationsByDeviceRowHtml(remediationDisplay.visible);
-    const overflowRows = buildRemediationsByDeviceRowHtml(remediationDisplay.overflow);
+    // Expanded DOM receipts load all rows explicitly. Interactive cards fetch
+    // only their current overflow page when the native disclosure opens.
+    const overflowRows = remediationsByDeviceExpanded ? buildRemediationsByDeviceRowHtml(remediationDisplay.overflow) : '';
     const remediationHeading = remediationDisplay.overflow.length > 0 ? 'Top Remediations' : 'Remediations Needed';
     const densityNote = remediationDisplay.overflow.length > 0
         ? `<div class="remediation-density-note">Showing the top ${remediationDisplay.visible.length} remediations first, ranked by severity score. Expand to review the remaining ${remediationDisplay.overflow.length}.</div>`
@@ -945,7 +981,10 @@ function appendRemediationsByDeviceCard(container, summary, index) {
         </div>
         ${overflowSection}
     `;
-    
+    if (remediationDisplay.overflow.length && !remediationsByDeviceExpanded) {
+        prepareDeviceRemediationOverflow(card.querySelector('.remediation-overflow'), remediationDisplay.overflow, data.deviceName);
+    }
+
     container.appendChild(card);
 }
 

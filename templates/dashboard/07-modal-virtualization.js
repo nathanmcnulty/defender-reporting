@@ -110,8 +110,10 @@ class VirtualModalTable {
     }
 }
 
-function attachPagedEvidenceTable(tbody, items, rowBuilder, label) {
-    const pageSize = 50;
+const PAGED_TABLE_PAGE_SIZE = 50;
+
+function attachPagedTable(tbody, items, renderRows, label, tableContainer) {
+    const pageSize = PAGED_TABLE_PAGE_SIZE;
     const pageCount = Math.ceil(items.length / pageSize);
     const navigation = document.createElement('form');
     navigation.className = 'evidence-page-controls';
@@ -136,14 +138,14 @@ function attachPagedEvidenceTable(tbody, items, rowBuilder, label) {
     const status = document.createElement('span');
     status.setAttribute('role', 'status');
     navigation.append(previous, inputLabel, go, next, status);
-    tbody.closest('.modal-table-container').before(navigation);
+    tableContainer.before(navigation);
 
     let page = 1;
     const render = requestedPage => {
         page = Math.max(1, Math.min(pageCount, requestedPage));
         const start = (page - 1) * pageSize;
         const end = Math.min(start + pageSize, items.length);
-        tbody.innerHTML = items.slice(start, end).map(rowBuilder).join('');
+        tbody.innerHTML = renderRows(items.slice(start, end));
         previous.setAttribute('aria-disabled', String(page === 1));
         next.setAttribute('aria-disabled', String(page === pageCount));
         input.value = String(page);
