@@ -222,11 +222,6 @@ $Script:LibraryConfig = @{
         Name = "vfs_fonts"
         Critical = $false
     }
-    Html2Canvas = @{
-        Url = "https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"
-        Name = "html2canvas"
-        Critical = $false
-    }
     Pako = @{
         Url = "https://cdn.jsdelivr.net/npm/pako@2.1.0/dist/pako.min.js"
         Name = "pako"
@@ -2327,14 +2322,11 @@ try {
     $lib = $Script:LibraryConfig.VfsFonts
     $vfsfontsLibraryPath = Save-JSLibraryFile -Url $lib.Url -Name $lib.Name -OutputPath (Join-Path $tempLibraries 'vfs_fonts.js') -Critical $lib.Critical
 
-    $lib = $Script:LibraryConfig.Html2Canvas
-    $html2canvasLibraryPath = Save-JSLibraryFile -Url $lib.Url -Name $lib.Name -OutputPath (Join-Path $tempLibraries 'html2canvas.js') -Critical $lib.Critical
 
     # Download pako for data decompression
     $lib = $Script:LibraryConfig.Pako
     $pakoLibraryPath = Save-JSLibraryFile -Url $lib.Url -Name $lib.Name -OutputPath (Join-Path $tempLibraries 'pako.js') -Critical $true
     $pdfExportBundleSourcePath = Write-CombinedTextBundle -InputPaths @(
-        $html2canvasLibraryPath
         $pdfmakeLibraryPath
         $vfsfontsLibraryPath
     ) -OutputPath (Join-Path $tempLibraries 'pdf-export.bundle.js')
@@ -2477,7 +2469,6 @@ try {
     $chartJsLibraryPath = $null
     $pdfmakeLibraryPath = $null
     $vfsfontsLibraryPath = $null
-    $html2canvasLibraryPath = $null
     $pakoLibraryPath = $null
     $chartJsBundlePath = $null
     $pdfExportBundleSourcePath = $null

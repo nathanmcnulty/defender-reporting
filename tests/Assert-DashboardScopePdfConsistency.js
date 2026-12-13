@@ -39,7 +39,7 @@ module.exports = {
     assert.strictEqual(dashboard.any(), false, 'deselect last visible value from All becomes None');
 }
 
-// A valid image keeps actual pdfmake checks separate from the deliberately stubbed capture.
+// A valid PNG stands in for the chart snapshot in PDF document tests.
 const png = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a5XcAAAAASUVORK5CYII=';
 function element(textContent = '', selectors = {}) {
     return createStubElement({
@@ -71,13 +71,10 @@ function tableSection(columns, text, empty = false) {
 async function assertSnapshotAndEmptyPdf() {
     const document = createDocumentStub();
     document.body.removeChild = () => {};
-    const stats = element('initial-statistics');
-    const main = element('', { '.stats-summary': stats });
-    document.querySelector = selector => selector === '.container' ? main : null;
-    document.createElement = () => createStubElement();
-    let pendingCapture;
+    document.getElementById('scopeSummary').textContent = 'Original scope';
+    document.getElementById('highCount').textContent = '12';
     const dashboard = loadDashboardHarness(`
-module.exports = { exportTableBasedReportToPdf, exportCardBasedReportToPdf, setCardData() {
+module.exports = { capturePdfReportSnapshot, exportTableBasedReportToPdf, exportCardBasedReportToPdf, setCardData() {
     const publications = new Map([['CVE-2025-12345', {
         cveId: 'CVE-2025-12345', publishedDate: '2025-12-20', severityLevel: 'High'
     }]]);
@@ -96,19 +93,15 @@ module.exports = { exportTableBasedReportToPdf, exportCardBasedReportToPdf, setC
             severities: { High: 1 }, cveCount: 1, mostRecentDate: '2025-12-20' }]])
     }];
     return () => { devicesByRemediationAllData = []; remediationsByDeviceAllData = []; };
-} };`, {
-        document,
-        html2canvas: () => new Promise(resolve => { pendingCapture = resolve; })
-    });
+} };`, { document });
     const definitions = [];
     for (const [report, columns] of [['active-vulnerabilities', 8], ['remediation-activity', 6], ['impact-analysis', 7]]) {
         const original = tableSection(columns, 'No matching results.', true);
         document.elements.set(`${report}-section`, original);
-        const pending = dashboard.exportTableBasedReportToPdf(report, report);
+        const snapshot = dashboard.capturePdfReportSnapshot(report);
         original.querySelector('table').querySelectorAll('tbody tr')[0].querySelectorAll('td')[0].textContent = 'new scope';
         document.elements.set(`${report}-section`, tableSection(columns, 'new report'));
-        pendingCapture({ toDataURL: () => png });
-        const result = await pending;
+        const result = dashboard.exportTableBasedReportToPdf(report, report, snapshot);
         const table = result.content.find(item => item.table).table;
         assert.deepStrictEqual(Array.from(table.body, row => row.length), [columns, columns]);
         assert.strictEqual(table.body[1][0].text, 'No matching results.');
@@ -117,18 +110,15 @@ module.exports = { exportTableBasedReportToPdf, exportCardBasedReportToPdf, setC
     }
     for (const report of ['devices-by-remediation', 'remediations-by-device']) {
         document.elements.set(`${report}-section`, element());
-        const pending = dashboard.exportCardBasedReportToPdf(report, report);
-        pendingCapture({ toDataURL: () => png });
-        const result = await pending;
+        const result = dashboard.exportCardBasedReportToPdf(report, report);
         assert.ok(result.content.some(item => item.text === 'No matching results.'));
         definitions.push(result);
     }
     for (const report of ['devices-by-remediation', 'remediations-by-device']) {
         const clearData = dashboard.setCardData();
-        const pending = dashboard.exportCardBasedReportToPdf(report, report);
+        const snapshot = dashboard.capturePdfReportSnapshot(report);
         clearData();
-        pendingCapture({ toDataURL: () => png });
-        const result = await pending;
+        const result = dashboard.exportCardBasedReportToPdf(report, report, snapshot);
         const text = result.content.filter(item => typeof item.text === 'string').map(item => item.text).join('\n');
         const table = result.content.find(item => item.table).table;
         if (report === 'devices-by-remediation') {
@@ -278,6 +268,8 @@ applyFiltersTimer = 123;
 applyFilters = () => testFlush();
 loadPdfLibraries = async () => testBoundary();
 maybeConfirmLargePdfExport = async () => { testBoundary(); return true; };
+const nativeHeader = buildPdfReportHeader;
+buildPdfReportHeader = (...args) => { testBoundary(); return nativeHeader(...args); };
 renderReport = renderRemediationTablePage = renderRemediationDetailsTablePage = renderImpactAnalysisTablePage = renderDevicesByRemediationTablePage = renderRemediationsByDeviceTablePage = () => {};
 getExportFilterText = () => filterState.rbacGroups.join(',');
 setDashboardStatus = clearDashboardStatus = () => {};
@@ -287,7 +279,6 @@ module.exports = { exportToPDF, selectReportById, handleClearAllFilters, setDate
     locked: () => pdfExportInProgress
 };`, {
             document, HTMLElement: Object, testBoundary: boundary, testFlush: () => flushCount++,
-            html2canvas: async () => { boundary(); return { toDataURL: () => png }; },
             setTimeout(callback, delay) {
                 if (delay === 100) { boundary(); queueMicrotask(callback); return 0; }
                 return setTimeout(callback, delay);

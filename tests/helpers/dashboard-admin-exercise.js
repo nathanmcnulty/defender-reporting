@@ -25,7 +25,7 @@ async function exerciseAdmin(page, guard, timeout) {
         const originalMode = remediationReportMode;
         let originalDownload;
         let downloadHookCaptured = false;
-        let originalHeaderCapture;
+        let originalHeaderBuilder;
         let headerHookCaptured = false;
         const hadSkipWarning = Object.prototype.hasOwnProperty.call(window, '__skipPdfExportPageWarning');
         const originalSkipWarning = window.__skipPdfExportPageWarning;
@@ -67,12 +67,12 @@ async function exerciseAdmin(page, guard, timeout) {
             await ensurePdfExportRuntimeLoaded();
             checkpoint('admin-runtime', 'completed');
             if (typeof window.__issue70?.checkpoint === 'function') {
-                originalHeaderCapture = capturePdfHeaderImage;
+                originalHeaderBuilder = buildPdfReportHeader;
                 headerHookCaptured = true;
-                capturePdfHeaderImage = async function(...args) {
+                buildPdfReportHeader = function(...args) {
                     checkpoint('admin-pdf-header', 'start', activeReportId);
                     try {
-                        const result = await originalHeaderCapture.apply(this, args);
+                        const result = originalHeaderBuilder.apply(this, args);
                         checkpoint('admin-pdf-header', 'completed', activeReportId);
                         return result;
                     } catch (error) {
@@ -135,7 +135,7 @@ async function exerciseAdmin(page, guard, timeout) {
                     }
                     const before = JSON.stringify(cloneFilterState(filterState));
                     let pdf;
-                    // Retain the real exporter, html2canvas, pdfmake layout and
+                    // Retain the real exporter, native header, pdfmake layout and
                     // fonts. Replace only the final user download with getBuffer.
                     downloadPdfDocument = async document => {
                         checkpoint('admin-pdf-buffer', 'start', report);
@@ -167,7 +167,7 @@ async function exerciseAdmin(page, guard, timeout) {
             }
             return { restored: true, representativeRows, pdfLibrarySourceRows: representativeRows, filterMs, pdfRuntimeLoadMs, pdfLibrariesLoadMs, pdfPageWarningSuppressed: true, reports: results, detailScope: 'All three modal report families when matching data exists; device-report inline detail cost is included in report switching. Missing detail data is labelled explicitly.', pdfScope: 'Real PDF bytes/layout; final user download replaced by getBuffer; no visual/readability or semantic-content proof.' };
         } finally {
-            if (headerHookCaptured) capturePdfHeaderImage = originalHeaderCapture;
+            if (headerHookCaptured) buildPdfReportHeader = originalHeaderBuilder;
             if (downloadHookCaptured) downloadPdfDocument = originalDownload;
             remediationReportMode = originalMode;
             if (hadSkipWarning) window.__skipPdfExportPageWarning = originalSkipWarning;

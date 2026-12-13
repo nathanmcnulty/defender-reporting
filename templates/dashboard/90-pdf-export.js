@@ -129,7 +129,8 @@ function buildPdfReportData(report, reportSection) {
 function capturePdfReportSnapshot(selectedReport) {
     const section = document.getElementById(selectedReport + '-section');
     if (!section) throw new Error('The selected report is unavailable.');
-    const stats = document.querySelector('.container').querySelector('.stats-summary');
+    const stats = Object.fromEntries(Object.entries(getStatElements())
+        .map(([severity, element]) => [severity, element?.textContent ?? '0']));
     const canvas = filterState.startDate && filterState.endDate ? section.querySelector('.chart-container canvas') : null;
     const chart = canvas && typeof Chart !== 'undefined' && Chart.getChart?.(canvas);
     if (chart) {
@@ -139,51 +140,48 @@ function capturePdfReportSnapshot(selectedReport) {
     }
     return {
         data: buildPdfReportData(selectedReport, section),
-        stats: stats.cloneNode(true),
+        stats,
         scope: document.getElementById('scopeSummary')?.textContent,
         chartImage: chart ? canvas.toDataURL('image/png') : null
     };
 }
 
-function appendPdfStats(headerDiv, snapshot) {
-    const statsClone = snapshot.stats;
-    if (snapshot.scope) {
-        const scope = document.createElement('p');
-        scope.textContent = snapshot.scope;
-        headerDiv.appendChild(scope);
-    }
-    headerDiv.appendChild(statsClone);
-}
-
-async function capturePdfHeaderImage(headerDiv) {
-    document.body.appendChild(headerDiv);
-    try {
-        const head = headerDiv.ownerDocument?.head || document.head;
-        const canvas = await html2canvas(headerDiv, {
-            scale: 2.5,
-            backgroundColor: '#ffffff',
-            // html2canvas clones the document, even for a small target. Keep the
-            // header's layout/style context without cloning visited report DOM.
-            ignoreElements: element => !element.contains(headerDiv)
-                && !headerDiv.contains(element) && !head?.contains(element)
-        });
-        try {
-            return canvas.toDataURL('image/png');
-        } finally {
-            // The encoded image stands on its own. Release the temporary bitmap
-            // before the next export or report render uses the same renderer.
-            canvas.width = 0;
-            canvas.height = 0;
-        }
-    } finally {
-        document.body.removeChild(headerDiv);
-    }
+function buildPdfReportHeader(reportName, snapshot, width) {
+    const columnGap = 8;
+    const cardWidth = (width - 3 * columnGap) / 4;
+    const severities = [
+        ['critical', 'Critical', '#ff6b6b', '#c92a2a', '#ffffff'],
+        ['high', 'High', '#ffa94d', '#fd7e14', '#221c18'],
+        ['medium', 'Medium', '#ffe066', '#fcc419', '#221c18'],
+        ['low', 'Low', '#8ce99a', '#51cf66', '#15251a']
+    ];
+    const cards = severities.map(([key, label, start, end, color]) => ({
+        width: cardWidth,
+        stack: [
+            {
+                svg: `<svg xmlns="http://www.w3.org/2000/svg" width="${cardWidth}" height="46">
+                    <defs><linearGradient id="severity" x2="100%" y2="100%">
+                        <stop offset="0" stop-color="${start}"/><stop offset="1" stop-color="${end}"/>
+                    </linearGradient></defs>
+                    <rect width="${cardWidth}" height="46" rx="5" fill="url(#severity)"/>
+                </svg>`
+            },
+            { text: snapshot.stats[key], color, fontSize: 16, bold: true, alignment: 'center', margin: [0, -41, 0, 0] },
+            { text: label, color, fontSize: 10, alignment: 'center', margin: [0, 1, 0, 8] }
+        ]
+    }));
+    const stack = [
+        { text: `Vulnerability Dashboard - ${reportName}`, color: '#0078d4', bold: true, fontSize: width > 600 ? 28 : 20, margin: [0, 0, 0, 7] }
+    ];
+    if (snapshot.scope) stack.push({ text: snapshot.scope, fontSize: 9, margin: [0, 0, 0, 8] });
+    stack.push({ columns: cards, columnGap });
+    return { stack, margin: [0, 0, 0, 13] };
 }
 
 function hasPdfLibrariesAvailable() {
     return typeof pdfMake !== 'undefined'
         && typeof pdfMake.createPdf === 'function'
-        && typeof html2canvas === 'function';
+        && !!pdfMake.vfs?.['Roboto-Regular.ttf'];
 }
 
 function resetPdfLibraryLoadState() {
@@ -195,7 +193,7 @@ function resetPdfLibraryLoadState() {
 
 /**
  * Load PDF libraries on demand.
- * The embedded bundle contains html2canvas + pdfmake + vfs_fonts.
+ * The embedded bundle contains pdfmake and its fonts.
  */
 function loadPdfLibraries() {
     if (pdfLibrariesLoaded) {
@@ -368,40 +366,15 @@ function restoreReportState(selectedReport, previousState) {
 }
 
 /**
- * Export card-based report layouts using visual capture
+ * Export card-based report layouts from the scoped data snapshot.
  * @param {string} selectedReport - The report type
  * @param {string} reportName - Display name for the report
  * @returns {Object} PDF document definition
  */
-async function exportCardBasedReportToPdf(selectedReport, reportName, snapshot = capturePdfReportSnapshot(selectedReport)) {
-    
-    // Capture title and stats as image
-    const headerDiv = document.createElement('div');
-    headerDiv.style.backgroundColor = 'white';
-    headerDiv.style.padding = '20px';
-    headerDiv.style.fontFamily = 'Arial, sans-serif';
-    headerDiv.style.width = '1000px';
-    
-    const title = document.createElement('h1');
-    title.textContent = `🛡️ Vulnerability Dashboard - ${reportName}`;
-    title.style.fontSize = '36px';
-    title.style.color = '#0078d4';
-    title.style.marginBottom = '20px';
-    headerDiv.appendChild(title);
-    
-    appendPdfStats(headerDiv, snapshot);
-    
-    const headerImg = await capturePdfHeaderImage(headerDiv);
-    
+function exportCardBasedReportToPdf(selectedReport, reportName, snapshot = capturePdfReportSnapshot(selectedReport)) {
     const { cards, headers, widths } = snapshot.data;
-    const docContent = [
-        {
-            image: headerImg,
-            width: 780,
-            margin: [0, 0, 0, 15]
-        }
-    ];
-    
+    const docContent = [buildPdfReportHeader(reportName, snapshot, 780)];
+
     // Render each scoped card as structured PDF content
     const isDevicesByRemediation = selectedReport === 'devices-by-remediation';
     
@@ -491,29 +464,9 @@ async function exportCardBasedReportToPdf(selectedReport, reportName, snapshot =
  * @param {string} reportName - Display name for the report
  * @returns {Object} PDF document definition
  */
-async function exportTableBasedReportToPdf(selectedReport, reportName, snapshot = capturePdfReportSnapshot(selectedReport)) {
-    
-    // Capture title and stats as image
-    const headerDiv = document.createElement('div');
-    headerDiv.style.backgroundColor = 'white';
-    headerDiv.style.padding = '0';
-    headerDiv.style.fontFamily = 'Arial, sans-serif';
-    headerDiv.style.width = '1000px';
-    
-    const title = document.createElement('h1');
-    title.textContent = `🛡️ Vulnerability Dashboard - ${reportName}`;
-    title.style.fontSize = '36px';
-    title.style.color = '#0078d4';
-    title.style.marginBottom = '20px';
-    headerDiv.appendChild(title);
-    
-    appendPdfStats(headerDiv, snapshot);
-    
-    const headerImg = await capturePdfHeaderImage(headerDiv);
-    
-    // Capture chart as image
+function exportTableBasedReportToPdf(selectedReport, reportName, snapshot = capturePdfReportSnapshot(selectedReport)) {
     const chartImg = snapshot.chartImage;
-    
+
     const { headers, rows } = snapshot.data;
     const tableHeaders = headers.map(text => ({
         text, style: 'tableHeader', fillColor: '#0078d4', color: '#ffffff'
@@ -530,13 +483,7 @@ async function exportTableBasedReportToPdf(selectedReport, reportName, snapshot 
         pageSize: 'A4',
         pageOrientation: 'portrait',
         pageMargins: [25, 25, 25, 25],
-        content: [
-            {
-                image: headerImg,
-                width: 540,
-                margin: [0, 0, 0, 12]
-            }
-        ],
+        content: [buildPdfReportHeader(reportName, snapshot, 540)],
         styles: {
             tableHeader: {
                 bold: true,

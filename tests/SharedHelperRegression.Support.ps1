@@ -358,7 +358,6 @@ function Initialize-RegressionDashboardLibraryCache {
             @{ Name = 'Chart.js'; Url = 'https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.js' },
             @{ Name = 'pdfmake'; Url = 'https://cdnjs.cloudflare.com/ajax/libs/pdfmake/0.2.7/pdfmake.min.js' },
             @{ Name = 'vfs_fonts'; Url = 'https://cdnjs.cloudflare.com/ajax/libs/pdfmake/0.2.7/vfs_fonts.min.js' },
-            @{ Name = 'html2canvas'; Url = 'https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js' },
             @{ Name = 'pako'; Url = 'https://cdn.jsdelivr.net/npm/pako@2.1.0/dist/pako.min.js' }
         )) {
         $hashBytes = [System.Security.Cryptography.SHA256]::HashData([System.Text.Encoding]::UTF8.GetBytes([string]$library.Url))
