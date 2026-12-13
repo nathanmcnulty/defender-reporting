@@ -996,7 +996,8 @@ function Remove-Blob {
     $headers = Get-BlobHeader -StorageToken $StorageToken
 
     try {
-        Invoke-WebRequestWithRetry -Uri $uri -Headers $headers -Method Delete | Out-Null
+        # Cleanup follows a verified commit. Leave remaining blobs for a later run on failure.
+        Invoke-WebRequest -Uri $uri -Headers $headers -Method Delete -ConnectionTimeoutSeconds 10 -OperationTimeoutSeconds 10 -ErrorAction Stop | Out-Null
     }
     catch {
         $statusCode = Get-BlobErrorStatusCode -ErrorRecord $_
@@ -1061,7 +1062,7 @@ function Invoke-DashboardPublicationLease {
         $headers['x-ms-proposed-lease-id'] = $LeaseId
     }
     else { $headers['x-ms-lease-id'] = $LeaseId }
-    Invoke-WebRequest -Uri "https://$AccountName.blob.core.windows.net/$($Script:BlobContainers.Dashboards)/$BlobName`?comp=lease" -Method Put -Headers $headers -ErrorAction Stop | Out-Null
+    Invoke-WebRequest -Uri "https://$AccountName.blob.core.windows.net/$($Script:BlobContainers.Dashboards)/$BlobName`?comp=lease" -Method Put -Headers $headers -ConnectionTimeoutSeconds 10 -OperationTimeoutSeconds 10 -ErrorAction Stop | Out-Null
 }
 
 function Start-DashboardPublicationLock {
@@ -1089,7 +1090,7 @@ function Start-DashboardPublicationLock {
                         try {
                             foreach ($blob in $State.Names.ToArray()) {
                                 $headers = @{ Authorization = "Bearer $($State.StorageToken)"; 'x-ms-version' = '2020-10-02'; 'x-ms-date' = [datetime]::UtcNow.ToString('R'); 'x-ms-lease-action' = 'renew'; 'x-ms-lease-id' = $State.LeaseId }
-                                Invoke-WebRequest -Uri "https://$($State.AccountName).blob.core.windows.net/$Container/$blob`?comp=lease" -Method Put -Headers $headers -TimeoutSec 10 -ErrorAction Stop | Out-Null
+                                Invoke-WebRequest -Uri "https://$($State.AccountName).blob.core.windows.net/$Container/$blob`?comp=lease" -Method Put -Headers $headers -ConnectionTimeoutSeconds 10 -OperationTimeoutSeconds 10 -ErrorAction Stop | Out-Null
                             }
                         }
                         catch { $State.Failed = $true; break }

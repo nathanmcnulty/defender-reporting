@@ -78,11 +78,43 @@ $Script:DashboardBlobName = 'VulnerabilityDashboard.html'
 $Script:HostedDashboardBlobName = 'VulnerabilityDashboard.Hosted.html'
 $Script:DashboardTrackedBlobNames = @($Script:DashboardBlobName, $Script:HostedDashboardBlobName)
 $Script:DashboardTrackedAssetDirectories = @('VulnerabilityDashboard.assets', 'VulnerabilityDashboard.Hosted.assets')
+& {
+    foreach ($name in 'Get-BlobHeader', 'Get-BlobErrorStatusCode', 'Invoke-DashboardPublicationLease', 'Remove-Blob') {
+        $definition = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $true)
+        . ([scriptblock]::Create($definition.Extent.Text))
+    }
+    $Script:BlobApiVersion = '2020-10-02'
+    $requests = [System.Collections.Generic.List[object]]::new()
+    function Invoke-WebRequest {
+        [CmdletBinding()]
+        param($Uri, $Headers, $Method, $ConnectionTimeoutSeconds, $OperationTimeoutSeconds)
+        if ($ConnectionTimeoutSeconds -ne 10 -or $OperationTimeoutSeconds -ne 10) {
+            throw 'Publication cleanup HTTP timeout budget changed.'
+        }
+        $requests.Add(@{ Uri = $Uri; Method = $Method; Headers = $Headers })
+        if ($Uri -like '*/missing') { throw '404 Not Found' }
+        if ($Uri -like '*/stale-generation') { throw [TimeoutException]::new('Connection timed out') }
+    }
+    Invoke-DashboardPublicationLease -AccountName fixture -StorageToken fixture -BlobName root -LeaseId fixture-lease -Action renew
+    Invoke-DashboardPublicationLease -AccountName fixture -StorageToken fixture -BlobName root -LeaseId fixture-lease -Action release
+    Remove-Blob -AccountName fixture -Container dashboards -BlobName missing -StorageToken fixture
+    $deleteTimedOut = $false
+    try { Remove-Blob -AccountName fixture -Container dashboards -BlobName stale-generation -StorageToken fixture }
+    catch { $deleteTimedOut = $_.Exception.Message -like "Failed to delete blob 'stale-generation'*Connection timed out*" }
+    if (-not $deleteTimedOut -or $requests.Count -ne 4 -or
+        $requests[0].Method -ne 'Put' -or $requests[0].Headers['x-ms-lease-action'] -ne 'renew' -or
+        $requests[1].Method -ne 'Put' -or $requests[1].Headers['x-ms-lease-action'] -ne 'release' -or
+        $requests[0].Headers['x-ms-lease-id'] -ne 'fixture-lease' -or $requests[1].Headers['x-ms-lease-id'] -ne 'fixture-lease' -or
+        $requests[2].Method -ne 'Delete' -or $requests[3].Method -ne 'Delete') {
+        throw 'Publication cleanup must use bounded, owned lease requests and one delete attempt per blob.'
+    }
+}
 $script:Blobs = @{}
 $script:Uploads = [System.Collections.Generic.List[string]]::new()
 $script:FailUpload = 0
 $script:CorruptRead = $false
 $script:FailPrune = $false
+$script:FailPostCommitRenew = $false
 $script:LockHeld = $false
 $script:HeartbeatFailed = $false
 $script:CommitThenFail = $false
@@ -100,6 +132,9 @@ function Assert-DashboardPublicationLock {
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', '', Justification = 'Mock preserves production lock signature.')]
     param($Lock)
     if (-not $script:LockHeld -or $script:HeartbeatFailed) { throw 'Lease ownership lost' }
+    if ($script:FailPostCommitRenew -and $script:Blobs.ContainsKey('_publication/dashboard.receipts.json')) {
+        throw [TimeoutException]::new('Connection timed out')
+    }
 }
 function Stop-DashboardPublicationLock {
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'In-memory lease mock.')]
@@ -645,13 +680,23 @@ try {
         # Replay an older candidate against both a changed export generation and the same one.
         $script:Blobs = $prior.Clone()
         $started = [datetime]'2026-08-02T00:00:00Z'
-        & $publish $versions[2].Root $true $true ('3' * 32) $started
+        $script:FailPostCommitRenew = $true
+        try { $warnings = @(& $publish $versions[2].Root $true $true ('3' * 32) $started 3>&1) }
+        finally { $script:FailPostCommitRenew = $false }
+        Assert-True (@($warnings | Where-Object { $_.Message -eq 'Dashboard published; retention cleanup failed: Connection timed out' }).Count -eq 1) 'Expected the post-commit renew timeout to warn once.'
+        Assert-True (-not $script:LockHeld) 'Post-commit timeout skipped lease release.'
+        foreach ($name in ($prior.Keys | Where-Object { $_ -notin $Script:DashboardTrackedBlobNames })) {
+            Assert-True ((Get-BlobHash $script:Blobs[$name]) -ceq (Get-BlobHash $prior[$name])) "Post-commit timeout altered prior dependency: $name"
+        }
         Assert-True ($Script:DashboardPublicationOutcome -eq 'DashboardPublished') 'Qualified publication did not succeed.'
         $recordName = '_publication/dashboard.receipts.json'
         $record = [Text.Encoding]::UTF8.GetString($script:Blobs[$recordName]) | ConvertFrom-Json
         Assert-True ($record.receipts.Count -eq 1 -and $record.receipts[0].runId -ceq ('3' * 32)) 'Successful run did not get a durable receipt.'
         $expectedRoot = Get-BlobHash $script:Blobs[$rootName]
-        Assert-True ($record.receipts[0].rootSha256.$rootName -eq $expectedRoot) 'Receipt does not identify verified roots.'
+        foreach ($name in $record.receipts[0].rootSha256.PSObject.Properties.Name) {
+            Assert-True ($record.receipts[0].rootSha256.$name -eq (Get-BlobHash $script:Blobs[$name])) "Receipt does not identify the verified root: $name"
+        }
+        Assert-True ($record.receipts[0].rootSha256.$rootName -eq $expectedRoot) 'Receipt does not identify the primary root.'
         foreach ($activeGeneration in ('b' * 32), ('a' * 32)) {
             $script:ActiveExportGeneration = $activeGeneration
             $script:Uploads.Clear()
