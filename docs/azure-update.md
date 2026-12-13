@@ -26,7 +26,18 @@ If an update fails partway, check the last deployment before retrying. The backu
 
 Azure requires a new app for this migration. The updater identifies legacy Consumption and leaves it out of routine in-place updates. A different publisher on an independent template store can be selected by name. [Microsoft’s Consumption-to-Flex migration guide](https://learn.microsoft.com/en-us/azure/azure-functions/migration/migrate-plan-consumption-to-flex)
 
-1. Inventory the old app’s storage, delivery mode, settings, and permissions, including Defender application roles and Blob Storage roles. Record which Function timers and Automation schedules target the same reporting store.
-2. Create a separately named Linux Flex Consumption app with the supported PowerShell runtime and release package. Keep `AzureWebJobs.ExportAndGenerate.Disabled=true` on the target while preparing it. Where possible, validate using an isolated reporting store and identity before connecting the existing store. Verify the new identity has the required access before cutover.
-3. Disable the original timer and any competing publisher on that store, and wait for active executions to finish. Set the target configuration to the existing store and delivery mode, then enable only the intended recurring publisher. Verify a fresh publication and the hosted report.
-4. Keep the previous app disabled until the new path is verified. To roll back, disable the new timer, let its runs drain, and re-enable the original publisher. Restore compatible templates from backup if the release changed them.
+### Prepare the replacement
+
+1. Record the legacy app's deployment package, reporting storage account, delivery mode and identity permissions. Read the registered `ExportAndGenerate` timer binding. If its schedule references an app setting, record the effective expression and protect the original settings. Include the enabled state and the next expected run in UTC. Inventory any Automation schedules and other Functions targeting the same reporting store.
+2. For Windows schedules that depend on `WEBSITE_TIME_ZONE` or `TZ`, agree on the new UTC schedule and how to handle daylight-saving changes. Linux Flex does not support those settings. A UTC expression can keep the same wall-clock time year-round only when the original time zone has a constant UTC offset. [Azure timer schedule and time zones](https://learn.microsoft.com/en-us/azure/azure-functions/functions-bindings-timer)
+3. Provision a separately named Linux Flex app with the supported PowerShell runtime. Give it its own Functions host storage and deployment package location. Start with the setup defaults of 2,048 MB per instance, a scale-out ceiling of 100 and zero always-ready instances. Stage the reporting release with the agreed schedule and `AzureWebJobs.ExportAndGenerate.Disabled=true`. Check its managed identity and required permissions. Validate with isolated reporting data before connecting it to the existing store.
+
+### Switch the scheduled publisher
+
+1. Confirm the legacy publisher is idle before changing its app settings. Setting the disabled flag can restart the app. Disable its timer and any competing publisher on that reporting store, then recheck their disabled states and verify that no executions are still writing.
+2. While the Flex timer is disabled, point the new app's reporting configuration to the existing reporting store and set the expected delivery mode. Keep the Flex host storage and deployment package location separate. Read back the registered timer and compute the next scheduled UTC occurrence.
+3. Enable the Flex timer only. Confirm a natural invocation at the expected time in Flex telemetry and correlate it with the successful publication receipt and the dashboard it produced. Check that the original app stayed disabled through a due occurrence. If Hosted is in use, verify the signed-in report is serving the new generation.
+
+### Roll back
+
+Keep the old app and its package available with the timer disabled through the verification window. To roll back, confirm Flex is idle, disable its timer and verify it can no longer write. Restore compatible templates before re-enabling the original publisher. Confirm the old app fires and publishes on its original schedule. Once the rollback window ends, retire the old publisher or move it to an independent reporting store before a routine shared-template update. The updater treats a detected publisher on shared templates as an affected resource even if its timer is disabled.
