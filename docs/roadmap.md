@@ -102,6 +102,13 @@ and ten bounded PDF buffers. Total sampled process-family peaks ranged from
 was **3.06 s cold** and **2.94 s on reload**. This fixture used worker decoding
 for both loads. Small payloads retained IndexedDB reuse.
 
+Linux Chromium **156.0.8078.129** completed three synthetic Hosted cold and
+reload tours with the same 118,583-row workload and 95,288-row default scope.
+All five reports and 60 bounded PDF buffers passed. Peak sampled process-family
+memory was **1.52 GiB**. Median readiness was **0.59 s cold** and **0.49 s on
+reload**. A separate two-row SelfContained control opened directly from disk
+with networking disabled and downloaded a valid PDF.
+
 The **1,484,239-row**, **50,000-device** Hosted fixture completed the five
 first-load report switches. It crossed the same cap during scoped administrator
 exercise and cleaned up its processes. Full-scale browser qualification remains
@@ -116,10 +123,12 @@ process-family cap, and ranking and evidence membership matched exactly. A
 separate Linux full-journey trial hit the cap while opening Devices by
 Remediation.
 
-The private lab SelfContained report is available for direct-open use.
-Authorized end-user Easy Auth sign-in is deferred for Hosted. The synthetic
-Azure results cover both compute paths. The previous scheduled lab refresh
-remains the evidence for fresh Defender collection.
+Direct-open SelfContained remains available. The existing signed-in Chromium
+session opened the deployed Hosted dashboard through Easy Auth. The report
+reached readiness and all eight same-origin dependencies returned HTTP 200.
+Anonymous requests to the same paths returned HTTP 401. The synthetic Azure
+results cover both compute paths. The previous scheduled lab refresh remains
+the evidence for fresh Defender collection.
 
 ## Using the review workflows
 
