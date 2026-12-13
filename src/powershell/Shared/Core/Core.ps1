@@ -740,6 +740,9 @@ function Invoke-WebRequestWithRetry {
         [ValidateRange(1, 3600)]
         [int]$TimeoutSec,
 
+        [ValidateRange(1, 3600)]
+        [int]$OperationTimeoutSec,
+
         [Parameter(Mandatory = $false)]
         [switch]$RetryTransientTransportFailures
     )
@@ -763,6 +766,7 @@ function Invoke-WebRequestWithRetry {
             if ($InFile) { $webParams['InFile'] = $InFile }
             if ($ContentType) { $webParams['ContentType'] = $ContentType }
             if ($PSBoundParameters.ContainsKey('TimeoutSec')) { $webParams['TimeoutSec'] = $TimeoutSec }
+            if ($PSBoundParameters.ContainsKey('OperationTimeoutSec')) { $webParams['OperationTimeoutSeconds'] = $OperationTimeoutSec }
 
             return Invoke-WebRequest @webParams
         }

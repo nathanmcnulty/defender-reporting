@@ -2129,6 +2129,9 @@ function Invoke-WebRequestWithRetry {
 		[ValidateRange(1, 3600)]
 		[int]$TimeoutSec,
 
+		[ValidateRange(1, 3600)]
+		[int]$OperationTimeoutSec,
+
 		[Parameter(Mandatory = $false)]
 		[switch]$RetryTransientTransportFailures
 	)
@@ -2152,6 +2155,7 @@ function Invoke-WebRequestWithRetry {
 			if ($InFile) { $webParams['InFile'] = $InFile }
 			if ($ContentType) { $webParams['ContentType'] = $ContentType }
 			if ($PSBoundParameters.ContainsKey('TimeoutSec')) { $webParams['TimeoutSec'] = $TimeoutSec }
+			if ($PSBoundParameters.ContainsKey('OperationTimeoutSec')) { $webParams['OperationTimeoutSeconds'] = $OperationTimeoutSec }
 
 			return Invoke-WebRequest @webParams
 		}
@@ -22543,7 +22547,7 @@ function ConvertTo-NormalizedData {
 		PayloadPath = $writerCloseResult.PayloadPath
 	}
 }
-# ArtifactFingerprint: 9790ed53c45a8ebdbbe422539594e81d96dfe26a4c05b04ae7c38687a9d2bda7
+# ArtifactFingerprint: 865ddd01869ce27b4a8fa0743435279f882ea13442616cac3d267df4f1c842ba
 
 
 
@@ -23174,7 +23178,9 @@ function Get-BlobContent {
 		[string]$DestinationPath,
 
 		[Parameter(Mandatory = $true)]
-		[string]$StorageToken
+		[string]$StorageToken,
+
+		[switch]$VerifiedReplay
 	)
 
 	$baseUrl = "https://$AccountName.blob.core.windows.net"
@@ -23186,7 +23192,14 @@ function Get-BlobContent {
 		New-Item -Path $parentDir -ItemType Directory -Force | Out-Null
 	}
 
-	Invoke-WebRequestWithRetry -Uri $uri -Headers $headers -Method Get -OutFile $DestinationPath | Out-Null
+	$request = @{ Uri = $uri; Headers = $headers; Method = 'Get'; OutFile = $DestinationPath }
+	if ($VerifiedReplay) {
+		$request.TimeoutSec = 30
+		$request.OperationTimeoutSec = 20
+		$request.MaxRetries = 2
+		$request.RetryTransientTransportFailures = $true
+	}
+	Invoke-WebRequestWithRetry @request | Out-Null
 }
 
 function Get-BlobTextContent {
@@ -23517,7 +23530,7 @@ function Get-ExportPublicationSnapshot {
 
 	# A single GET binds the manifest and the CAS token to the same generation.
 	try {
-		$response = Invoke-WebRequestWithRetry -Uri "https://$AccountName.blob.core.windows.net/$($Script:BlobContainers.Exports)/_publication/exports.current.json" -Method Get -Headers (Get-BlobHeader -StorageToken $StorageToken)
+		$response = Invoke-WebRequestWithRetry -Uri "https://$AccountName.blob.core.windows.net/$($Script:BlobContainers.Exports)/_publication/exports.current.json" -Method Get -Headers (Get-BlobHeader -StorageToken $StorageToken) -TimeoutSec 10 -OperationTimeoutSec 10 -MaxRetries 2 -RetryTransientTransportFailures
 	}
 	catch {
 		if ((Get-BlobErrorStatusCode -ErrorRecord $_) -eq 404) { return [pscustomobject]@{ ETag = $null; Manifest = $null } }
@@ -23537,7 +23550,7 @@ function Receive-ExportGeneration {
 	Assert-ExportGenerationManifest -Manifest $Snapshot.Manifest
 	foreach ($file in $Snapshot.Manifest.Files) {
 		$path = if ($VerifyOnly) { Join-Path $DestinationPath verify-replay } else { Join-Path $DestinationPath $file.Name }
-		Get-BlobContent -AccountName $AccountName -Container $Script:BlobContainers.Exports -BlobName $file.BlobName -DestinationPath $path -StorageToken $StorageToken
+		Get-BlobContent -AccountName $AccountName -Container $Script:BlobContainers.Exports -BlobName $file.BlobName -DestinationPath $path -StorageToken $StorageToken -VerifiedReplay:$VerifyOnly
 		if ((Get-Item -LiteralPath $path).Length -ne $file.Length -or (Get-FileSha256Hex -Path $path) -cne $file.Sha256) {
 			throw 'Export generation verification failed; no legacy fallback is permitted.'
 		}
@@ -23590,7 +23603,9 @@ function Publish-ExportGeneration {
 		if ($identical -and $files.Count -eq $previous.Count) {
 			# Verify stored bytes one member at a time. The final pointer read
 			# is the no-write equivalent of the changed generation's CAS.
+			Write-Host "  [publication] Verifying unchanged export generation ($($files.Count) files)."
 			Receive-ExportGeneration -AccountName $AccountName -StorageToken $StorageToken -Snapshot $Snapshot -DestinationPath $scratch -VerifyOnly
+			Write-Host '  [publication] Checking the unchanged export pointer.'
 			$current = Get-ExportPublicationSnapshot -AccountName $AccountName -StorageToken $StorageToken
 			if ($null -eq $current.Manifest -or $current.ETag -cne $Snapshot.ETag -or $current.Manifest.Generation -cne $Snapshot.Manifest.Generation) {
 				throw 'Export generation changed during replay.'
@@ -23760,6 +23775,7 @@ function Export-ToBlobStorage {
 
 	# Upload dashboard output bundle
 	if (Test-Path $DashboardPath) {
+		Write-Host '  [publication] Export generation confirmed. Preparing dashboard publication.'
 		$resolvedDashboardRoot = if ([string]::IsNullOrWhiteSpace($DashboardRootPath)) {
 			Split-Path -Path $DashboardPath -Parent
 		}
@@ -24901,10 +24917,18 @@ catch {
 		[string]$_
 	}
 
+	# PowerShell's web error record can include request headers when the host renders it.
+	if (-not [string]::IsNullOrWhiteSpace($storageToken)) {
+		$failureMessage = $failureMessage.Replace($storageToken, '[redacted]')
+	}
+	$failureStack = ([string]$_.ScriptStackTrace)
+	if (-not [string]::IsNullOrWhiteSpace($storageToken)) {
+		$failureStack = $failureStack.Replace($storageToken, '[redacted]')
+	}
 	if (-not [string]::IsNullOrWhiteSpace($StorageAccountName) -and -not [string]::IsNullOrWhiteSpace($storageToken)) {
 		[void](Write-PipelineExecutionStatus -AccountName $StorageAccountName -StorageToken $storageToken -Status 'failed' -Message $failureMessage -AdditionalProperties @{
 				error = $failureMessage
-				stackTrace = [string]$_.ScriptStackTrace
+				stackTrace = $failureStack
 			publicationOutcome = $Script:DashboardPublicationOutcome
 			})
 	}
@@ -24912,14 +24936,14 @@ catch {
 	Write-Output "========================================"
 	Write-Output "  Pipeline Failed!"
 	Write-Output "========================================"
-	Write-Output "Error: $_"
+	Write-Output "Error: $failureMessage"
 	Write-Output "Stack trace:"
-	Write-Output $_.ScriptStackTrace
+	Write-Output $failureStack
 
 	# Cleanup on failure
 	if ($tempRoot -and (Test-Path $tempRoot)) {
 		Remove-Item -Path $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
 	}
 
-	throw
+	throw $failureMessage
 }
