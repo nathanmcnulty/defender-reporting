@@ -14,7 +14,8 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^[a-zA-Z0-9-]{2,60}$')][string]$FlexApp,
     [Parameter(Mandatory)][string]$StatePath,
     [string]$UtcSchedule,
-    [switch]$RecoverStalledFlex
+    [switch]$RecoverStalledFlex,
+    [switch]$RecoverStalledSource
 )
 
 Set-StrictMode -Version Latest
@@ -317,6 +318,7 @@ function Remove-MigrationLock {
 if ($LegacyApp -eq $FlexApp) { throw 'Supply distinct legacy and Flex app names.' }
 if ($UtcSchedule -and $Action -ne 'Stage') { throw '-UtcSchedule applies during Stage.' }
 if ($RecoverStalledFlex -and $Action -ne 'Rollback') { throw '-RecoverStalledFlex applies during Rollback.' }
+if ($RecoverStalledSource -and $Action -ne 'Cutover') { throw '-RecoverStalledSource applies during Cutover.' }
 
 $legacy = Get-MigrationApp $legacyId
 $flex = Get-MigrationApp $flexId
@@ -440,6 +442,14 @@ elseif ($Action -eq 'Cutover') {
     if ($state.Phase -notin 'Staged','Switching' -or ($state.Phase -eq 'Staged' -and -not $flex.Disabled)) {
         throw 'Cutover requires an isolated, staged Flex release.'
     }
+    if ($RecoverStalledSource) {
+        if ($state.Phase -ne 'Switching' -or $legacy.State -ne 'Stopped' -or -not $legacy.Disabled -or -not $flex.Disabled) {
+            throw 'Source recovery requires a prior verified cutover attempt, stopped and disabled legacy, and a disabled Flex timer.'
+        }
+        Assert-MigrationLock $state | Out-Null
+        Get-MigrationQuietStore $state.SourceStore -Recovery | Out-Null
+        Write-Host 'Resume using the last verified committed dashboard while both timers are disabled.'
+    }
     Assert-MigrationPublisherExclusivity $state.SourceStore
     if ($state.Phase -eq 'Staged') {
         Assert-MigrationPackage
@@ -494,17 +504,26 @@ try {
                     throw 'Could not revalidate a dedicated running legacy publisher before shutdown.'
                 }
             }
-            $before = Get-MigrationQuietStore $state.SourceStore -WaitForPublisher
+            if ($RecoverStalledSource -and ($legacy.State -ne 'Stopped' -or -not $legacy.Disabled)) {
+                throw 'Legacy must remain stopped and disabled during source recovery.'
+            }
+            $before = Get-MigrationQuietStore $state.SourceStore -Recovery:$RecoverStalledSource -WaitForPublisher:(-not $RecoverStalledSource)
+            if ($RecoverStalledSource) {
+                Start-Sleep -Seconds 5
+                if ((Get-MigrationQuietStore $state.SourceStore -Recovery).Fingerprint -cne $before.Fingerprint) {
+                    throw 'Publication moved during the stalled-source recovery check.'
+                }
+            }
             if (-not $state['LegacyPublicationRun']) {
                 $state.LegacyPublicationRun = $before.PublishedRun
                 $state.LegacyArtifactHashes = $before.Artifacts
                 Write-MigrationState $state
             }
             Set-MigrationAppState $LegacyApp Stopped
-            Set-MigrationAppSetting $LegacyApp @{ $timerDisabledKey = 'true' }
+            if (-not $legacy.Disabled) { Set-MigrationAppSetting $LegacyApp @{ $timerDisabledKey = 'true' } }
             $checked = Get-MigrationApp $legacyId
             if ($checked.State -ne 'Stopped' -or -not $checked.Disabled) { throw 'Legacy must be stopped and disabled before Flex is enabled.' }
-            if ((Get-MigrationQuietStore $state.SourceStore).Fingerprint -cne $before.Fingerprint) {
+            if ((Get-MigrationQuietStore $state.SourceStore -Recovery:$RecoverStalledSource).Fingerprint -cne $before.Fingerprint) {
                 throw 'Publication changed during legacy shutdown. Reconcile the source before resuming.'
             }
             Set-MigrationAppSetting $FlexApp @{

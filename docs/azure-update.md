@@ -60,7 +60,7 @@ $migration = @{
 
 Cutover checks the staged package, report hashes, storage access, template parity, and publication readiness. It uses a conditional shared-store lock. It stops and disables the old app, confirms the existing dashboard stayed stable, points Flex at the shared reporting store, then enables the verified Flex timer. This stops the legacy Function App and any other work it hosts. Use a dedicated legacy app for the switch. Verify the next scheduled publication and, for Hosted delivery, sign in and confirm that the serving endpoint loads the report and its assets.
 
-Keep the old app and its package during the rollback window. If execution stops partway, preserve the journal, inspect publisher state and retry the same action, or use Rollback if the cutover needs to be abandoned.
+Keep the old app and its package during the rollback window. If execution stops partway, preserve the journal, inspect publisher state and retry the same action, or use Rollback if the cutover needs to be abandoned. If a legacy run started during shutdown and left a running or failed status, `Cutover -RecoverStalledSource` can resume through the same journal after the legacy app is stopped and both timers are disabled. It requires a minute of quiet status, unlocked publication leases, and matching checksums for the last committed report before it enables Flex.
 
 ```powershell
 ./Move-AzureReportingToFlex.ps1 @migration -Action Rollback -WhatIf

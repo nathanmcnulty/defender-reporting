@@ -15,6 +15,7 @@ $fixture = @{
     PayloadName = ('VulnerabilityDashboard.Hosted.assets/generations/' + ('d' * 32) + '/data/payload.json.gz')
     RootHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes('root bytes'))).ToLowerInvariant()
     ChangeWhenFlexStops = $false
+    RaceLegacyStop = $false
     ActiveDeployment = '2818d61a-c3b5-43d8-bf6f-2971371f6666'
     KuduStateBlob = ('kudu-state-' + ('1' * 64) + '.json')
     AmbiguousDeployment = $false
@@ -156,6 +157,12 @@ function az {
             else {
                 $app.State = if ($a[1] -eq 'stop') { 'Stopped' } else { 'Running' }
                 $fixture.Changes.Add("$($a[1]):$name")
+                if ($name -eq 'old-report' -and $a[1] -eq 'stop' -and $fixture.RaceLegacyStop) {
+                    $fixture.PublishedRun = $fixture.Databases.reportstore.runId
+                    $fixture.Databases.reportstore.runId = 'e' * 32
+                    $fixture.Databases.reportstore.status = 'running'
+                    $fixture.Databases.reportstore.Remove('artifactSha256')
+                }
                 if ($name -eq 'new-report' -and $a[1] -eq 'stop' -and $fixture.ChangeWhenFlexStops) {
                     $fixture.Databases.reportstore.updatedOnUtc = [datetimeoffset]::UtcNow.AddMinutes(-2).ToString('o')
                 }
@@ -211,7 +218,7 @@ function Invoke-FixtureMigrationHttp {
             return @{ StatusCode = 200; Headers = @{}; Content = $content }
         }
         '/dashboards/_publication/dashboard.receipts.json' {
-            return @{ StatusCode = 200; Headers = @{}; Content = @{ receipts = @(@{ runId = $(if ($fixture['PublishedRun']) { $fixture.PublishedRun } else { $status.runId }); rootSha256 = @{
+            return @{ StatusCode = 200; Headers = @{}; Content = @{ receipts = @(@{ runId = $(if ($fixture['PublishedRun']) { $fixture.PublishedRun } else { $status.runId }); artifactSha256 = $fixture['PublishedArtifacts']; rootSha256 = @{
                 'VulnerabilityDashboard.html' = $fixture.RootHash; 'VulnerabilityDashboard.Hosted.html' = $fixture.RootHash
             } }) } | ConvertTo-Json -Depth 8 }
         }
@@ -290,13 +297,22 @@ $fixture.ArtifactVerifications++
     if ($fixture.ArtifactVerifications -ne ($priorVerifications + 1) -or $fixture.Changes.Count -ne 1) {
         throw 'Cutover preview did not exercise local artifact verification safely.'
     }
-    $switched = & $entry @baseArguments -Action Cutover -Confirm:$false 6>$null
+    $fixture.RaceLegacyStop = $true
+    $interrupted = try { & $entry @baseArguments -Action Cutover -Confirm:$false 6>$null; '' } catch { $_.Exception.Message }
+    if ($interrupted -notlike '*no successful terminal status*' -or -not $fixture.Apps['new-report'].Disabled -or
+        $fixture.Apps['old-report'].State -ne 'Stopped' -or -not $fixture.Apps['old-report'].Disabled) {
+        throw "Cutover did not stop safely when the legacy timer fired during shutdown. $interrupted"
+    }
+    $fixture.RaceLegacyStop = $false
+    $switched = & $entry @baseArguments -Action Cutover -RecoverStalledSource -Confirm:$false 6>$null
     if ($switched.Status -ne 'Active' -or -not $fixture.Apps['old-report'].Disabled -or $fixture.Apps['old-report'].State -ne 'Stopped' -or
         $fixture.Apps['new-report'].Disabled -or $fixture.Apps['new-report'].Store -ne 'reportstore' -or
         ($fixture.Changes -join ',') -ne 'deploy:new-report,lock,stop:old-report,timer:old-report:true,timer:new-report:true,timer:new-report:false') {
         throw 'Cutover did not preserve exclusive publishing and expected operation order.'
     }
     Assert-FixtureRejection Verify 'No current, successful dashboard publication'
+    $fixture.Remove('PublishedRun')
+    $fixture.Databases.reportstore.status = 'succeeded'
     $fixture.Databases.reportstore.functionAppName = 'new-report'
     $fixture.Databases.reportstore.functionRuntimeSha256 = $runtimeHash
     $fixture.Databases.reportstore.startedOnUtc = [datetimeoffset]::UtcNow.AddSeconds(1).ToString('o')
@@ -305,8 +321,9 @@ $fixture.ArtifactVerifications++
     $fixture.Locked = $true
     Assert-FixtureRejection Rollback 'lease state is unavailable or active'
     $fixture.Locked = $false
-    # A failed first Flex run leaves only the legacy receipt and the previously committed bytes.
+    # The next Flex invocation fails before replacing the last committed publication.
     $fixture.PublishedRun = $fixture.Databases.reportstore.runId
+    $fixture.PublishedArtifacts = (Get-Content -LiteralPath $journal -Raw | ConvertFrom-Json -AsHashtable).LegacyArtifactHashes
     $fixture.Databases.reportstore.runId = 'b' * 32
     $fixture.Databases.reportstore.status = 'failed'
     $fixture.Databases.reportstore.Remove('artifactSha256')
