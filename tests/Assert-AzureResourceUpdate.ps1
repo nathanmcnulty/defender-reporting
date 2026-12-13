@@ -29,6 +29,9 @@ $mock = @{
     RunbookPublished = $false
     TemplatesDownloaded = $false
     TemplatesPublished = 0
+    MaintenanceOwner = $null
+    TemplateDrift = $false
+    LockReleases = 0
 }
 
 function az {
@@ -57,7 +60,8 @@ function az {
     elseif ($arguments[0..2] -join ' ' -eq 'storage blob list') {
         $container = $arguments[$arguments.IndexOf('--container-name') + 1]
         if ($container -eq 'templates') {
-            $data = @(@{ name = 'dashboard.html'; properties = @{ etag = '"fixture-template"'; contentSettings = @{ contentType = 'text/html' } }; metadata = @{} })
+            $templateTag = if ($mock.TemplateDrift -and $mock.MaintenanceOwner) { '"fixture-template-edited"' } else { '"fixture-template"' }
+            $data = @(@{ name = 'dashboard.html'; properties = @{ etag = $templateTag; contentSettings = @{ contentType = 'text/html' } }; metadata = @{} })
         }
         else { $data = @(@{ name = 'released-package.zip'; properties = @{ etag = '"fixture-package"' } }) }
     }
@@ -133,7 +137,32 @@ function az {
 }
 
 function Invoke-MockWebRequest {
-    param($Uri, $Headers, $MaximumRedirection)
+    param($Uri, $Headers, $MaximumRedirection, $Method, $Authentication, $Token, $ConnectionTimeoutSeconds,
+        $OperationTimeoutSeconds, [switch]$SkipHttpErrorCheck, $Body, $ContentType)
+    if ($Uri -eq 'https://reportstore.blob.core.windows.net/dashboards/_publication/legacy-flex-migration.lock') {
+        if ($Authentication -ne 'Bearer' -or -not $Token -or $MaximumRedirection -ne 0 -or
+            $ConnectionTimeoutSeconds -ne 10 -or $OperationTimeoutSeconds -ne 10 -or -not $SkipHttpErrorCheck) {
+            throw 'Unsafe maintenance lock call.'
+        }
+        switch ($Method) {
+            Put {
+                if ($Headers['If-None-Match'] -ne '*' -or $ContentType -ne 'application/json') { throw 'Unconditional maintenance lock.' }
+                if ($mock.MaintenanceOwner) { return @{ StatusCode = 412 } }
+                $mock.MaintenanceOwner = $Body | ConvertFrom-Json -AsHashtable
+                return @{ StatusCode = 201 }
+            }
+            Get {
+                if (-not $mock.MaintenanceOwner) { return @{ StatusCode = 404 } }
+                return @{ StatusCode = 200; Headers = @{ ETag = '"maintenance"' }; Content = $mock.MaintenanceOwner | ConvertTo-Json -Compress }
+            }
+            Delete {
+                if ($Headers['If-Match'] -ne '"maintenance"') { throw 'Unconditional maintenance release.' }
+                $mock.MaintenanceOwner = $null
+                $mock.LockReleases++
+                return @{ StatusCode = 202 }
+            }
+        }
+    }
     if ($Uri -notlike 'https://management.azure.com/*/runbooks/Invoke-DashboardPipeline/content?*' -or -not $Headers.Authorization -or $MaximumRedirection -ne 0) { throw 'Wrong read operation.' }
     $content = if ($mock['RunbookPublished']) { '# Synthetic runbook' + [Environment]::NewLine } else { 'verified previous runbook content' }
     @{ Content = $content }
@@ -232,6 +261,24 @@ if ($PSCmdlet.ShouldProcess($StorageAccountName, 'Mock upload')) {
     }
     if ($mock.MutationCount) { throw 'Updater mutated Azure before backup completed.' }
     $mock.DenyBackup = $false
+    $scopeArguments = @{
+        SubscriptionId = $fixtureSubscription; ResourceGroupName = 'reporting'
+        BackupDirectory = (Join-Path $backup 'rollback'); Confirm = $false
+    }
+    $mock.MaintenanceOwner = @{ id = 'other-migration' }
+    $failure = try { & (Join-Path $fixture 'Update-AzureResources.ps1') @scopeArguments 6>$null; '' } catch { $_.Exception.Message }
+    if ($failure -notlike '*maintenance ownership*' -or $mock.MutationCount -or
+        $mock.MaintenanceOwner.id -ne 'other-migration' -or $mock.LockReleases) {
+        throw "Updater did not honor competing publisher maintenance. $failure"
+    }
+    $mock.MaintenanceOwner = $null
+    $mock.TemplateDrift = $true
+    $failure = try { & (Join-Path $fixture 'Update-AzureResources.ps1') @scopeArguments 6>$null; '' } catch { $_.Exception.Message }
+    if ($failure -notlike '*Templates changed since backup*' -or $mock.MutationCount -or
+        $mock.MaintenanceOwner -or $mock.LockReleases -ne 1) {
+        throw "Updater did not guard concurrently modified templates. $failure"
+    }
+    $mock.TemplateDrift = $false
     $failureCases = @(
         @{ Json = ''; Error = '*must contain one ExportAndGenerate/function.json*' }
         @{ Json = '{'; Error = '*invalid function.json*' }

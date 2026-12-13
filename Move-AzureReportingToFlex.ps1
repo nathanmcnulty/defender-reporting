@@ -26,7 +26,7 @@ $timerDisabledKey = 'AzureWebJobs.ExportAndGenerate.Disabled'
 $scope = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroupName"
 $legacyId = "$scope/providers/Microsoft.Web/sites/$LegacyApp"
 $flexId = "$scope/providers/Microsoft.Web/sites/$FlexApp"
-$lockName = '_publication/legacy-flex-migration.lock'
+$lockName = $reportingMaintenanceLock
 $statusName = '_diagnostics/ExportAndGenerate.status.json'
 $receiptName = '_publication/dashboard.receipts.json'
 $StatePath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($StatePath)
@@ -63,29 +63,8 @@ function Get-MigrationApp {
 
 function Invoke-MigrationBlobRequest {
     param([string]$Store, [string]$Container, [string]$Name, [string]$Method = 'Get', [hashtable]$Conditions = @{}, [string]$Body, [string]$OutFile)
-    $headers = @{ 'x-ms-version' = '2020-10-02'; 'x-ms-date' = [datetime]::UtcNow.ToString('R') }
-    foreach ($key in $Conditions.Keys) { $headers[$key] = $Conditions[$key] }
-    $parameters = @{
-        Uri = "https://$Store.blob.core.windows.net/$Container/$Name"
-        Method = $Method
-        Headers = $headers
-        Authentication = 'Bearer'
-        Token = $storageToken
-        ConnectionTimeoutSeconds = 10
-        OperationTimeoutSeconds = 10
-        MaximumRedirection = 0
-        SkipHttpErrorCheck = $true
-    }
-    if ($Method -eq 'Put') {
-        $parameters['Body'] = $Body
-        $parameters['ContentType'] = 'application/json'
-        $headers['x-ms-blob-type'] = 'BlockBlob'
-    }
-    if ($OutFile) {
-        $parameters['OutFile'] = $OutFile
-        $parameters['PassThru'] = $true
-    }
-    Invoke-WebRequest @parameters
+    Invoke-ReportingBlobRequest -AccessToken $storageToken -Store $Store -Container $Container -Name $Name -Method $Method `
+        -Conditions $Conditions -Body $Body -OutFile $OutFile
 }
 
 function Get-MigrationBlobJson {

@@ -127,12 +127,13 @@ foreach ($publisher in $selected) {
     }
     else {
         $path = Join-Path $backupPath 'released-package.zip'
-        Save-UpdateFunctionPackage -Publisher $publisher -Path $path
+        $originalPackage = Save-UpdateFunctionPackage -Publisher $publisher -Path $path -PassThru
         $candidate = Join-Path $backupPath 'candidate-function.zip'
         New-UpdateFunctionCandidate -Publisher $publisher -ActivePath $path -ReleasePath $releaseZip -Destination $candidate -Confirm:$false
         $functionCandidates[$publisher.Id] = @{
             Path = $candidate
             FileHashes = Get-UpdateFunctionPackageFileHash -Path $candidate
+            OriginalRevision = $originalPackage.Identity
         }
     }
     $previous.Add([ordered]@{ id = $publisher.Id; path = $path; sha256 = (Get-FileHash -LiteralPath $path).Hash })
@@ -151,12 +152,46 @@ foreach ($account in $stores) {
         if (-not $etag) { throw "Azure did not return an ETag for a template in $account." }
         Save-UpdateBlob -Account $account -Container 'templates' -Name $blob['name'] -Path $path -ETag $etag
         $previous.Add([ordered]@{ store = $account; container = 'templates'; blob = $blob['name']; path = $path
-            sha256 = (Get-FileHash -LiteralPath $path).Hash; contentSettings = $blob['properties']['contentSettings']; metadata = $blob['metadata'] })
+            sha256 = (Get-FileHash -LiteralPath $path).Hash; etag = $etag; contentSettings = $blob['properties']['contentSettings']; metadata = $blob['metadata'] })
     }
 }
 ConvertTo-Json -InputObject @($previous.ToArray()) -Depth 8 | Set-Content -LiteralPath (Join-Path $backup 'backup.json')
 
+# Fence ordinary updates and migrations on the same reporting store.
+$storageToken = Invoke-UpdateAzureCli -Arguments @('account','get-access-token','--resource','https://storage.azure.com/','--query','accessToken','--output','tsv') -Operation 'Get storage access token' -Raw
+$secureStorageToken = [Net.NetworkCredential]::new('', $storageToken).SecurePassword
+$storageToken = $null
+$owner = [guid]::NewGuid().ToString('N')
+$lockBody = @{ id = $owner; operation = 'PublisherUpdate'; startedOnUtc = [datetime]::UtcNow.ToString('o'); publishers = $selected.Id } | ConvertTo-Json -Compress
+$attemptedLocks = [Collections.Generic.List[string]]::new()
 try {
+    foreach ($account in $stores) {
+        $attemptedLocks.Add($account)
+        $acquired = Invoke-ReportingBlobRequest -AccessToken $secureStorageToken -Store $account -Container dashboards -Name $reportingMaintenanceLock `
+            -Method Put -Conditions @{ 'If-None-Match' = '*' } -Body $lockBody
+        if ($acquired.StatusCode -ne 201) { throw "Could not acquire maintenance ownership on '$account' (HTTP $($acquired.StatusCode)). Check for a migration or another update." }
+    }
+    foreach ($publisher in $selected) {
+        if ($publisher.Kind -eq 'Automation') {
+            $saved = $previous | Where-Object { $_['id'] -eq $publisher.Id } | Select-Object -First 1
+            if ((Get-UpdateRunbookContent -Id $publisher.Id -AccessToken $token) -cne [IO.File]::ReadAllText($saved['path'])) {
+                throw "Published runbook changed since backup for $($publisher.Name)."
+            }
+        }
+        elseif ((Get-UpdateFunctionRevision $publisher).Identity -cne $functionCandidates[$publisher.Id].OriginalRevision) {
+            throw "Function package changed since backup for $($publisher.Name)."
+        }
+    }
+    foreach ($account in $stores) {
+        $current = @(Invoke-UpdateAzureCli -Arguments @('storage','blob','list','--auth-mode','login','--account-name',$account,
+            '--container-name','templates','--num-results','*','--output','json') -Operation "Recheck template backups for $account")
+        $saved = @($previous | Where-Object { $_['store'] -eq $account })
+        $etags = @{}
+        foreach ($blob in $current) { $etags[$blob['name']] = $blob['properties']['etag'] }
+        if ($current.Count -ne $saved.Count -or @($saved | Where-Object { $etags[$_['blob']] -cne $_['etag'] }).Count) {
+            throw "Templates changed since backup for '$account'."
+        }
+    }
     foreach ($publisher in $selected) {
         Write-Host "Updating $($publisher.Name)..."
         if ($publisher.Kind -eq 'Automation') {
@@ -201,9 +236,6 @@ try {
     }
     # The template publisher authenticates independently using Az.Accounts or Azure CLI.
     # Use the Azure CLI identity that performed the backup, with the explicit subscription.
-    $storageToken = Invoke-UpdateAzureCli -Arguments @('account','get-access-token','--resource','https://storage.azure.com/','--query','accessToken','--output','tsv') -Operation 'Get storage access token' -Raw
-    $secureStorageToken = [Net.NetworkCredential]::new('', $storageToken).SecurePassword
-    $storageToken = $null
     foreach ($account in $stores) {
         & $templatePublisher -StorageAccountName $account -AccessToken $secureStorageToken -Confirm:$false
         $updates.Add("$account/templates")
@@ -211,6 +243,23 @@ try {
 }
 catch {
     throw "Update stopped. Completed operations: $($updates -join ', '). Verify the last attempted operation before retrying. Rollback files: $backup. $($_.Exception.Message)"
+}
+finally {
+    foreach ($account in $attemptedLocks) {
+        try {
+            $lock = Invoke-ReportingBlobRequest -AccessToken $secureStorageToken -Store $account -Container dashboards -Name $reportingMaintenanceLock
+            if ($lock.StatusCode -eq 404) { continue }
+            if ($lock.StatusCode -ne 200) { throw 'Could not read maintenance ownership.' }
+            $currentOwner = ($lock.Content | ConvertFrom-Json -AsHashtable)['id']
+            if ($currentOwner -cne $owner) { continue }
+            $etag = $lock.Headers['ETag'] | Select-Object -First 1
+            if (-not $etag) { throw 'Maintenance ownership has no ETag.' }
+            $released = Invoke-ReportingBlobRequest -AccessToken $secureStorageToken -Store $account -Container dashboards -Name $reportingMaintenanceLock `
+                -Method Delete -Conditions @{ 'If-Match' = $etag }
+            if ($released.StatusCode -ne 202) { throw 'Could not release maintenance ownership.' }
+        }
+        catch { Write-Warning "Could not confirm maintenance-lock release in '$account' for update '$owner'. Review the store before retrying." }
+    }
 }
 
 [pscustomobject]@{
