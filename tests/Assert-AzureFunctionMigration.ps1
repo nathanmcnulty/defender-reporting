@@ -87,7 +87,12 @@ function az {
                 default { throw 'Unexpected storage operation.' }
             }
         }
-        role { $data = @(@{ roleDefinitionName = 'Storage Blob Data Contributor' }) }
+        role {
+            if ('--all' -in $a -or '--scope' -notin $a -or '--include-inherited' -notin $a) {
+                throw 'Scope-specific inherited RBAC inventory must not use the all-scopes switch.'
+            }
+            $data = @(@{ roleDefinitionName = 'Storage Blob Data Contributor' })
+        }
         resource { $data = @() }
         rest {
             $url = [uri]$a[$a.IndexOf('--url') + 1]

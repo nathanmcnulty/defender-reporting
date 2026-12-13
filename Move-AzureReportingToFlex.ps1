@@ -244,7 +244,7 @@ function Assert-MigrationStorageAccess {
     foreach ($container in 'exports','dashboards','templates') {
         $scopeId = "$($store[0]['id'])/blobServices/default/containers/$container"
         $roles = Invoke-UpdateAzureCli -Arguments @('role','assignment','list','--assignee-object-id',$state.FlexPrincipal,
-            '--scope',$scopeId,'--include-inherited','--all','--fill-principal-name','false','--output','json') -Operation "Verify Flex storage access to $container"
+            '--scope',$scopeId,'--include-inherited','--fill-principal-name','false','--output','json') -Operation "Verify Flex storage access to $container"
         $allowed = @('Storage Blob Data Owner','Storage Blob Data Contributor')
         if ($container -eq 'templates') { $allowed += 'Storage Blob Data Reader' }
         if (-not ($roles | Where-Object { $_['roleDefinitionName'] -in $allowed -and -not $_['condition'] })) {
