@@ -129,7 +129,7 @@ function Get-ReportingPublisher {
         if ($version -ne '7.6' -or $language -ne 'PowerShell') {
             if ($version -eq '7.4' -and $language -eq 'PowerShell') {
                 $runtimeUpgradeAvailable = $true
-                $blocked = 'PowerShell 7.4 can be upgraded with -UpgradePowerShellRuntime.'
+                $blocked = 'PowerShell 7.4 requires a runtime upgrade.'
             }
             else { $blocked = 'Requires a PowerShell 7.6 Automation runtime with Az.Accounts.' }
         }
@@ -188,6 +188,7 @@ function Get-ReportingPublisher {
         if ($functions.Count -gt 1) { $blocked = 'The ZIP would replace other functions in this app.' }
         $site = Get-UpdateArmResource "${id}?${webApi}" "Read Function App $name"
         $settings = (Get-UpdateArmResource "$id/config/appsettings/list?${webApi}" "Read reporting settings in $name" -Post)['properties']
+        if (-not $reportingFunctions.Count -and -not $settings['STORAGE_ACCOUNT_NAME']) { return }
         $planId = $site['properties']['serverFarmId']
         if (-not $planId) { throw "Function App $name did not return a hosting plan." }
         $plan = Get-UpdateArmResource "${planId}?${webApi}" "Read hosting plan for $name"
@@ -207,7 +208,7 @@ function Get-ReportingPublisher {
                 $package = @{ Account = $Matches.account; Container = $Matches.container }
                 if ($version -eq '7.4' -and -not $blocked) {
                     $runtimeUpgradeAvailable = $true
-                    $blocked = 'Flex PowerShell 7.4 can be upgraded with -UpgradePowerShellRuntime.'
+                    $blocked = 'Flex PowerShell 7.4 requires a runtime upgrade.'
                 }
             }
             else { $blocked = 'Could not identify the existing Flex deployment container for backup.' }
@@ -217,7 +218,6 @@ function Get-ReportingPublisher {
         $functionProperties = if ($reportingFunctions.Count) { $reportingFunctions[0]['properties'] }
         if ($functionProperties) { $binding = Get-UpdateTimerBinding $functionProperties['config'] }
         if (-not $reportingFunctions.Count) {
-            if (-not $settings['STORAGE_ACCOUNT_NAME']) { return }
             if (-not $runtimeUpgradeAvailable) {
                 if ($registrationError) { throw $registrationError }
                 return

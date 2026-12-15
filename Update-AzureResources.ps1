@@ -3,7 +3,8 @@
 .SYNOPSIS
     Discovers and updates existing Defender Reporting publishers.
 .PARAMETER UpgradePowerShellRuntime
-    Upgrade selected PowerShell 7.4 Automation and Flex publishers to PowerShell 7.6.
+    Include eligible PowerShell 7.4 Automation and Flex runtime upgrades in the update plan.
+    Enabled by default. Set -UpgradePowerShellRuntime:$false to disallow runtime changes.
 .EXAMPLE
     ./Update-AzureResources.ps1 -SubscriptionId <guid> -ResourceGroupName rg-reporting -WhatIf
 #>
@@ -18,6 +19,7 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+$includeRuntimeUpgrades = -not $PSBoundParameters.ContainsKey('UpgradePowerShellRuntime') -or $UpgradePowerShellRuntime.IsPresent
 
 . (Join-Path $PSScriptRoot 'azure/PublisherOperations.ps1')
 
@@ -27,22 +29,23 @@ $repeat = 'Rerun with -PublisherName to select the publishers you intend to upda
 $resources = Invoke-UpdateAzureCli -Arguments @('resource','list','--resource-group',$ResourceGroupName,'--output','json') -Operation 'List resource group'
 $publishers = @(foreach ($resource in $resources) {
     if ($resource['id'] -notlike "$scope/providers/*") { throw 'Azure returned a resource outside the requested group.' }
-    Get-ReportingPublisher -Resource $resource -AllowLegacyFlexPackageDiscovery:$UpgradePowerShellRuntime
+    Get-ReportingPublisher -Resource $resource -AllowLegacyFlexPackageDiscovery:$includeRuntimeUpgrades
 })
 $reportingApps = @($publishers | Where-Object Package)
 foreach ($app in $reportingApps) {
     if (@($reportingApps | Where-Object { $_.Package.Account -eq $app.Package.Account -and
                 $_.Package.Container -eq $app.Package.Container }).Count -gt 1) {
         $app.Blocked = 'Multiple detected Function Apps use the same deployment container.'
+        $app.RuntimeUpgradeAvailable = $false
     }
 }
 if (-not $publishers.Count) { throw 'No Defender Reporting publishers were identified in the resource group.' }
 foreach ($publisher in $publishers) {
     $selection = if ($PublisherName -and $publisher.Name -notin $PublisherName) { 'Not selected' }
-    elseif ($UpgradePowerShellRuntime -and $publisher.RuntimeUpgradeAvailable -and $publisher.Kind -eq 'Automation') {
+    elseif ($includeRuntimeUpgrades -and $publisher.RuntimeUpgradeAvailable -and $publisher.Kind -eq 'Automation') {
         "Publish reporting runbook and switch $($publisher.RuntimeEnvironment) to $reportingAutomationRuntime"
     }
-    elseif ($UpgradePowerShellRuntime -and $publisher.RuntimeUpgradeAvailable) { 'Deploy Function ZIP and switch Flex PowerShell 7.4 to 7.6' }
+    elseif ($includeRuntimeUpgrades -and $publisher.RuntimeUpgradeAvailable) { 'Deploy Function ZIP and switch Flex PowerShell 7.4 to 7.6' }
     elseif ($publisher.Blocked) { "Blocked. $($publisher.Blocked)" }
     elseif ($publisher.Package) { "Deploy Function ZIP to $($publisher.Package.Account)/$($publisher.Package.Container)" }
     else { 'Publish reporting runbook' }
@@ -53,7 +56,7 @@ foreach ($name in $PublisherName) {
     if (@($publishers | Where-Object Name -EQ $name).Count -ne 1) { throw "Publisher name '$name' is missing or ambiguous." }
 }
 $selected = @($publishers | Where-Object { -not $PublisherName -or $_.Name -in $PublisherName })
-if ($selected | Where-Object { $_.Blocked -and -not ($UpgradePowerShellRuntime -and $_.RuntimeUpgradeAvailable) }) {
+if ($selected | Where-Object { $_.Blocked -and -not ($includeRuntimeUpgrades -and $_.RuntimeUpgradeAvailable) }) {
     throw "The selected set contains blocked publishers. $repeat"
 }
 $stores = @($selected.Storage | Sort-Object -Unique)
@@ -96,11 +99,15 @@ Write-Host "Subscription $SubscriptionId, resource group $ResourceGroupName"
 Write-Host "Release $localVersion"
 Write-Host "Replace dashboard templates in $($stores -join ', '). Existing schedules, identities and app settings stay in place."
 if ($usesFunction) { Write-Host 'Function deployment can restart the selected app.' }
-if ($UpgradePowerShellRuntime -and ($selected | Where-Object { $_.Kind -eq 'Automation' -and $_.RuntimeUpgradeAvailable })) {
+if ($includeRuntimeUpgrades -and ($selected | Where-Object { $_.Kind -eq 'Automation' -and $_.RuntimeUpgradeAvailable })) {
     Write-Host "Prepare PowerShell 7.6 and Az.Accounts $reportingAutomationAzAccountsVersion. Keep each former runtime available for rollback."
 }
 Write-Host "Create rollback files under $BackupDirectory before deploying."
-if (-not $PSCmdlet.ShouldProcess("$ResourceGroupName ($($selected.Name -join ', '))", "Back up and update Defender Reporting to $localVersion")) { return }
+$updateAction = "Back up and update Defender Reporting to $localVersion"
+if ($includeRuntimeUpgrades -and ($selected | Where-Object RuntimeUpgradeAvailable)) {
+    $updateAction += ', including the planned PowerShell 7.6 upgrades'
+}
+if (-not $PSCmdlet.ShouldProcess("$ResourceGroupName ($($selected.Name -join ', '))", $updateAction)) { return }
 
 $backup = Join-Path $BackupDirectory ([guid]::NewGuid().ToString('N'))
 if ($IsWindows) {
@@ -215,7 +222,7 @@ try {
             $base = "https://management.azure.com$($publisher.Id)/runbooks/Invoke-DashboardPipeline"
             $headers = @{ Authorization = "Bearer $token" }
             $targetRuntime = $publisher.RuntimeEnvironment
-            if ($UpgradePowerShellRuntime -and $publisher.RuntimeUpgradeAvailable) {
+            if ($includeRuntimeUpgrades -and $publisher.RuntimeUpgradeAvailable) {
                 $targetRuntime = Initialize-ReportingAutomationRuntime -AccountId $publisher.Id -Headers $headers
                 $currentRunbook = Get-UpdateArmResource "$base`?${automationApi}" "Recheck runtime for $($publisher.Name)"
                 if ($currentRunbook['properties']['runtimeEnvironment'] -cne $publisher.RuntimeEnvironment -or
@@ -255,7 +262,7 @@ try {
         }
         else {
             $candidate = $functionCandidates[$publisher.Id]
-            if ($UpgradePowerShellRuntime -and $publisher.RuntimeUpgradeAvailable) {
+            if ($includeRuntimeUpgrades -and $publisher.RuntimeUpgradeAvailable) {
                 $appUri = "$($publisher.Id)?${webApi}"
                 $app = Get-UpdateArmResource $appUri "Recheck runtime for $($publisher.Name)"
                 $config = $app['properties']['functionAppConfig']
