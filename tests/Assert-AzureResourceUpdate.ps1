@@ -36,6 +36,7 @@ $mock = @{
     FlexRuntimeVersion = '7.6'
     FlexRegistrationUnavailable = $false
     FlexRegistrationRetries = 0
+    DuplicateDeploymentContainer = $false
     Environment = 'pwsh-release'
     TargetRuntime = 'DefenderReporting-PowerShell-76-AzAccounts-5-5-5'
     RuntimeProvisioned = $false
@@ -148,7 +149,7 @@ function az {
             } } } }
             $fixtureSecondSite { @{ kind = 'functionapp,linux'; properties = @{ state = 'Running'; serverFarmId = $fixturePlan; functionAppConfig = @{
                 runtime = @{ name = 'powershell'; version = '7.6' }
-                deployment = @{ storage = @{ value = 'https://reportstore.blob.core.windows.net/second-app-package' } }
+                deployment = @{ storage = @{ value = if ($mock.DuplicateDeploymentContainer) { 'https://reportstore.blob.core.windows.net/app-package' } else { 'https://reportstore.blob.core.windows.net/second-app-package' } } }
             } } } }
             $fixtureLegacy { @{ kind = 'functionapp'; properties = @{ state = 'Running'; serverFarmId = $fixtureLegacyPlan } } }
             "$fixtureSite/config/appsettings/list" { @{ properties = @{ STORAGE_ACCOUNT_NAME = 'reportstore'; DASHBOARD_DELIVERY_MODE = 'Dual'; 'AzureWebJobs.ExportAndGenerate.Disabled' = 'true'; ClientSecret = $mock.PrivateSetting } } }
@@ -358,13 +359,20 @@ if ($PSCmdlet.ShouldProcess($StorageAccountName, 'Mock upload')) {
     $mock.OldZips['app-package'] = $goodPackage
     $mock.RuntimeVersion = '7.4'
     $mock.FlexRuntimeVersion = '7.4'
+    $mock.DuplicateDeploymentContainer = $true
+    $failure = try { & (Join-Path $fixture 'Update-AzureResources.ps1') @scopeArguments -WhatIf 6>$null; '' }
+    catch { $_.Exception.Message }
+    if ($failure -notlike '*contains blocked publishers*' -or $mock.MutationCount) {
+        throw 'Automatic runtime upgrades must not bypass the shared deployment container block.'
+    }
+    $mock.DuplicateDeploymentContainer = $false
+    $failure = try { & (Join-Path $fixture 'Update-AzureResources.ps1') @scopeArguments -UpgradePowerShellRuntime:$false -WhatIf 6>$null; '' } catch { $_.Exception.Message }
+    if ($failure -notlike '*contains blocked publishers*') { throw 'Disallowing runtime changes must block selected 7.4 publishers.' }
     $mock.FlexRegistrationUnavailable = $true
-    $failure = try { & (Join-Path $fixture 'Update-AzureResources.ps1') @scopeArguments -WhatIf 6>$null; '' } catch { $_.Exception.Message }
-    if ($failure -notlike '*List functions*') { throw 'Legacy package discovery must require an explicit runtime upgrade.' }
-    $plan = (& (Join-Path $fixture 'Update-AzureResources.ps1') @scopeArguments -UpgradePowerShellRuntime -WhatIf *>&1) -join "`n"
+    $plan = (& (Join-Path $fixture 'Update-AzureResources.ps1') @scopeArguments -WhatIf *>&1) -join "`n"
     if ($mock.MutationCount -or $plan -notlike "*pwsh-release to $($mock.TargetRuntime)*" -or $plan -notlike '*switch Flex PowerShell 7.4 to 7.6*' -or $plan -notlike '*verified active ZIP; host registration unavailable*') { throw 'Legacy upgrade preview did not show the exact runtime change.' }
     $mock.PackageFailed = $true
-    $failure = try { & (Join-Path $fixture 'Update-AzureResources.ps1') @scopeArguments -UpgradePowerShellRuntime 6>$null; '' } catch { $_.Exception.Message }
+    $failure = try { & (Join-Path $fixture 'Update-AzureResources.ps1') @scopeArguments 6>$null; '' } catch { $_.Exception.Message }
     if ($failure -notlike '*Az.Accounts package import ended*' -or $mock.RunbookPublished -or $mock.Environment -ne 'pwsh-release' -or $mock.MaintenanceOwner) {
         throw "Failed module import changed the active runbook or left a lock. $failure"
     }
@@ -372,7 +380,7 @@ if ($PSCmdlet.ShouldProcess($StorageAccountName, 'Mock upload')) {
     $mock.PackageProvisioned = $false
     $mock.RuntimeProvisioned = $false
     $mock.MutationCount = 0
-    $result = & (Join-Path $fixture 'Update-AzureResources.ps1') -SubscriptionId $fixtureSubscription -ResourceGroupName reporting -BackupDirectory (Join-Path $backup 'rollback') -Confirm:$false -UpgradePowerShellRuntime 6>$null
+    $result = & (Join-Path $fixture 'Update-AzureResources.ps1') -SubscriptionId $fixtureSubscription -ResourceGroupName reporting -BackupDirectory (Join-Path $backup 'rollback') -Confirm:$false 6>$null
     if ($result.Status -ne 'Deployed' -or $result.RefreshVerified -or $result.PublisherIds.Count -ne 3 -or
         $mock.MutationCount -ne 8 -or $mock.FlexRegistrationRetries -ne 1 -or $mock.TemplatesPublished -ne 1 -or $mock.Environment -ne $mock.TargetRuntime -or $mock.FlexRuntimeVersion -ne '7.6' -or
         -not (Test-Path -LiteralPath (Join-Path $result.BackupPath 'backup.json') -PathType Leaf)) {

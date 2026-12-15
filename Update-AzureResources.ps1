@@ -3,7 +3,8 @@
 .SYNOPSIS
     Discovers and updates existing Defender Reporting publishers.
 .PARAMETER UpgradePowerShellRuntime
-    Upgrade selected PowerShell 7.4 Automation and Flex publishers to PowerShell 7.6.
+    Include eligible PowerShell 7.4 Automation and Flex runtime upgrades in the update plan.
+    Enabled by default. Set -UpgradePowerShellRuntime:$false to disallow runtime changes.
 .EXAMPLE
     ./Update-AzureResources.ps1 -SubscriptionId <guid> -ResourceGroupName rg-reporting -WhatIf
 #>
@@ -12,7 +13,7 @@ param(
     [Parameter(Mandatory)][guid]$SubscriptionId,
     [Parameter(Mandatory)][ValidatePattern('^[a-zA-Z0-9_.()-]{1,90}(?<!\.)$')][string]$ResourceGroupName,
     [string[]]$PublisherName,
-    [switch]$UpgradePowerShellRuntime,
+    [switch]$UpgradePowerShellRuntime = $true,
     [string]$BackupDirectory = (Join-Path $PWD 'defender-reporting-backups')
 )
 
@@ -34,6 +35,7 @@ foreach ($app in $reportingApps) {
     if (@($reportingApps | Where-Object { $_.Package.Account -eq $app.Package.Account -and
                 $_.Package.Container -eq $app.Package.Container }).Count -gt 1) {
         $app.Blocked = 'Multiple detected Function Apps use the same deployment container.'
+        $app.RuntimeUpgradeAvailable = $false
     }
 }
 if (-not $publishers.Count) { throw 'No Defender Reporting publishers were identified in the resource group.' }
@@ -100,7 +102,11 @@ if ($UpgradePowerShellRuntime -and ($selected | Where-Object { $_.Kind -eq 'Auto
     Write-Host "Prepare PowerShell 7.6 and Az.Accounts $reportingAutomationAzAccountsVersion. Keep each former runtime available for rollback."
 }
 Write-Host "Create rollback files under $BackupDirectory before deploying."
-if (-not $PSCmdlet.ShouldProcess("$ResourceGroupName ($($selected.Name -join ', '))", "Back up and update Defender Reporting to $localVersion")) { return }
+$updateAction = "Back up and update Defender Reporting to $localVersion"
+if ($UpgradePowerShellRuntime -and ($selected | Where-Object RuntimeUpgradeAvailable)) {
+    $updateAction += ', including the planned PowerShell 7.6 upgrades'
+}
+if (-not $PSCmdlet.ShouldProcess("$ResourceGroupName ($($selected.Name -join ', '))", $updateAction)) { return }
 
 $backup = Join-Path $BackupDirectory ([guid]::NewGuid().ToString('N'))
 if ($IsWindows) {
