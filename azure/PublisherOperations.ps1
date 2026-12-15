@@ -4,6 +4,8 @@
 
 $automationApi = 'api-version=2024-10-23'
 $scheduleApi = 'api-version=2023-11-01'
+$reportingAutomationAzAccountsVersion = '5.5.5'
+$reportingAutomationRuntime = 'DefenderReporting-PowerShell-76-AzAccounts-' + $reportingAutomationAzAccountsVersion.Replace('.', '-')
 $webApi = 'api-version=2024-04-01'
 $functionDefinitionEntry = 'ExportAndGenerate/function.json'
 $timerReferencePattern = '\A%(?<setting>[a-zA-Z0-9_.]+)%\z'
@@ -102,6 +104,8 @@ function Get-ReportingPublisher {
     $hostStorage = $null
     $timerTimeZone = $null
     $principalId = $null
+    $runtimeName = $null
+    $runtimeUpgradeAvailable = $false
     $scheduleSettingNames = @()
     $mode = $null
     $functionCount = $null
@@ -120,11 +124,17 @@ function Get-ReportingPublisher {
             $runtime = Get-UpdateArmResource "$id/runtimeEnvironments/${escaped}?${automationApi}" "Read runtime in $name"
             $version = $runtime['properties']['runtime']['version']
         }
-        if ($version -ne '7.6' -or $runtime['properties']['runtime']['language'] -ne 'PowerShell') {
-            $blocked = 'Requires a PowerShell 7.6 Automation runtime with Az.Accounts.'
+        $language = if ($runtimeName) { $runtime['properties']['runtime']['language'] }
+        if ($version -ne '7.6' -or $language -ne 'PowerShell') {
+            if ($version -eq '7.4' -and $language -eq 'PowerShell') {
+                $runtimeUpgradeAvailable = $true
+                $blocked = 'PowerShell 7.4 can be upgraded with -UpgradePowerShellRuntime.'
+            }
+            else { $blocked = 'Requires a PowerShell 7.6 Automation runtime with Az.Accounts.' }
         }
         if ($details['properties']['state'] -ne 'Published' -or $details['properties']['draft']) {
             $blocked = 'Resolve the unpublished runbook draft first.'
+            $runtimeUpgradeAvailable = $false
         }
         $links = @(Get-UpdateArmCollection "$id/jobSchedules?${scheduleApi}" "List schedules in $name" |
             Where-Object { $_['properties']['runbook']['name'] -eq 'Invoke-DashboardPipeline' })
@@ -207,7 +217,7 @@ function Get-ReportingPublisher {
             $kind = 'Legacy Consumption'
             $blocked = 'Migrate to a new Flex Consumption app using docs/azure-update.md.'
         }
-        elseif ($sku -ne 'FC1' -or -not $config -or $version -ne '7.6' -or $config['runtime']['name'] -ne 'powershell') {
+        elseif ($sku -ne 'FC1' -or -not $config -or $version -notin '7.4', '7.6' -or $config['runtime']['name'] -ne 'powershell') {
             $blocked = 'Requires a verified Flex Consumption PowerShell 7.6 app.'
         }
         else {
@@ -215,6 +225,10 @@ function Get-ReportingPublisher {
             $deploymentUrl = $deploymentStorage['value']
             if ($deploymentUrl -match '^https://(?<account>[a-z0-9]{3,24})\.blob\.core\.windows\.net/(?<container>[a-z0-9-]+)/?$') {
                 $package = @{ Account = $Matches.account; Container = $Matches.container }
+                if ($version -eq '7.4') {
+                    $runtimeUpgradeAvailable = $true
+                    $blocked = 'Flex PowerShell 7.4 can be upgraded with -UpgradePowerShellRuntime.'
+                }
             }
             else { $blocked = 'Could not identify the existing Flex deployment container for backup.' }
         }
@@ -224,6 +238,7 @@ function Get-ReportingPublisher {
     $storage = @($storage | Sort-Object -Unique)
     if ($storage.Count -eq 0 -or @($storage | Where-Object { $_ -cnotmatch '^[a-z0-9]{3,24}$' }).Count) {
         $blocked = 'Could not verify the reporting storage account from the existing configuration.'
+        $runtimeUpgradeAvailable = $false
     }
 
     [pscustomobject]@{
@@ -231,6 +246,8 @@ function Get-ReportingPublisher {
         Kind = $kind
         Id = $id
         Runtime = $version
+        RuntimeEnvironment = $runtimeName
+        RuntimeUpgradeAvailable = $runtimeUpgradeAvailable
         Schedule = $schedule
         BindingSchedule = $bindingSchedule
         EffectiveSchedule = $effectiveSchedule
@@ -251,6 +268,59 @@ function Get-ReportingPublisher {
         Package = $package
         Blocked = $blocked
     }
+}
+
+function Initialize-ReportingAutomationRuntime {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Called after the updater confirms the runtime upgrade and acquires maintenance ownership.')]
+    param([string]$AccountId, [hashtable]$Headers)
+
+    $account = Get-UpdateArmResource "${AccountId}?${automationApi}" 'Read Automation account location'
+    $location = $account['location']
+    if ([string]::IsNullOrWhiteSpace($location)) { throw 'Azure did not return the Automation account location.' }
+    $runtimeUri = "https://management.azure.com$AccountId/runtimeEnvironments/$reportingAutomationRuntime"
+    $version = $reportingAutomationAzAccountsVersion
+    $request = @{ Headers = $Headers; MaximumRedirection = 0; ConnectionTimeoutSeconds = 10; OperationTimeoutSeconds = 30 }
+    $runtime = Invoke-WebRequest -Uri "${runtimeUri}?${automationApi}" @request -SkipHttpErrorCheck
+    if ($runtime.StatusCode -eq 404) {
+        $body = @{ location = $location; properties = @{
+            runtime = @{ language = 'PowerShell'; version = '7.6' }; defaultPackages = @{}
+        } } | ConvertTo-Json -Depth 5
+        Invoke-RestMethod -Uri "${runtimeUri}?${automationApi}" -Method Put @request `
+            -ContentType 'application/json' -Body $body | Out-Null
+        $runtime = Invoke-WebRequest -Uri "${runtimeUri}?${automationApi}" @request -SkipHttpErrorCheck
+    }
+    if ($runtime.StatusCode -ne 200) { throw "Could not read dedicated Automation runtime (HTTP $($runtime.StatusCode))." }
+    $definition = ($runtime.Content | ConvertFrom-Json -AsHashtable)['properties']['runtime']
+    if ($definition['language'] -ne 'PowerShell' -or $definition['version'] -ne '7.6') {
+        throw "Existing Automation environment '$reportingAutomationRuntime' has an incompatible runtime."
+    }
+
+    $packageUri = "$runtimeUri/packages/Az.Accounts?${automationApi}"
+    $package = Invoke-WebRequest -Uri $packageUri @request -SkipHttpErrorCheck
+    if ($package.StatusCode -eq 404) {
+        $body = @{ location = $location; properties = @{
+            contentLink = @{ uri = "https://www.powershellgallery.com/api/v2/package/Az.Accounts/$version" }
+        } } | ConvertTo-Json -Depth 5
+        Invoke-RestMethod -Uri $packageUri -Method Put @request -ContentType 'application/json' -Body $body | Out-Null
+    }
+    elseif ($package.StatusCode -ne 200) {
+        throw "Could not read Az.Accounts package (HTTP $($package.StatusCode))."
+    }
+    for ($attempt = 0; $attempt -lt 60; $attempt++) {
+        $package = Invoke-WebRequest -Uri $packageUri @request -SkipHttpErrorCheck
+        if ($package.StatusCode -eq 200) {
+            $properties = ($package.Content | ConvertFrom-Json -AsHashtable)['properties']
+            $state = $properties['provisioningState']
+            if ($state -in 'Failed', 'Canceled') { throw "Az.Accounts package import ended in state '$state'." }
+            if ($state -in 'Succeeded', 'Created') {
+                if ($properties['version'] -cne $version) { throw "Dedicated runtime must have Az.Accounts $version." }
+                return $reportingAutomationRuntime
+            }
+        }
+        elseif ($package.StatusCode -ne 404) { throw "Could not verify Az.Accounts package (HTTP $($package.StatusCode))." }
+        Start-Sleep -Seconds 5
+    }
+    throw 'Az.Accounts package import did not complete before the updater deadline.'
 }
 
 function Save-UpdateBlob {
