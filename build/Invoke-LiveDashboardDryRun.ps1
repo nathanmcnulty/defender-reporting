@@ -214,11 +214,11 @@ function Get-OwnerDemoTenantId {
 function Get-DefenderApiAccessToken {
     [CmdletBinding()]
     [OutputType([string])]
-    param()
+    param([string]$ResourceUrl = 'https://api.securitycenter.microsoft.com')
 
-    Write-Verbose 'Getting Microsoft Defender API access token...'
+    Write-Verbose "Getting access token for $ResourceUrl..."
 
-    $tokenParameters = @{ ResourceUrl = 'https://api.securitycenter.microsoft.com'; AsSecureString = $true; ErrorAction = 'Stop' }
+    $tokenParameters = @{ ResourceUrl = $ResourceUrl; AsSecureString = $true; ErrorAction = 'Stop' }
     if ($Script:RequiredDefenderTenantId) {
         Assert-AzContextAvailable -ExpectedTenantId $Script:RequiredDefenderTenantId
         $tokenParameters.TenantId = $Script:RequiredDefenderTenantId
@@ -229,7 +229,7 @@ function Get-DefenderApiAccessToken {
             $tokenResponse = Get-AzAccessToken @tokenParameters
             if ($Script:RequiredDefenderTenantId -and
                 ([string]$tokenResponse.TenantId -ine $Script:RequiredDefenderTenantId -or $tokenResponse.Token.Length -eq 0)) {
-                throw 'The Defender token tenant is unproven or mismatched.'
+                throw 'The API token tenant is unproven or mismatched.'
             }
             $secureStringPointer = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($tokenResponse.Token)
             try {
@@ -241,9 +241,9 @@ function Get-DefenderApiAccessToken {
         }
         catch {
             if ($Script:RequiredDefenderTenantId) {
-                throw 'Owner demo Defender token acquisition failed; Azure CLI fallback is disabled.'
+                throw "Owner demo token acquisition failed for $ResourceUrl. Azure CLI fallback is disabled."
             }
-            Write-Warning ("Get-AzAccessToken failed for the Defender API. Falling back to Azure CLI token acquisition if available. {0}" -f $_.Exception.Message)
+            Write-Warning ("Get-AzAccessToken failed for {0}. Trying Azure CLI if available. {1}" -f $ResourceUrl, $_.Exception.Message)
         }
     }
 
@@ -253,17 +253,17 @@ function Get-DefenderApiAccessToken {
 
     $azCommand = Get-Command -Name 'az' -ErrorAction Ignore
     if ($null -eq $azCommand) {
-        throw 'Unable to acquire a Defender API access token. Get-AzAccessToken failed and Azure CLI is not available.'
+        throw "Could not acquire a token for $ResourceUrl through Az PowerShell or Azure CLI."
     }
 
-    $token = & $azCommand.Source account get-access-token --resource https://api.securitycenter.microsoft.com --query accessToken --output tsv --only-show-errors
+    $token = & $azCommand.Source account get-access-token --resource $ResourceUrl --query accessToken --output tsv --only-show-errors
     $token = [string]$token
     if ($null -ne $token) {
         $token = $token.Trim()
     }
 
     if ([string]::IsNullOrWhiteSpace($token)) {
-        throw 'Azure CLI did not return a Defender API access token.'
+        throw "Azure CLI did not return a token for $ResourceUrl."
     }
 
     return $token
@@ -309,10 +309,15 @@ switch ($PSCmdlet.ParameterSetName) {
 }
 
 $accessToken = Get-DefenderApiAccessToken
+$hunting = @{}
+if (-not $SkipAdvancedHunting) {
+    $hunting.GraphAccessToken = Get-DefenderApiAccessToken -ResourceUrl 'https://graph.microsoft.com'
+    $hunting.IncludeAdvancedHunting = $true
+}
 
 Write-Output 'Refreshing Defender exports...'
 Reset-LastExitCode
-& (Join-Path $repoRoot 'Invoke-VulnerabilityExport.ps1') -AccessToken $accessToken -OutputPath $ExportsPath -IncludeAdvancedHunting:(-not $SkipAdvancedHunting)
+& (Join-Path $repoRoot 'Invoke-VulnerabilityExport.ps1') -AccessToken $accessToken -OutputPath $ExportsPath @hunting
 if (Test-LastExitCodeFailed) {
     throw 'Invoke-VulnerabilityExport.ps1 failed.'
 }

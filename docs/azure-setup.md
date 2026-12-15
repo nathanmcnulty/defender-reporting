@@ -207,7 +207,7 @@ For local validation of the hosted split-assets build, use a local HTTP server i
 | `-FunctionAppName` | When `FunctionApp` | Function App name |
 | `-StorageAccountName` | First run only | Storage account name (auto-detected on re-runs) |
 | `-Location` | No | Azure region, default `westus2` |
-| `-SkipMdePermissions` | No | Skip automatic MDE app role assignment |
+| `-SkipMdePermissions` | No | Skip automatic reporting API app role assignment |
 | `-ValidationDatasetPath` | No | Local dataset to seed Automation validation with `-SkipMdePermissions` |
 | `-ValidationExpectedTotalRows` | Seeded Automation validation unless authoritative metadata exists | Expected onboarded normalized dashboard rows, not raw source observations |
 | `-SkipValidation` | No | Skip the post-provisioning validation run |
@@ -218,7 +218,7 @@ For local validation of the hosted split-assets build, use a local HTTP server i
 | `-EasyAuthAppClientId` | No | Explicitly select an existing Easy Auth app registration when a legacy deployment has ambiguous duplicates and no usable Container App auth configuration |
 | `-EasyAuthAppDisplayName` | No | Name for a new Easy Auth registration; defaults to `Defender Reporting Dashboard` for compatibility. Use a unique name for an isolated deployment. |
 
-`-SkipMdePermissions` disables recurring execution for both compute types: the Automation daily schedule is explicitly disabled and verified through ARM, and the Function App sets and verifies `AzureWebJobs.ExportAndGenerate.Disabled=true`. Existing Function App settings, including secrets and unrelated function settings, are preserved; setup updates only its owned keys. After configuring the required MDE app roles, rerun setup without `-SkipMdePermissions` to explicitly enable the Automation schedule or set the Function disable setting to `false`.
+`-SkipMdePermissions` disables recurring execution for both compute types: the Automation daily schedule is explicitly disabled and verified through ARM, and the Function App sets and verifies `AzureWebJobs.ExportAndGenerate.Disabled=true`. Existing Function App settings, including secrets and unrelated function settings, are preserved; setup updates only its owned keys. After configuring the required reporting API app roles, rerun setup without `-SkipMdePermissions` to explicitly enable the Automation schedule or set the Function disable setting to `false`.
 
 Manual seeded validation can still use `UseExistingExportsOnly=true`. Disabling recurring execution does not force manual jobs into seeded mode. Use `-SkipValidation` to avoid starting a setup validation job, and specify `-DashboardDeliveryMode Dual` when retaining an existing Dual deployment without hosting configuration. Omit `-IncludeContainerApp` when only updating compute scheduling to leave hosting and Easy Auth untouched.
 
@@ -290,45 +290,25 @@ candidate. Coordinate a maintenance window with publishers and readers, verify
 backups, and retain the current pointer, referenced assets and recoverable
 previous report before removing a group.
 
-## Required Microsoft Defender app roles
+## Reporting API permissions
 
-These scripts rely on application permissions on the WindowsDefenderATP service principal:
+Grant `Vulnerability.Read.All` and `Machine.Read.All` application permissions on **WindowsDefenderATP**. Advanced Hunting also requires `ThreatHunting.Read.All` application permission on **Microsoft Graph**. Grant it to the identity that actually collects data, such as the Automation or Function managed identity or the GitHub Actions service principal. A Privileged Role Administrator can grant the Graph application role. Older `AdvancedQuery.Read.All` grants do not authorize Graph hunting. [Microsoft migration guidance](https://learn.microsoft.com/en-us/graph/api/resources/security-api-overview?view=graph-rest-1.0#migrate-from-the-older-apis)
 
-- `Vulnerability.Read.All`
-- `Machine.Read.All`
-- `AdvancedQuery.Read.All` for Advanced Hunting enrichment
-
-If you want to assign those roles to a managed identity or service principal manually, this Az-only helper snippet works:
+An administrator can add the Graph permission to an existing publisher using its service principal object ID. Keep the WindowsDefenderATP assignments used for vulnerability and machine collection.
 
 ```powershell
-$MI = "34634404-8c0b-4141-a9dd-195fa6e6a51f"
-
-$token = (Get-AzAccessToken -ResourceUrl 'https://graph.microsoft.com/' -AsSecureString).Token
-$ptr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($token)
-try {
-    $graphToken = [System.Runtime.InteropServices.Marshal]::PtrToStringBSTR($ptr)
+Connect-MgGraph -Scopes 'Application.Read.All','AppRoleAssignment.ReadWrite.All'
+$publisherObjectId = '<managed identity principal ID or service principal object ID>'
+$uri = 'https://graph.microsoft.com/v1.0'
+$graph = (Invoke-MgGraphRequest -Method GET -Uri "$uri/servicePrincipals?`$filter=appId eq '00000003-0000-0000-c000-000000000000'").value | Select-Object -First 1
+$role = $graph.appRoles | Where-Object {
+    $_.value -eq 'ThreatHunting.Read.All' -and $_.isEnabled -and $_.allowedMemberTypes -contains 'Application'
 }
-finally {
-    [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ptr)
-}
-
-$headers = @{
-    Authorization = "Bearer $graphToken"
-    'Content-Type' = 'application/json'
-}
-
-$MdeSp = (Invoke-RestMethod -Method GET -Uri "https://graph.microsoft.com/v1.0/servicePrincipals?`$filter=appId eq 'fc780465-2017-40d4-a0c5-307022471b92'" -Headers $headers).value
-if ($null -eq $MdeSp) { Write-Output "The MDE workspace has not been provisioned. Please go to https://security.microsoft.com/securitysettings/endpoints/integration to provision"; exit }
-
-"Vulnerability.Read.All","Machine.Read.All","AdvancedQuery.Read.All" | ForEach-Object {
-   $permission = $_
-   $AppRole = $MdeSp.AppRoles | Where-Object {$_.Value -eq $permission -and $_.AllowedMemberTypes -contains "Application"}
-   $body = @{
-    "principalId" = $MI
-    "resourceId" = $MdeSp.Id
-    "appRoleId" = $AppRole.Id
-   }
-   Invoke-RestMethod -Method POST -Uri "https://graph.microsoft.com/v1.0/servicePrincipals/$MI/appRoleAssignments" -Headers $headers -Body ($body | ConvertTo-Json -Depth 5)
+if (-not $role) { throw 'Microsoft Graph ThreatHunting.Read.All application role was not found.' }
+$existing = (Invoke-MgGraphRequest -Method GET -Uri "$uri/servicePrincipals/$publisherObjectId/appRoleAssignments").value
+if (-not ($existing | Where-Object { $_.resourceId -eq $graph.id -and $_.appRoleId -eq $role.id })) {
+    $body = @{ principalId = $publisherObjectId; resourceId = $graph.id; appRoleId = $role.id }
+    Invoke-MgGraphRequest -Method POST -Uri "$uri/servicePrincipals/$($graph.id)/appRoleAssignedTo" -Body $body
 }
 ```
 
@@ -346,34 +326,32 @@ $secret = Read-Host -AsSecureString -Prompt 'Enter client secret'
     -IncludeAdvancedHunting
 ```
 
-### Existing Defender API token
+### Existing access tokens
 
 ```powershell
 .\Invoke-VulnerabilityExport.ps1 `
     -AccessToken $accessToken `
+    -GraphAccessToken $graphAccessToken `
     -OutputPath .\exports `
     -IncludeAdvancedHunting
 ```
 
 ### Managed identity
 
-For Azure Automation or other managed identity hosts, sign in with the managed identity, request a Defender token, then pass it to the export script:
+For Azure Automation or other managed identity hosts, sign in with the managed identity and request one token for each API:
 
 ```powershell
 Disable-AzContextAutosave -Scope Process
 Connect-AzAccount -Identity
 
-$secureAccessToken = (Get-AzAccessToken -ResourceUrl 'https://api.securitycenter.microsoft.com' -AsSecureString).Token
-$ssPtr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($secureAccessToken)
-try {
-    $accessToken = [System.Runtime.InteropServices.Marshal]::PtrToStringBSTR($ssPtr)
-}
-finally {
-    [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ssPtr)
-}
+$secureDefenderToken = (Get-AzAccessToken -ResourceUrl 'https://api.securitycenter.microsoft.com' -AsSecureString).Token
+$secureGraphToken = (Get-AzAccessToken -ResourceUrl 'https://graph.microsoft.com' -AsSecureString).Token
+$accessToken = [System.Net.NetworkCredential]::new('', $secureDefenderToken).Password
+$graphAccessToken = [System.Net.NetworkCredential]::new('', $secureGraphToken).Password
 
 .\Invoke-VulnerabilityExport.ps1 `
     -AccessToken $accessToken `
+    -GraphAccessToken $graphAccessToken `
     -OutputPath .\exports `
     -IncludeAdvancedHunting
 ```

@@ -19,9 +19,19 @@ function New-MdeAccessTokenContext {
     [IO.File]::WriteAllText((Join-Path $PSScriptRoot 'auth-called.txt'), 'synthetic')
     if (-not (Test-Path -LiteralPath $OutputPath -PathType Container)) { throw 'Output must exist before auth' }
     [IO.File]::WriteAllText((Join-Path $OutputPath 'auth-mock.txt'), 'synthetic')
-    return @{}
+    return @{ Token = $AccessToken; Resource = $ResourceAppIdUri }
 }
-function Get-MdeHeaderCollection { param($TokenContext) return @{} }
+function New-MdeTokenContext { param($AccessToken, $SourceDescription) return @{ Token = $AccessToken } }
+function Get-MdeHeaderCollection { param($TokenContext) return $TokenContext }
+function Export-MdeAdvancedHuntingData {
+    param($Headers, $OutputPath, $QueryUrl)
+    if ($QueryUrl -cne 'https://graph.microsoft.com/v1.0/security/runHuntingQuery') { throw 'Advanced Hunting did not use Graph.' }
+    if ($Headers.Token -cne 'synthetic-graph-token' -and $Headers.Resource -cne 'https://graph.microsoft.com') {
+        throw 'Advanced Hunting reused the Defender token.'
+    }
+    Set-Content -LiteralPath (Join-Path $OutputPath 'hunting-mock.txt') -Value 'synthetic'
+    return @{ Success = $true; RecordCount = 1; OutputFile = (Join-Path $OutputPath 'hunting-mock.txt') }
+}
 function Export-MdeBulkVulnerabilityData { param($Headers, $OutputPath, $ExportUrl) return @() }
 function Publish-VulnerabilityHistoryStore {
     param($OutputPath, $DownloadedFiles)
@@ -43,7 +53,14 @@ function Get-VulnCurrentPath { param($BasePath) return (Join-Path $BasePath 'Vul
         $syntheticSecret.AppendChar('x')
         & ./Invoke-VulnerabilityExport.ps1 -TenantId 'synthetic' -AppId 'synthetic' -AppSecret $syntheticSecret
         Assert-True (Test-Path -LiteralPath './exports/auth-mock.txt') 'Default first-run credentials path did not reach mocked export.'
-        Set-Content -LiteralPath './blocked.txt' -Value 'synthetic'
+        $global:LASTEXITCODE = 0
+        & ./Invoke-VulnerabilityExport.ps1 -AccessToken 'synthetic-not-a-token' -GraphAccessToken 'synthetic-graph-token' -OutputPath './token hunting' -IncludeAdvancedHunting
+        Assert-True ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath './token hunting/hunting-mock.txt')) 'Graph token path did not reach hunting.'
+        & ./Invoke-VulnerabilityExport.ps1 -TenantId 'synthetic' -AppId 'synthetic' -AppSecret $syntheticSecret -OutputPath './credential hunting' -IncludeAdvancedHunting
+        Assert-True ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath './credential hunting/hunting-mock.txt')) 'Credentials did not request a separate Graph token.'
+        $missingToken = & (Join-Path $PSHOME 'pwsh') -NoProfile -File ./Invoke-VulnerabilityExport.ps1 -AccessToken 'synthetic-not-a-token' -OutputPath './missing graph' -IncludeAdvancedHunting 2>&1
+        Assert-True ($LASTEXITCODE -eq 1 -and ($missingToken -match 'requires a separate -GraphAccessToken')) 'Hunting with only a Defender token must fail explicitly.'
+        Set-Content -LiteralPath './blocked.txt'  -Value 'synthetic'
         Remove-Item -LiteralPath './build/auth-called.txt'
         foreach ($invalidPath in @('Env:\FIRST_EXPORT_INVALID', (Join-Path $tempRoot 'blocked.txt'))) {
             $failedOutput = & (Join-Path $PSHOME 'pwsh') -NoProfile -File ./Invoke-VulnerabilityExport.ps1 -AccessToken 'synthetic-not-a-token' -OutputPath $invalidPath 2>&1
@@ -58,9 +75,9 @@ function Get-VulnCurrentPath { param($BasePath) return (Join-Path $BasePath 'Vul
     # by a three-response queue. Cover every empty subset, not just all-empty.
     function Invoke-RestMethodWithRetry {
         param($Uri, $Headers, $Method, $Body)
-        if ($Uri -ne 'https://synthetic.invalid/query' -or $Method -ne 'Post' -or $null -eq $Headers -or -not ($Body | ConvertFrom-Json).Query) { throw 'Unexpected API boundary.' }
+        if ($Uri -ne 'https://synthetic.invalid/query' -or $Method -ne 'Post' -or $null -eq $Headers -or -not ($Body | ConvertFrom-Json -AsHashtable).Contains('query')) { throw 'Unexpected API boundary.' }
         $script:QueryCalls++
-        return @{ Results = $script:QueryResults.Dequeue() }
+        return [pscustomobject]@{ results = $script:QueryResults.Dequeue() }
     }
     for ($mask = 0; $mask -lt 8; $mask++) {
         $path = Join-Path $tempRoot "hunting-$mask"

@@ -30,7 +30,7 @@
 
 .PARAMETER IncludeAdvancedHunting
     Include Advanced Hunting data for CVE enrichment (PublishedDate, Description, EPSS).
-    Requires AdvancedQuery.Read.All permission on the Managed Identity. Default: true
+    Requires Microsoft Graph ThreatHunting.Read.All application permission on the managed identity. Default: true
 
 .PARAMETER UseBoundedPublicationMetadataReader
     Read dashboard metadata and asset references from recovery, prior and candidate roots
@@ -53,7 +53,8 @@
     Prerequisites:
     - System-assigned Managed Identity with:
       - Storage Blob Data Contributor on the Storage Account
-      - MDE app roles: Machine.Read.All, Vulnerability.Read.All, AdvancedQuery.Read.All
+      - MDE app roles: Machine.Read.All, Vulnerability.Read.All
+      - Microsoft Graph app role: ThreatHunting.Read.All (Advanced Hunting only)
     - Templates uploaded to the 'templates' blob container via azure/Upload-Templates.ps1
 #>
 
@@ -151,7 +152,7 @@ function Resolve-PipelineExecutionHostDescriptor {
 
 $Script:MdeApiUrl = 'https://api.securitycenter.microsoft.com'
 $Script:MdeBulkExportUrl = 'https://api.security.microsoft.com/api/machines/SoftwareVulnerabilitiesExport'
-$Script:AdvancedHuntingUrl = 'https://api.security.microsoft.com/api/advancedqueries/run'
+$Script:AdvancedHuntingUrl = 'https://graph.microsoft.com/v1.0/security/runHuntingQuery'
 $Script:BlobApiVersion = '2021-12-02'
 
 $Script:BlobContainers = @{
@@ -1974,7 +1975,9 @@ try {
         # Advanced Hunting (optional)
         if ($IncludeAdvancedHunting) {
             Write-Output 'Exporting Advanced Hunting data...'
-            $advancedHuntingExport = Invoke-MdeAdvancedHuntingStoreRefresh -Headers $mdeHeaders -OutputPath $tempExports -QueryUrl $Script:AdvancedHuntingUrl
+            $huntingTokenContext = New-AzResourceTokenContext -ResourceUrl 'https://graph.microsoft.com'
+            $huntingHeaders = Get-MdeHeaderCollection -TokenContext $huntingTokenContext
+            $advancedHuntingExport = Invoke-MdeAdvancedHuntingStoreRefresh -Headers $huntingHeaders -OutputPath $tempExports -QueryUrl $Script:AdvancedHuntingUrl
             if (-not $advancedHuntingExport.Success) {
                 if (Test-Path -LiteralPath (Get-AdvancedHuntingCurrentPath -BasePath $tempExports) -PathType Leaf) {
                     $advancedHuntingRefresh = 'retained'
@@ -1989,6 +1992,8 @@ try {
                 Write-Output "  Saved Advanced Hunting cache to $(Split-Path -Leaf $advancedHuntingExport.OutputFile)"
             }
             $advancedHuntingExport = $null
+            $huntingHeaders = $null
+            $huntingTokenContext = $null
             Invoke-FullGarbageCollection
             Write-MemoryUsage -Label "Post-AdvancedHuntingExport"
         }

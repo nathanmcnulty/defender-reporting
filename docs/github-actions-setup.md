@@ -50,7 +50,7 @@ This is a filename allowlist, not content redaction. Approved owner demo outputs
 
 ## Existing private setup
 
-Use `Setup-GitHubActionServicePrincipal.ps1 -GitHubRepo "yourorg/defender-reporting" -IncludeAdvancedHunting` for the existing OIDC setup, and configure the returned client and tenant identifiers as `AZURE_CLIENT_ID` and `AZURE_TENANT_ID`. OIDC uses no stored client secret. This change does not run setup or alter credentials or service permissions. The exporter’s existing Advanced Hunting default still requires its existing `AdvancedQuery.Read.All` access alongside `Vulnerability.Read.All` and `Machine.Read.All`.
+Use `Setup-GitHubActionServicePrincipal.ps1 -GitHubRepo "yourorg/defender-reporting" -IncludeAdvancedHunting` for the existing OIDC setup, and configure the returned client and tenant identifiers as `AZURE_CLIENT_ID` and `AZURE_TENANT_ID`. OIDC uses no stored client secret. The scheduled exporter enables Advanced Hunting. For an existing OIDC identity, grant the Microsoft Graph `ThreatHunting.Read.All` application permission before deploying the updated workflow. Preserve the WindowsDefenderATP `Vulnerability.Read.All` and `Machine.Read.All` permissions. [Grant the Graph role to an existing identity](azure-setup.md#reporting-api-permissions)
 
 Only the guarded dashboard job receives `contents: write` and `id-token: write`; top-level contents remain read-only. The only push is the force-replace of the unprotected `demo-data` snapshot branch; nothing is pushed to `main` and there is no protection bypass. Private forks retain their admission behavior and must review their own destination access controls before live collection.
 

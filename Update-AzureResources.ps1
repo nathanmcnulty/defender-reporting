@@ -2,6 +2,8 @@
 <#
 .SYNOPSIS
     Discovers and updates existing Defender Reporting publishers.
+.PARAMETER UpgradePowerShellRuntime
+    Upgrade selected PowerShell 7.4 Automation and Flex publishers to PowerShell 7.6.
 .EXAMPLE
     ./Update-AzureResources.ps1 -SubscriptionId <guid> -ResourceGroupName rg-reporting -WhatIf
 #>
@@ -10,6 +12,7 @@ param(
     [Parameter(Mandatory)][guid]$SubscriptionId,
     [Parameter(Mandatory)][ValidatePattern('^[a-zA-Z0-9_.()-]{1,90}(?<!\.)$')][string]$ResourceGroupName,
     [string[]]$PublisherName,
+    [switch]$UpgradePowerShellRuntime,
     [string]$BackupDirectory = (Join-Path $PWD 'defender-reporting-backups')
 )
 
@@ -24,7 +27,7 @@ $repeat = 'Rerun with -PublisherName to select the publishers you intend to upda
 $resources = Invoke-UpdateAzureCli -Arguments @('resource','list','--resource-group',$ResourceGroupName,'--output','json') -Operation 'List resource group'
 $publishers = @(foreach ($resource in $resources) {
     if ($resource['id'] -notlike "$scope/providers/*") { throw 'Azure returned a resource outside the requested group.' }
-    Get-ReportingPublisher -Resource $resource
+    Get-ReportingPublisher -Resource $resource -AllowLegacyFlexPackageDiscovery:$UpgradePowerShellRuntime
 })
 $reportingApps = @($publishers | Where-Object Package)
 foreach ($app in $reportingApps) {
@@ -36,6 +39,10 @@ foreach ($app in $reportingApps) {
 if (-not $publishers.Count) { throw 'No Defender Reporting publishers were identified in the resource group.' }
 foreach ($publisher in $publishers) {
     $selection = if ($PublisherName -and $publisher.Name -notin $PublisherName) { 'Not selected' }
+    elseif ($UpgradePowerShellRuntime -and $publisher.RuntimeUpgradeAvailable -and $publisher.Kind -eq 'Automation') {
+        "Publish reporting runbook and switch $($publisher.RuntimeEnvironment) to $reportingAutomationRuntime"
+    }
+    elseif ($UpgradePowerShellRuntime -and $publisher.RuntimeUpgradeAvailable) { 'Deploy Function ZIP and switch Flex PowerShell 7.4 to 7.6' }
     elseif ($publisher.Blocked) { "Blocked. $($publisher.Blocked)" }
     elseif ($publisher.Package) { "Deploy Function ZIP to $($publisher.Package.Account)/$($publisher.Package.Container)" }
     else { 'Publish reporting runbook' }
@@ -46,7 +53,9 @@ foreach ($name in $PublisherName) {
     if (@($publishers | Where-Object Name -EQ $name).Count -ne 1) { throw "Publisher name '$name' is missing or ambiguous." }
 }
 $selected = @($publishers | Where-Object { -not $PublisherName -or $_.Name -in $PublisherName })
-if ($selected | Where-Object Blocked) { throw "The selected set contains blocked publishers. $repeat" }
+if ($selected | Where-Object { $_.Blocked -and -not ($UpgradePowerShellRuntime -and $_.RuntimeUpgradeAvailable) }) {
+    throw "The selected set contains blocked publishers. $repeat"
+}
 $stores = @($selected.Storage | Sort-Object -Unique)
 foreach ($publisher in ($publishers | Where-Object { $_ -notin $selected })) {
     foreach ($account in $publisher.Storage) {
@@ -85,8 +94,11 @@ if ($usesFunction -and -not (Test-Path -LiteralPath $functionBuilder -PathType L
 
 Write-Host "Subscription $SubscriptionId, resource group $ResourceGroupName"
 Write-Host "Release $localVersion"
-Write-Host "Replace dashboard templates in $($stores -join ', '). Existing schedules, identities and configuration stay in place."
+Write-Host "Replace dashboard templates in $($stores -join ', '). Existing schedules, identities and app settings stay in place."
 if ($usesFunction) { Write-Host 'Function deployment can restart the selected app.' }
+if ($UpgradePowerShellRuntime -and ($selected | Where-Object { $_.Kind -eq 'Automation' -and $_.RuntimeUpgradeAvailable })) {
+    Write-Host "Prepare PowerShell 7.6 and Az.Accounts $reportingAutomationAzAccountsVersion. Keep each former runtime available for rollback."
+}
 Write-Host "Create rollback files under $BackupDirectory before deploying."
 if (-not $PSCmdlet.ShouldProcess("$ResourceGroupName ($($selected.Name -join ', '))", "Back up and update Defender Reporting to $localVersion")) { return }
 
@@ -128,6 +140,9 @@ foreach ($publisher in $selected) {
     else {
         $path = Join-Path $backupPath 'released-package.zip'
         $originalPackage = Save-UpdateFunctionPackage -Publisher $publisher -Path $path -PassThru
+        if ($publisher.DiscoveryPackageRevision -and $originalPackage.Identity -cne $publisher.DiscoveryPackageRevision) {
+            throw "The active package changed after the preview for $($publisher.Name). Rerun discovery before deploying."
+        }
         $candidate = Join-Path $backupPath 'candidate-function.zip'
         New-UpdateFunctionCandidate -Publisher $publisher -ActivePath $path -ReleasePath $releaseZip -Destination $candidate -Confirm:$false
         $functionCandidates[$publisher.Id] = @{
@@ -136,7 +151,9 @@ foreach ($publisher in $selected) {
             OriginalRevision = $originalPackage.Identity
         }
     }
-    $previous.Add([ordered]@{ id = $publisher.Id; path = $path; sha256 = (Get-FileHash -LiteralPath $path).Hash })
+    $backupEntry = [ordered]@{ id = $publisher.Id; path = $path; sha256 = (Get-FileHash -LiteralPath $path).Hash; runtime = $publisher.Runtime }
+    if ($publisher.Kind -eq 'Automation') { $backupEntry['runtimeEnvironment'] = $publisher.RuntimeEnvironment }
+    $previous.Add($backupEntry)
 }
 
 foreach ($account in $stores) {
@@ -197,7 +214,29 @@ try {
         if ($publisher.Kind -eq 'Automation') {
             $base = "https://management.azure.com$($publisher.Id)/runbooks/Invoke-DashboardPipeline"
             $headers = @{ Authorization = "Bearer $token" }
+            $targetRuntime = $publisher.RuntimeEnvironment
+            if ($UpgradePowerShellRuntime -and $publisher.RuntimeUpgradeAvailable) {
+                $targetRuntime = Initialize-ReportingAutomationRuntime -AccountId $publisher.Id -Headers $headers
+                $currentRunbook = Get-UpdateArmResource "$base`?${automationApi}" "Recheck runtime for $($publisher.Name)"
+                if ($currentRunbook['properties']['runtimeEnvironment'] -cne $publisher.RuntimeEnvironment -or
+                    $currentRunbook['properties']['state'] -ne 'Published' -or $currentRunbook['properties']['draft']) {
+                    throw "Runbook runtime or draft changed during preparation for $($publisher.Name)."
+                }
+                $saved = $previous | Where-Object { $_['id'] -eq $publisher.Id } | Select-Object -First 1
+                if ((Get-UpdateRunbookContent -Id $publisher.Id -AccessToken $token) -cne [IO.File]::ReadAllText($saved['path'])) {
+                    throw "Published runbook changed during runtime preparation for $($publisher.Name)."
+                }
+            }
             Invoke-RestMethod -Uri "$base/draft/content?${automationApi}" -Method Put -Headers $headers -ContentType 'text/powershell' -InFile $runbookPath | Out-Null
+            if ($targetRuntime -cne $publisher.RuntimeEnvironment) {
+                $runtimeBody = @{ properties = @{ runtimeEnvironment = $targetRuntime } } | ConvertTo-Json
+                Invoke-RestMethod -Uri "$base`?${automationApi}" -Method Patch -Headers $headers `
+                    -ContentType 'application/json' -Body $runtimeBody | Out-Null
+                $updatedRuntime = Get-UpdateArmResource "$base`?${automationApi}" "Verify runtime for $($publisher.Name)"
+                if ($updatedRuntime['properties']['runtimeEnvironment'] -cne $targetRuntime) {
+                    throw "Automation runtime could not be verified for $($publisher.Name)."
+                }
+            }
             Invoke-RestMethod -Uri "$base/publish?${automationApi}" -Method Post -Headers $headers -ContentType 'application/json' -Body '{}' | Out-Null
             $expected = [IO.File]::ReadAllText($runbookPath)
             $verified = $false
@@ -207,18 +246,58 @@ try {
                 Start-Sleep -Seconds 5
             }
             if (-not $verified) { throw "Published runbook content did not verify for $($publisher.Name)." }
+            if ($targetRuntime -cne $publisher.RuntimeEnvironment) {
+                $publishedRunbook = Get-UpdateArmResource "$base`?${automationApi}" "Verify published runtime for $($publisher.Name)"
+                if ($publishedRunbook['properties']['runtimeEnvironment'] -cne $targetRuntime) {
+                    throw "Published runbook runtime did not verify for $($publisher.Name)."
+                }
+            }
         }
         else {
             $candidate = $functionCandidates[$publisher.Id]
+            if ($UpgradePowerShellRuntime -and $publisher.RuntimeUpgradeAvailable) {
+                $appUri = "$($publisher.Id)?${webApi}"
+                $app = Get-UpdateArmResource $appUri "Recheck runtime for $($publisher.Name)"
+                $config = $app['properties']['functionAppConfig']
+                $deployment = $config['deployment']['storage']['value']
+                $expectedDeployment = "https://$($publisher.Package.Account).blob.core.windows.net/$($publisher.Package.Container)"
+                if ($config['runtime']['name'] -ne 'powershell' -or $config['runtime']['version'] -cne $publisher.Runtime -or
+                    -not $deployment -or $deployment.TrimEnd('/') -cne $expectedDeployment) {
+                    throw "Flex runtime or deployment storage changed during preparation for $($publisher.Name)."
+                }
+                Invoke-UpdateAzureCli -Arguments @('functionapp','runtime','config','set','--ids',$publisher.Id,
+                    '--runtime-version','7.6','--output','none') -Operation "Upgrade Flex runtime for $($publisher.Name)"
+                $updatedApp = Get-UpdateArmResource $appUri "Verify runtime for $($publisher.Name)"
+                $updatedConfig = $updatedApp['properties']['functionAppConfig']
+                if ($updatedConfig['runtime']['name'] -ne 'powershell' -or $updatedConfig['runtime']['version'] -cne '7.6' -or
+                    $updatedConfig['deployment']['storage']['value'] -cne $deployment) {
+                    throw "Flex runtime or deployment storage could not be verified for $($publisher.Name)."
+                }
+            }
             Invoke-UpdateAzureCli -Arguments @('functionapp','deployment','source','config-zip','--src',$candidate.Path,'--name',$publisher.Name,
                 '--resource-group',$ResourceGroupName,'--output','none') -Operation "Deploy $($publisher.Name)"
             $verified = $false
-            for ($attempt = 0; $attempt -lt 12; $attempt++) {
-                $functions = Get-UpdateArmCollection "$($publisher.Id)/functions?${webApi}" "Verify registration in $($publisher.Name)"
-                if ($functions | Where-Object { ($_['name'] -split '/')[-1] -eq 'ExportAndGenerate' }) { $verified = $true; break }
+            $registrationError = $null
+            for ($attempt = 0; $attempt -lt 18; $attempt++) {
+                try {
+                    $registrationError = $null
+                    $functions = @(Get-UpdateArmCollection "$($publisher.Id)/functions?${webApi}" "Verify registration in $($publisher.Name)")
+                    if ($functions.Count -eq 1 -and ($functions[0]['name'] -split '/')[-1] -eq 'ExportAndGenerate') {
+                        $binding = Get-UpdateTimerBinding $functions[0]['properties']['config']
+                        if ($binding -and (-not $publisher.BindingSchedule -or $binding['schedule'] -ceq $publisher.BindingSchedule)) {
+                            $verified = $true
+                            break
+                        }
+                    }
+                }
+                catch { $registrationError = $_.Exception.Message }
                 Start-Sleep -Seconds 5
             }
-            if (-not $verified) { throw "ExportAndGenerate did not register in $($publisher.Name)." }
+            if (-not $verified) { throw "The reporting timer did not register with its intended schedule in $($publisher.Name). $registrationError" }
+            $settings = (Get-UpdateArmResource "$($publisher.Id)/config/appsettings/list?${webApi}" "Verify timer settings in $($publisher.Name)" -Post)['properties']
+            if (($settings['AzureWebJobs.ExportAndGenerate.Disabled'] -in 'true', '1') -ne $publisher.TimerConfiguredDisabled) {
+                throw "The configured timer disabled flag changed in $($publisher.Name)."
+            }
             $deployedPath = Join-Path $backup "deployed-$($publisher.Name).zip"
             Save-UpdateFunctionPackage -Publisher $publisher -Path $deployedPath
             # OneDeploy can repack the ZIP. Verify all file paths and contents.

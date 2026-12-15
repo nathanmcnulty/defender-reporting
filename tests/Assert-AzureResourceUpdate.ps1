@@ -32,6 +32,15 @@ $mock = @{
     MaintenanceOwner = $null
     TemplateDrift = $false
     LockReleases = 0
+    RuntimeVersion = '7.6'
+    FlexRuntimeVersion = '7.6'
+    FlexRegistrationUnavailable = $false
+    FlexRegistrationRetries = 0
+    Environment = 'pwsh-release'
+    TargetRuntime = 'DefenderReporting-PowerShell-76-AzAccounts-5-5-5'
+    RuntimeProvisioned = $false
+    PackageProvisioned = $false
+    PackageFailed = $false
 }
 
 function az {
@@ -72,7 +81,7 @@ function az {
         if ($blobName -eq 'released-package.zip') {
             $container = $arguments[$arguments.IndexOf('--container-name') + 1]
             $previousZip = if ($mock.DeployedZips[$container]) { $mock.DeployedZips[$container] } else { $mock.OldZips[$container] }
-            Copy-Item -LiteralPath $previousZip -Destination $target
+            Copy-Item -LiteralPath $previousZip -Destination $target -WhatIf:$false
             if ($mock.DeployedZips[$container]) {
                 $archive = [IO.Compression.ZipFile]::Open($target, [IO.Compression.ZipArchiveMode]::Update)
                 try { $archive.GetEntry('ExportAndGenerate/function.json').LastWriteTime = [datetime]'2000-01-01' }
@@ -84,6 +93,15 @@ function az {
             Set-Content -LiteralPath $target -Value '<html>Old dashboard</html>'
             $mock.TemplatesDownloaded = $true
         }
+        return
+    }
+    elseif ($arguments[0..3] -join ' ' -eq 'functionapp runtime config set') {
+        if ($mock.DownloadedPackages.Count -ne 2 -or -not $mock.TemplatesDownloaded -or -not $mock.MaintenanceOwner -or
+            $arguments[$arguments.IndexOf('--ids') + 1] -ne $fixtureSite -or $arguments[$arguments.IndexOf('--runtime-version') + 1] -ne '7.6') {
+            throw 'Flex runtime changed before backups or for the wrong target.'
+        }
+        $mock.FlexRuntimeVersion = '7.6'
+        $mock.MutationCount++
         return
     }
     elseif ($arguments[0..2] -join ' ' -eq 'functionapp deployment source') {
@@ -99,14 +117,25 @@ function az {
     elseif ($arguments[0] -eq 'rest') {
         $url = [uri]$arguments[$arguments.IndexOf('--url') + 1]
         $data = switch -Exact ($url.AbsolutePath) {
+            $fixtureAutomation { @{ location = 'centralus' } }
             "$fixtureAutomation/runbooks" { @{ value = @(@{ name = 'Invoke-DashboardPipeline' }) } }
-            "$fixtureAutomation/runbooks/Invoke-DashboardPipeline" { @{ properties = @{ state = 'Published'; runtimeEnvironment = 'pwsh-release' } } }
-            "$fixtureAutomation/runtimeEnvironments/pwsh-release" { @{ properties = @{ runtime = @{ language = 'PowerShell'; version = '7.6' } } } }
+            "$fixtureAutomation/runbooks/Invoke-DashboardPipeline" { @{ properties = @{ state = 'Published'; runtimeEnvironment = $mock.Environment } } }
+            "$fixtureAutomation/runtimeEnvironments/pwsh-release" { @{ properties = @{ runtime = @{ language = 'PowerShell'; version = $mock.RuntimeVersion } } } }
             "$fixtureAutomation/variables" { @{ value = @(@{ name = 'StorageAccountName'; properties = @{ isEncrypted = $false; value = '"reportstore"' } }) } }
             "$fixtureAutomation/jobSchedules" { @{ value = @(@{ properties = @{ runbook = @{ name = 'Invoke-DashboardPipeline' }; schedule = @{ name = 'daily' }; jobScheduleId = $fixtureLinkid } }) } }
             "$fixtureAutomation/jobSchedules/$fixtureLinkid" { @{ properties = @{ parameters = @{ StorageAccountName = 'reportstore' } } } }
             "$fixtureAutomation/schedules/daily" { @{ properties = @{ isEnabled = $true } } }
-            "$fixtureSite/functions" { @{ value = @(@{ name = 'report-app/ExportAndGenerate'; properties = @{
+            "$fixtureSite/functions" {
+                if ($mock.FlexRegistrationUnavailable -and $mock.FlexRuntimeVersion -eq '7.4') {
+                    $global:LASTEXITCODE = 1
+                    return 'Synthetic retired host runtime error'
+                }
+                if ($mock.DeployedZips['app-package'] -and $mock.FlexRegistrationRetries -lt 1) {
+                    $mock.FlexRegistrationRetries++
+                    $global:LASTEXITCODE = 1
+                    return 'Synthetic host restart'
+                }
+                @{ value = @(@{ name = 'report-app/ExportAndGenerate'; properties = @{
                 config = @{ bindings = @(@{ type = 'timerTrigger'; schedule = $mock.FirstSchedule }) }
             } }) } }
             "$fixtureSecondSite/functions" { @{ value = @(@{ name = 'report-app-second/ExportAndGenerate'; properties = @{
@@ -114,7 +143,7 @@ function az {
             } }) } }
             "$fixtureLegacy/functions" { @{ value = @(@{ name = 'report-legacy/ExportAndGenerate' }) } }
             $fixtureSite { @{ kind = 'functionapp,linux'; properties = @{ state = 'Running'; serverFarmId = $fixturePlan; functionAppConfig = @{
-                runtime = @{ name = 'powershell'; version = '7.6' }
+                runtime = @{ name = 'powershell'; version = $mock.FlexRuntimeVersion }
                 deployment = @{ storage = @{ value = 'https://reportstore.blob.core.windows.net/app-package' } }
             } } } }
             $fixtureSecondSite { @{ kind = 'functionapp,linux'; properties = @{ state = 'Running'; serverFarmId = $fixturePlan; functionAppConfig = @{
@@ -164,6 +193,16 @@ function Invoke-MockWebRequest {
             }
         }
     }
+    $runtime = "https://management.azure.com$fixtureAutomation/runtimeEnvironments/$($mock.TargetRuntime)"
+    if ($Uri -like "$runtime/packages/Az.Accounts?*") {
+        if (-not $mock.PackageProvisioned) { return @{ StatusCode = 404 } }
+        $state = if ($mock.PackageFailed) { 'Failed' } else { 'Succeeded' }
+        return @{ StatusCode = 200; Content = @{ properties = @{ version = '5.5.5'; provisioningState = $state } } | ConvertTo-Json }
+    }
+    if ($Uri -like "$runtime`?*") {
+        if (-not $mock.RuntimeProvisioned) { return @{ StatusCode = 404 } }
+        return @{ StatusCode = 200; Content = @{ properties = @{ runtime = @{ language = 'PowerShell'; version = '7.6' } } } | ConvertTo-Json -Depth 4 }
+    }
     if ($Uri -notlike 'https://management.azure.com/*/runbooks/Invoke-DashboardPipeline/content?*' -or -not $Headers.Authorization -or $MaximumRedirection -ne 0) { throw 'Wrong read operation.' }
     $content = if ($mock['RunbookPublished']) { '# Synthetic runbook' + [Environment]::NewLine } else { 'verified previous runbook content' }
     @{ Content = $content }
@@ -173,7 +212,22 @@ function Invoke-MockRestMethod {
     param($Uri, $Method, $Headers, $ContentType, $Body, $InFile)
     if ($mock.DownloadedPackages.Count -ne 2 -or -not $mock.TemplatesDownloaded) { throw 'Runbook write preceded backups.' }
     if (-not $Headers.Authorization) { throw 'Unauthenticated mock write.' }
-    if ($Uri -like '*/draft/content?*' -and $Method -eq 'Put' -and $ContentType -eq 'text/powershell' -and $InFile) {
+    $runtime = "https://management.azure.com$fixtureAutomation/runtimeEnvironments/$($mock.TargetRuntime)"
+    if ($Uri.StartsWith("$runtime/packages/Az.Accounts?") -and $Method -eq 'Put') {
+        if (-not $mock.RuntimeProvisioned -or ($Body | ConvertFrom-Json).properties.contentLink.uri -notlike '*/Az.Accounts/5.5.5') { throw 'Az.Accounts import was not pinned.' }
+        $mock.PackageProvisioned = $true
+    }
+    elseif ($Uri.StartsWith("$runtime`?") -and $Method -eq 'Put') {
+        if (($Body | ConvertFrom-Json).properties.runtime.version -cne '7.6') { throw 'Wrong Automation runtime was prepared.' }
+        $mock.RuntimeProvisioned = $true
+    }
+    elseif ($Uri -like '*/runbooks/Invoke-DashboardPipeline?*' -and $Method -eq 'Patch') {
+        if (-not $mock.RunbookUploaded -or -not $mock.PackageProvisioned -or ($Body | ConvertFrom-Json).properties.runtimeEnvironment -cne $mock.TargetRuntime) {
+            throw 'Runbook was switched before the runtime and draft were ready.'
+        }
+        $mock.Environment = $mock.TargetRuntime
+    }
+    elseif ($Uri -like '*/draft/content?*'  -and $Method -eq 'Put' -and $ContentType -eq 'text/powershell' -and $InFile) {
         $mock.RunbookUploaded = $true
     }
     elseif ($Uri -like '*/publish?*' -and $Method -eq 'Post' -and $ContentType -eq 'application/json' -and $Body -eq '{}' -and $mock['RunbookUploaded']) {
@@ -302,12 +356,31 @@ if ($PSCmdlet.ShouldProcess($StorageAccountName, 'Mock upload')) {
         }
     }
     $mock.OldZips['app-package'] = $goodPackage
-    $result = & (Join-Path $fixture 'Update-AzureResources.ps1') -SubscriptionId $fixtureSubscription -ResourceGroupName reporting -BackupDirectory (Join-Path $backup 'rollback') -Confirm:$false 6>$null
+    $mock.RuntimeVersion = '7.4'
+    $mock.FlexRuntimeVersion = '7.4'
+    $mock.FlexRegistrationUnavailable = $true
+    $failure = try { & (Join-Path $fixture 'Update-AzureResources.ps1') @scopeArguments -WhatIf 6>$null; '' } catch { $_.Exception.Message }
+    if ($failure -notlike '*List functions*') { throw 'Legacy package discovery must require an explicit runtime upgrade.' }
+    $plan = (& (Join-Path $fixture 'Update-AzureResources.ps1') @scopeArguments -UpgradePowerShellRuntime -WhatIf *>&1) -join "`n"
+    if ($mock.MutationCount -or $plan -notlike "*pwsh-release to $($mock.TargetRuntime)*" -or $plan -notlike '*switch Flex PowerShell 7.4 to 7.6*' -or $plan -notlike '*verified active ZIP; host registration unavailable*') { throw 'Legacy upgrade preview did not show the exact runtime change.' }
+    $mock.PackageFailed = $true
+    $failure = try { & (Join-Path $fixture 'Update-AzureResources.ps1') @scopeArguments -UpgradePowerShellRuntime 6>$null; '' } catch { $_.Exception.Message }
+    if ($failure -notlike '*Az.Accounts package import ended*' -or $mock.RunbookPublished -or $mock.Environment -ne 'pwsh-release' -or $mock.MaintenanceOwner) {
+        throw "Failed module import changed the active runbook or left a lock. $failure"
+    }
+    $mock.PackageFailed = $false
+    $mock.PackageProvisioned = $false
+    $mock.RuntimeProvisioned = $false
+    $mock.MutationCount = 0
+    $result = & (Join-Path $fixture 'Update-AzureResources.ps1') -SubscriptionId $fixtureSubscription -ResourceGroupName reporting -BackupDirectory (Join-Path $backup 'rollback') -Confirm:$false -UpgradePowerShellRuntime 6>$null
     if ($result.Status -ne 'Deployed' -or $result.RefreshVerified -or $result.PublisherIds.Count -ne 3 -or
-        $mock.MutationCount -ne 4 -or $mock.TemplatesPublished -ne 1 -or
+        $mock.MutationCount -ne 8 -or $mock.FlexRegistrationRetries -ne 1 -or $mock.TemplatesPublished -ne 1 -or $mock.Environment -ne $mock.TargetRuntime -or $mock.FlexRuntimeVersion -ne '7.6' -or
         -not (Test-Path -LiteralPath (Join-Path $result.BackupPath 'backup.json') -PathType Leaf)) {
         throw 'Confirmed dual update did not produce the expected receipt.'
     }
+    $runbookBackup = Get-Content (Join-Path $result.BackupPath 'backup.json') -Raw | ConvertFrom-Json -AsHashtable | Where-Object { $_['id'] -eq $fixtureAutomation }
+    $functionBackup = Get-Content (Join-Path $result.BackupPath 'backup.json') -Raw | ConvertFrom-Json -AsHashtable | Where-Object { $_['id'] -eq $fixtureSite }
+    if ($runbookBackup.runtimeEnvironment -cne 'pwsh-release' -or $functionBackup.runtime -cne '7.4') { throw 'Rollback did not retain the original runtimes.' }
     if ($mock.DeployedZips['app-package'] -eq $mock.DeployedZips['second-app-package']) {
         throw 'The updater deployed the same candidate path to both Function Apps.'
     }
