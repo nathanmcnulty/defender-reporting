@@ -19,7 +19,7 @@
     The branch name for the federated credential (default: "main")
 
 .PARAMETER IncludeAdvancedHunting
-    Include the AdvancedQuery.Read.All permission for MDE Advanced Hunting queries.
+    Grant the Microsoft Graph ThreatHunting.Read.All application permission for Advanced Hunting.
 
 .EXAMPLE
     .\Setup-GitHubActionServicePrincipal.ps1
@@ -179,59 +179,35 @@ catch {
     exit 1
 }
 
-# Grant Microsoft Defender API permissions via appRoleAssignment (admin consent)
+# Grant API application permissions to the workflow service principal.
 Write-Host "`nConfiguring API permissions..." -ForegroundColor Cyan
-$defenderApiId = "fc780465-2017-40d4-a0c5-307022471b92" # Microsoft Threat Protection API
-
-$requiredRoles = @("Vulnerability.Read.All", "Machine.Read.All")
+$reportingApis = @(
+    @{ Name = 'WindowsDefenderATP'; AppId = 'fc780465-2017-40d4-a0c5-307022471b92'; Roles = @('Vulnerability.Read.All', 'Machine.Read.All') }
+)
 if ($IncludeAdvancedHunting) {
-    $requiredRoles += "AdvancedQuery.Read.All"
+    $reportingApis += @{ Name = 'Microsoft Graph'; AppId = '00000003-0000-0000-c000-000000000000'; Roles = @('ThreatHunting.Read.All') }
 }
 
 try {
-    # Find the WindowsDefenderATP service principal
-    Write-Host "  Looking up WindowsDefenderATP service principal..." -ForegroundColor Gray
-    $mdeSpResponse = Invoke-MgGraphRequest -Method GET -Uri "https://graph.microsoft.com/v1.0/servicePrincipals?`$filter=appId eq '$defenderApiId'"
-    $mdeSp = $mdeSpResponse.value | Select-Object -First 1
-    
-    if (-not $mdeSp) {
-        throw "WindowsDefenderATP service principal not found in tenant. Ensure Microsoft Defender for Endpoint is enabled."
-    }
-    
-    $mdeSpObjectId = $mdeSp.id
-    Write-Host "  Found MDE SP: $mdeSpObjectId" -ForegroundColor Gray
-    
-    # Assign each required app role
-    foreach ($roleName in $requiredRoles) {
-        $appRole = $mdeSp.appRoles | Where-Object { $_.value -eq $roleName }
-        if (-not $appRole) {
-            Write-Warning "App role '$roleName' not found on WindowsDefenderATP SP. Skipping."
-            continue
-        }
-        
-        Write-Host "  Assigning $roleName..." -ForegroundColor Gray
-        
-        $body = @{
-            principalId = $sp.id
-            resourceId  = $mdeSpObjectId
-            appRoleId   = $appRole.id
-        }
-        
-        try {
-            Invoke-MgGraphRequest -Method POST -Uri "https://graph.microsoft.com/v1.0/servicePrincipals/$($sp.id)/appRoleAssignments" -Body $body -ErrorAction Stop | Out-Null
-            Write-Host "    ✓ $roleName assigned" -ForegroundColor Green
-        }
-        catch {
-            if ("$_" -match 'Permission being assigned already exists') {
-                Write-Host "    ✓ $roleName already assigned" -ForegroundColor Green
+    foreach ($api in $reportingApis) {
+        $response = Invoke-MgGraphRequest -Method GET -Uri "https://graph.microsoft.com/v1.0/servicePrincipals?`$filter=appId eq '$($api.AppId)'" -ErrorAction Stop
+        $resource = $response.value | Select-Object -First 1
+        if (-not $resource) { throw "Service principal for $($api.Name) was not found." }
+        foreach ($roleName in $api.Roles) {
+            $role = $resource.appRoles | Where-Object {
+                $_.value -eq $roleName -and $_.isEnabled -and $_.allowedMemberTypes -contains 'Application'
+            } | Select-Object -First 1
+            if (-not $role) { throw "Application role '$roleName' was not found on $($api.Name)." }
+            $body = @{ principalId = $sp.id; resourceId = $resource.id; appRoleId = $role.id }
+            try {
+                Invoke-MgGraphRequest -Method POST -Uri "https://graph.microsoft.com/v1.0/servicePrincipals/$($resource.id)/appRoleAssignedTo" -Body $body -ErrorAction Stop | Out-Null
             }
-            else {
-                Write-Warning "Failed to assign $roleName`: $_"
+            catch {
+                if ($_.Exception.Message -notmatch 'Permission being assigned already exists') { throw }
             }
+            Write-Host "  $($api.Name) $roleName assigned" -ForegroundColor Green
         }
     }
-    
-    Write-Host "✓ API permissions configured (admin consent granted)" -ForegroundColor Green
 }
 catch {
     Write-Error "Failed to configure API permissions: $_"

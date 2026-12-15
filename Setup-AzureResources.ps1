@@ -188,7 +188,7 @@
     Required MDE app roles assigned to the Managed Identity:
     - Machine.Read.All       (for /api/machines endpoint)
     - Vulnerability.Read.All (for bulk vulnerability export)
-    - AdvancedQuery.Read.All (for Advanced Hunting queries)
+    - Microsoft Graph ThreatHunting.Read.All (for Advanced Hunting queries)
 #>
 
 
@@ -722,13 +722,13 @@ $Script:StorageBlobDataOwnerRoleId = 'b7e6dc6d-f1e8-4753-8033-0f276bb0955b'
 $Script:StorageQueueDataContributorRoleId = '974c5e8b-45b9-4653-ba55-5f855dd0fb88'
 $Script:StorageTableDataContributorRoleId = '0a9a7e1f-b9d0-4cc4-a60d-0319b160aaa3'
 $Script:MdeAppId = 'fc780465-2017-40d4-a0c5-307022471b92'
+$Script:GraphAppId = '00000003-0000-0000-c000-000000000000'
 $Script:GraphApiBaseUrl = 'https://graph.microsoft.com'
 $Script:AzPowerShellGraphAppName = 'Microsoft Azure PowerShell'
 
 $Script:MdeAppRoles = @(
     'Machine.Read.All',
-    'Vulnerability.Read.All',
-    'AdvancedQuery.Read.All'
+    'Vulnerability.Read.All'
 )
 
 $Script:BlobContainers = @('exports', 'templates', 'dashboards')
@@ -1917,88 +1917,53 @@ try {
     }
 
     # -------------------------------------------------------------------------
-    # Step 13: Assign MDE API app roles via Microsoft Graph (optional)
+    # Step 13: Assign reporting API application permissions (optional)
     # -------------------------------------------------------------------------
     if (-not $SkipMdePermissions) {
-        Write-Host "`nStep 13: Assigning MDE API app roles..." -ForegroundColor Cyan
-        Write-Host "  This requires the Application Administrator role in Entra ID." -ForegroundColor Yellow
-        Write-Host "  (These are app role assignments on WindowsDefenderATP, not Graph API permissions)" -ForegroundColor Yellow
+        Write-Host "`nStep 13: Assigning reporting API permissions..." -ForegroundColor Cyan
+        Write-Host '  Assigning Microsoft Graph application roles requires Privileged Role Administrator.' -ForegroundColor Yellow
 
         try {
-            $mdeGraphContext = Get-GraphApiContext `
-                -Scenario 'MDE app role assignment' `
+            $reportingGraphContext = Get-GraphApiContext `
+                -Scenario 'Reporting API permission assignment' `
                 -RequiredAllScopes @('AppRoleAssignment.ReadWrite.All') `
                 -RequiredAnyScopeSets @('Application.Read.All|Application.ReadWrite.All') `
                 -FallbackScopes @('Application.Read.All', 'AppRoleAssignment.ReadWrite.All')
-
-            # Find the WindowsDefenderATP service principal
-            Write-Host "  Looking up WindowsDefenderATP service principal..." -ForegroundColor Gray
-            $mdeSpResponse = Invoke-GraphApi -Context $mdeGraphContext -Method GET -Uri "/v1.0/servicePrincipals?`$filter=appId eq '$($Script:MdeAppId)'" -Description "Look up WindowsDefenderATP service principal"
-            $mdeSp = $mdeSpResponse.value | Select-Object -First 1
-
-            if (-not $mdeSp) {
-                throw "WindowsDefenderATP service principal not found in tenant. Ensure Microsoft Defender for Endpoint is enabled."
-            }
-
-            $mdeSpObjectId = $mdeSp.id
-            Write-Host "  Found MDE SP: $mdeSpObjectId" -ForegroundColor Gray
-
-            # Assign each required app role
-            foreach ($roleName in $Script:MdeAppRoles) {
-                $appRole = $mdeSp.appRoles | Where-Object { $_.value -eq $roleName }
-                if (-not $appRole) {
-                    Write-Warning "App role '$roleName' not found on WindowsDefenderATP SP. Skipping."
-                    continue
-                }
-
-                Write-Host "  Assigning $roleName..." -ForegroundColor Gray
-
-                $body = @{
-                    principalId = $miPrincipalId
-                    resourceId  = $mdeSpObjectId
-                    appRoleId   = $appRole.id
-                }
-
-                try {
-                    Invoke-GraphApi -Context $mdeGraphContext -Method POST -Uri "/v1.0/servicePrincipals/$miPrincipalId/appRoleAssignments" -Body $body -Description "Assign MDE app role '$roleName'" | Out-Null
-                    Write-Host "    $roleName assigned" -ForegroundColor Green
-                }
-                catch {
-                    if ($_.Exception.Message -match 'Permission being assigned already exists') {
-                        Write-Host "    $roleName already assigned" -ForegroundColor Green
+            $reportingApis = @(
+                @{ Name = 'WindowsDefenderATP'; AppId = $Script:MdeAppId; Roles = $Script:MdeAppRoles },
+                @{ Name = 'Microsoft Graph'; AppId = $Script:GraphAppId; Roles = @('ThreatHunting.Read.All') }
+            )
+            foreach ($api in $reportingApis) {
+                $servicePrincipal = (Invoke-GraphApi -Context $reportingGraphContext -Method GET `
+                    -Uri "/v1.0/servicePrincipals?`$filter=appId eq '$($api.AppId)'" -Description "Look up $($api.Name)").value | Select-Object -First 1
+                if (-not $servicePrincipal) { throw "Service principal for $($api.Name) was not found." }
+                foreach ($roleName in $api.Roles) {
+                    $role = $servicePrincipal.appRoles | Where-Object {
+                        $_.value -eq $roleName -and $_.isEnabled -and $_.allowedMemberTypes -contains 'Application'
+                    } | Select-Object -First 1
+                    if (-not $role) { throw "Application role '$roleName' was not found on $($api.Name)." }
+                    $assignment = @{ principalId = $miPrincipalId; resourceId = $servicePrincipal.id; appRoleId = $role.id }
+                    try {
+                        Invoke-GraphApi -Context $reportingGraphContext -Method POST `
+                            -Uri "/v1.0/servicePrincipals/$($servicePrincipal.id)/appRoleAssignedTo" -Body $assignment `
+                            -Description "Assign $roleName on $($api.Name)" | Out-Null
                     }
-                    else {
-                        Write-Warning "Failed to assign $roleName`: $_"
+                    catch {
+                        if ($_.Exception.Message -notmatch 'Permission being assigned already exists') { throw }
                     }
+                    Write-Host "  $($api.Name) $roleName assigned" -ForegroundColor Green
                 }
             }
-
-            # Poll to verify at least one role assignment exists
-            Wait-WithPolling -Description "MDE app role propagation" -IntervalSeconds 5 -TimeoutSeconds 30 -Condition {
-                $assignments = Invoke-GraphApi -Context $mdeGraphContext -Method GET -Uri "/v1.0/servicePrincipals/$miPrincipalId/appRoleAssignments" -Description "Check MDE app role assignments"
-                $mdeAssignments = $assignments.value | Where-Object { $_.resourceId -eq $mdeSpObjectId }
-                return ($mdeAssignments.Count -ge $Script:MdeAppRoles.Count)
-            } | Out-Null
-
-            Write-Host "  MDE app roles assigned successfully" -ForegroundColor Green
         }
         catch {
-            Write-Warning "MDE permission assignment failed: $_"
-            Write-Host "`n  To assign manually, run:" -ForegroundColor Yellow
-            Write-Host "  1. Acquire a Graph token with Application.Read.All and AppRoleAssignment.ReadWrite.All" -ForegroundColor Yellow
-            Write-Host "     or use Connect-MgGraph -Scopes 'Application.Read.All','AppRoleAssignment.ReadWrite.All'" -ForegroundColor Yellow
-            Write-Host "  2. Assign Machine.Read.All, Vulnerability.Read.All, AdvancedQuery.Read.All" -ForegroundColor Yellow
-            Write-Host "     on the WindowsDefenderATP SP to principal: $miPrincipalId" -ForegroundColor Yellow
+            Write-Warning "Reporting API permission setup did not complete: $_"
+            Write-Host '  Use the API permission procedure in docs/azure-setup.md to complete the assignments.' -ForegroundColor Yellow
         }
     }
     else {
-        Write-Host "`nStep 13: Skipping MDE permissions (use -SkipMdePermissions:`$false to enable)" -ForegroundColor Yellow
-        Write-Host "  Managed Identity principal ID: $miPrincipalId" -ForegroundColor Gray
-        Write-Host "  Assign these MDE app roles (Application Administrator required):" -ForegroundColor Gray
-        foreach ($role in $Script:MdeAppRoles) {
-            Write-Host "    - $role" -ForegroundColor Gray
-        }
+        Write-Host "`nStep 13: Skipping reporting API permissions" -ForegroundColor Yellow
     }
+    Write-Host "  Managed identity: $miPrincipalId. WindowsDefenderATP requires Machine.Read.All and Vulnerability.Read.All. Microsoft Graph requires ThreatHunting.Read.All for hunting." -ForegroundColor Gray
 
     # -------------------------------------------------------------------------
     # Step 14: End-to-end validation - upload templates, run pipeline, verify

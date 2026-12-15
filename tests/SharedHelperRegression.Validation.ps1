@@ -959,12 +959,12 @@ function Test-LiveDashboardTenantBinding {
     $expectedTenant = '11111111-1111-1111-1111-111111111111'
     $otherTenant = '22222222-2222-2222-2222-222222222222'
     $owner = 'nathanmcnulty/defender-reporting'
-    $state = @{ TokenCalls = 0; CliCalls = 0; TokenAvailable = $true; ContextAvailable = $true; ThrowToken = $false; Tenant = $expectedTenant; LastTenant = $null; TokenText = 'synthetic-offline-token'; Context = $null }
+    $state = @{ TokenCalls = 0; CliCalls = 0; TokenAvailable = $true; ContextAvailable = $true; ThrowToken = $false; Tenant = $expectedTenant; LastTenant = $null; ExpectedResource = 'https://api.securitycenter.microsoft.com'; TokenText = 'synthetic-offline-token'; Context = $null }
     function Get-AzContext { return $state.Context }
     function Get-AzAccessToken {
         [CmdletBinding()]
         param([string]$ResourceUrl, [switch]$AsSecureString, [string]$TenantId)
-        Assert-True ($ResourceUrl -ceq 'https://api.securitycenter.microsoft.com' -and $AsSecureString) 'Token resource/type changed.'
+        Assert-True ($ResourceUrl -ceq $state.ExpectedResource -and $AsSecureString) 'Token resource/type changed.'
         $state.TokenCalls++
         $state.LastTenant = $TenantId
         if ($state.ThrowToken) { throw 'Synthetic token error detail must not escape the owner path.' }
@@ -1044,6 +1044,9 @@ function Test-LiveDashboardTenantBinding {
         $state.TokenText = 'synthetic-offline-token'
         $token = Get-DefenderApiAccessToken
         Assert-True ($token -ceq 'synthetic-offline-token' -and $state.LastTenant -ceq $expectedTenant -and $state.CliCalls -eq 0) 'Matching context/token must explicitly request the configured tenant.'
+        $state.ExpectedResource = 'https://graph.microsoft.com'
+        $token = Get-DefenderApiAccessToken -ResourceUrl $state.ExpectedResource
+        Assert-True ($token -ceq 'synthetic-offline-token' -and $state.LastTenant -ceq $expectedTenant -and $state.CliCalls -eq 0) 'The Graph token must use the same tenant-bound context.'
         # Preserve the existing private/local ambient fallback outside the owner repository.
         $Script:RequiredDefenderTenantId = Get-OwnerDemoTenantId -Repository 'private/example' -AuthenticationMode ExistingAzContext -TenantId ''
         $state.ThrowToken = $true

@@ -30,7 +30,7 @@
 
 .PARAMETER IncludeAdvancedHunting
 	Include Advanced Hunting data for CVE enrichment (PublishedDate, Description, EPSS).
-	Requires AdvancedQuery.Read.All permission on the Managed Identity. Default: true
+	Requires Microsoft Graph ThreatHunting.Read.All application permission on the managed identity. Default: true
 
 .PARAMETER UseBoundedPublicationMetadataReader
 	Read dashboard metadata and asset references from recovery, prior and candidate roots
@@ -53,7 +53,8 @@
 	Prerequisites:
 	- System-assigned Managed Identity with:
 	  - Storage Blob Data Contributor on the Storage Account
-	  - MDE app roles: Machine.Read.All, Vulnerability.Read.All, AdvancedQuery.Read.All
+	  - MDE app roles: Machine.Read.All, Vulnerability.Read.All
+	  - Microsoft Graph app role: ThreatHunting.Read.All (Advanced Hunting only)
 	- Templates uploaded to the 'templates' blob container via azure/Upload-Templates.ps1
 #>
 
@@ -151,7 +152,7 @@ function Resolve-PipelineExecutionHostDescriptor {
 
 $Script:MdeApiUrl = 'https://api.securitycenter.microsoft.com'
 $Script:MdeBulkExportUrl = 'https://api.security.microsoft.com/api/machines/SoftwareVulnerabilitiesExport'
-$Script:AdvancedHuntingUrl = 'https://api.security.microsoft.com/api/advancedqueries/run'
+$Script:AdvancedHuntingUrl = 'https://graph.microsoft.com/v1.0/security/runHuntingQuery'
 $Script:BlobApiVersion = '2021-12-02'
 
 $Script:BlobContainers = @{
@@ -9517,7 +9518,7 @@ function Invoke-MdeClientCredentialTokenRequest {
 		}
 	}
 	catch {
-		throw ("Failed to authenticate to Microsoft Defender for Endpoint for tenant '{0}', app '{1}', resource '{2}': {3}" -f $TenantId, $AppId, $ResourceAppIdUri, $_.Exception.Message)
+		throw ("Failed to acquire an access token for tenant '{0}', app '{1}', resource '{2}': {3}" -f $TenantId, $AppId, $ResourceAppIdUri, $_.Exception.Message)
 	}
 }
 
@@ -10063,7 +10064,7 @@ function Invoke-MdeAdvancedHuntingStoreRefresh {
 		)
 
 		Write-Information ("  Running Advanced Hunting query: {0}" -f $Label) -InformationAction Continue
-		$body = @{ Query = $Query } | ConvertTo-Json
+		$body = @{ query = $Query } | ConvertTo-Json
 		$response = Invoke-RestMethodWithRetry -Uri $RequestUrl -Headers (Resolve-MdeHeaderCollection -Headers $RequestHeaders) -Method Post -Body $body
 		if ($null -eq $response -or $null -eq $response.Results) {
 			return @()
@@ -22550,7 +22551,7 @@ function ConvertTo-NormalizedData {
 		PayloadPath = $writerCloseResult.PayloadPath
 	}
 }
-# ArtifactFingerprint: 865ddd01869ce27b4a8fa0743435279f882ea13442616cac3d267df4f1c842ba
+# ArtifactFingerprint: 24f90a309fa6588b7c5a3ce14e9d5bc594b71b8cb54fde1a60aa48274062ff2c
 
 
 
@@ -24291,7 +24292,9 @@ try {
 		# Advanced Hunting (optional)
 		if ($IncludeAdvancedHunting) {
 			Write-Output 'Exporting Advanced Hunting data...'
-			$advancedHuntingExport = Invoke-MdeAdvancedHuntingStoreRefresh -Headers $mdeHeaders -OutputPath $tempExports -QueryUrl $Script:AdvancedHuntingUrl
+			$huntingTokenContext = New-AzResourceTokenContext -ResourceUrl 'https://graph.microsoft.com'
+			$huntingHeaders = Get-MdeHeaderCollection -TokenContext $huntingTokenContext
+			$advancedHuntingExport = Invoke-MdeAdvancedHuntingStoreRefresh -Headers $huntingHeaders -OutputPath $tempExports -QueryUrl $Script:AdvancedHuntingUrl
 			if (-not $advancedHuntingExport.Success) {
 				if (Test-Path -LiteralPath (Get-AdvancedHuntingCurrentPath -BasePath $tempExports) -PathType Leaf) {
 					$advancedHuntingRefresh = 'retained'
@@ -24306,6 +24309,8 @@ try {
 				Write-Output "  Saved Advanced Hunting cache to $(Split-Path -Leaf $advancedHuntingExport.OutputFile)"
 			}
 			$advancedHuntingExport = $null
+			$huntingHeaders = $null
+			$huntingTokenContext = $null
 			Invoke-FullGarbageCollection
 			Write-MemoryUsage -Label "Post-AdvancedHuntingExport"
 		}

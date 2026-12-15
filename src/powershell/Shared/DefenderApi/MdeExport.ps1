@@ -206,7 +206,7 @@ function Invoke-MdeClientCredentialTokenRequest {
         }
     }
     catch {
-        throw ("Failed to authenticate to Microsoft Defender for Endpoint for tenant '{0}', app '{1}', resource '{2}': {3}" -f $TenantId, $AppId, $ResourceAppIdUri, $_.Exception.Message)
+        throw ("Failed to acquire an access token for tenant '{0}', app '{1}', resource '{2}': {3}" -f $TenantId, $AppId, $ResourceAppIdUri, $_.Exception.Message)
     }
 }
 
@@ -752,7 +752,7 @@ function Invoke-MdeAdvancedHuntingStoreRefresh {
         )
 
         Write-Information ("  Running Advanced Hunting query: {0}" -f $Label) -InformationAction Continue
-        $body = @{ Query = $Query } | ConvertTo-Json
+        $body = @{ query = $Query } | ConvertTo-Json
         $response = Invoke-RestMethodWithRetry -Uri $RequestUrl -Headers (Resolve-MdeHeaderCollection -Headers $RequestHeaders) -Method Post -Body $body
         if ($null -eq $response -or $null -eq $response.Results) {
             return @()
