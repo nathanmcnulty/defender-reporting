@@ -34,6 +34,8 @@ $mock = @{
     LockReleases = 0
     RuntimeVersion = '7.6'
     FlexRuntimeVersion = '7.6'
+    FlexRegistrationUnavailable = $false
+    FlexRegistrationRetries = 0
     Environment = 'pwsh-release'
     TargetRuntime = 'DefenderReporting-PowerShell-76-AzAccounts-5-5-5'
     RuntimeProvisioned = $false
@@ -79,7 +81,7 @@ function az {
         if ($blobName -eq 'released-package.zip') {
             $container = $arguments[$arguments.IndexOf('--container-name') + 1]
             $previousZip = if ($mock.DeployedZips[$container]) { $mock.DeployedZips[$container] } else { $mock.OldZips[$container] }
-            Copy-Item -LiteralPath $previousZip -Destination $target
+            Copy-Item -LiteralPath $previousZip -Destination $target -WhatIf:$false
             if ($mock.DeployedZips[$container]) {
                 $archive = [IO.Compression.ZipFile]::Open($target, [IO.Compression.ZipArchiveMode]::Update)
                 try { $archive.GetEntry('ExportAndGenerate/function.json').LastWriteTime = [datetime]'2000-01-01' }
@@ -123,7 +125,17 @@ function az {
             "$fixtureAutomation/jobSchedules" { @{ value = @(@{ properties = @{ runbook = @{ name = 'Invoke-DashboardPipeline' }; schedule = @{ name = 'daily' }; jobScheduleId = $fixtureLinkid } }) } }
             "$fixtureAutomation/jobSchedules/$fixtureLinkid" { @{ properties = @{ parameters = @{ StorageAccountName = 'reportstore' } } } }
             "$fixtureAutomation/schedules/daily" { @{ properties = @{ isEnabled = $true } } }
-            "$fixtureSite/functions" { @{ value = @(@{ name = 'report-app/ExportAndGenerate'; properties = @{
+            "$fixtureSite/functions" {
+                if ($mock.FlexRegistrationUnavailable -and $mock.FlexRuntimeVersion -eq '7.4') {
+                    $global:LASTEXITCODE = 1
+                    return 'Synthetic retired host runtime error'
+                }
+                if ($mock.DeployedZips['app-package'] -and $mock.FlexRegistrationRetries -lt 1) {
+                    $mock.FlexRegistrationRetries++
+                    $global:LASTEXITCODE = 1
+                    return 'Synthetic host restart'
+                }
+                @{ value = @(@{ name = 'report-app/ExportAndGenerate'; properties = @{
                 config = @{ bindings = @(@{ type = 'timerTrigger'; schedule = $mock.FirstSchedule }) }
             } }) } }
             "$fixtureSecondSite/functions" { @{ value = @(@{ name = 'report-app-second/ExportAndGenerate'; properties = @{
@@ -346,10 +358,11 @@ if ($PSCmdlet.ShouldProcess($StorageAccountName, 'Mock upload')) {
     $mock.OldZips['app-package'] = $goodPackage
     $mock.RuntimeVersion = '7.4'
     $mock.FlexRuntimeVersion = '7.4'
+    $mock.FlexRegistrationUnavailable = $true
     $failure = try { & (Join-Path $fixture 'Update-AzureResources.ps1') @scopeArguments -WhatIf 6>$null; '' } catch { $_.Exception.Message }
-    if ($failure -notlike '*contains blocked publishers*') { throw 'A legacy runtime upgrade must be explicit.' }
+    if ($failure -notlike '*List functions*') { throw 'Legacy package discovery must require an explicit runtime upgrade.' }
     $plan = (& (Join-Path $fixture 'Update-AzureResources.ps1') @scopeArguments -UpgradePowerShellRuntime -WhatIf *>&1) -join "`n"
-    if ($mock.MutationCount -or $plan -notlike "*pwsh-release to $($mock.TargetRuntime)*" -or $plan -notlike '*switch Flex PowerShell 7.4 to 7.6*') { throw 'Legacy upgrade preview did not show the exact runtime change.' }
+    if ($mock.MutationCount -or $plan -notlike "*pwsh-release to $($mock.TargetRuntime)*" -or $plan -notlike '*switch Flex PowerShell 7.4 to 7.6*' -or $plan -notlike '*verified active ZIP; host registration unavailable*') { throw 'Legacy upgrade preview did not show the exact runtime change.' }
     $mock.PackageFailed = $true
     $failure = try { & (Join-Path $fixture 'Update-AzureResources.ps1') @scopeArguments -UpgradePowerShellRuntime 6>$null; '' } catch { $_.Exception.Message }
     if ($failure -notlike '*Az.Accounts package import ended*' -or $mock.RunbookPublished -or $mock.Environment -ne 'pwsh-release' -or $mock.MaintenanceOwner) {
@@ -361,7 +374,7 @@ if ($PSCmdlet.ShouldProcess($StorageAccountName, 'Mock upload')) {
     $mock.MutationCount = 0
     $result = & (Join-Path $fixture 'Update-AzureResources.ps1') -SubscriptionId $fixtureSubscription -ResourceGroupName reporting -BackupDirectory (Join-Path $backup 'rollback') -Confirm:$false -UpgradePowerShellRuntime 6>$null
     if ($result.Status -ne 'Deployed' -or $result.RefreshVerified -or $result.PublisherIds.Count -ne 3 -or
-        $mock.MutationCount -ne 8 -or $mock.TemplatesPublished -ne 1 -or $mock.Environment -ne $mock.TargetRuntime -or $mock.FlexRuntimeVersion -ne '7.6' -or
+        $mock.MutationCount -ne 8 -or $mock.FlexRegistrationRetries -ne 1 -or $mock.TemplatesPublished -ne 1 -or $mock.Environment -ne $mock.TargetRuntime -or $mock.FlexRuntimeVersion -ne '7.6' -or
         -not (Test-Path -LiteralPath (Join-Path $result.BackupPath 'backup.json') -PathType Leaf)) {
         throw 'Confirmed dual update did not produce the expected receipt.'
     }

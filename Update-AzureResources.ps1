@@ -27,7 +27,7 @@ $repeat = 'Rerun with -PublisherName to select the publishers you intend to upda
 $resources = Invoke-UpdateAzureCli -Arguments @('resource','list','--resource-group',$ResourceGroupName,'--output','json') -Operation 'List resource group'
 $publishers = @(foreach ($resource in $resources) {
     if ($resource['id'] -notlike "$scope/providers/*") { throw 'Azure returned a resource outside the requested group.' }
-    Get-ReportingPublisher -Resource $resource
+    Get-ReportingPublisher -Resource $resource -AllowLegacyFlexPackageDiscovery:$UpgradePowerShellRuntime
 })
 $reportingApps = @($publishers | Where-Object Package)
 foreach ($app in $reportingApps) {
@@ -140,6 +140,9 @@ foreach ($publisher in $selected) {
     else {
         $path = Join-Path $backupPath 'released-package.zip'
         $originalPackage = Save-UpdateFunctionPackage -Publisher $publisher -Path $path -PassThru
+        if ($publisher.DiscoveryPackageRevision -and $originalPackage.Identity -cne $publisher.DiscoveryPackageRevision) {
+            throw "The active package changed after the preview for $($publisher.Name). Rerun discovery before deploying."
+        }
         $candidate = Join-Path $backupPath 'candidate-function.zip'
         New-UpdateFunctionCandidate -Publisher $publisher -ActivePath $path -ReleasePath $releaseZip -Destination $candidate -Confirm:$false
         $functionCandidates[$publisher.Id] = @{
@@ -274,12 +277,27 @@ try {
             Invoke-UpdateAzureCli -Arguments @('functionapp','deployment','source','config-zip','--src',$candidate.Path,'--name',$publisher.Name,
                 '--resource-group',$ResourceGroupName,'--output','none') -Operation "Deploy $($publisher.Name)"
             $verified = $false
-            for ($attempt = 0; $attempt -lt 12; $attempt++) {
-                $functions = Get-UpdateArmCollection "$($publisher.Id)/functions?${webApi}" "Verify registration in $($publisher.Name)"
-                if ($functions | Where-Object { ($_['name'] -split '/')[-1] -eq 'ExportAndGenerate' }) { $verified = $true; break }
+            $registrationError = $null
+            for ($attempt = 0; $attempt -lt 18; $attempt++) {
+                try {
+                    $registrationError = $null
+                    $functions = @(Get-UpdateArmCollection "$($publisher.Id)/functions?${webApi}" "Verify registration in $($publisher.Name)")
+                    if ($functions.Count -eq 1 -and ($functions[0]['name'] -split '/')[-1] -eq 'ExportAndGenerate') {
+                        $binding = Get-UpdateTimerBinding $functions[0]['properties']['config']
+                        if ($binding -and (-not $publisher.BindingSchedule -or $binding['schedule'] -ceq $publisher.BindingSchedule)) {
+                            $verified = $true
+                            break
+                        }
+                    }
+                }
+                catch { $registrationError = $_.Exception.Message }
                 Start-Sleep -Seconds 5
             }
-            if (-not $verified) { throw "ExportAndGenerate did not register in $($publisher.Name)." }
+            if (-not $verified) { throw "The reporting timer did not register with its intended schedule in $($publisher.Name). $registrationError" }
+            $settings = (Get-UpdateArmResource "$($publisher.Id)/config/appsettings/list?${webApi}" "Verify timer settings in $($publisher.Name)" -Post)['properties']
+            if (($settings['AzureWebJobs.ExportAndGenerate.Disabled'] -in 'true', '1') -ne $publisher.TimerConfiguredDisabled) {
+                throw "The configured timer disabled flag changed in $($publisher.Name)."
+            }
             $deployedPath = Join-Path $backup "deployed-$($publisher.Name).zip"
             Save-UpdateFunctionPackage -Publisher $publisher -Path $deployedPath
             # OneDeploy can repack the ZIP. Verify all file paths and contents.

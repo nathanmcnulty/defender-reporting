@@ -89,7 +89,7 @@ function Get-UpdateTimerBinding {
 }
 
 function Get-ReportingPublisher {
-    param([System.Collections.IDictionary]$Resource)
+    param([System.Collections.IDictionary]$Resource, [switch]$AllowLegacyFlexPackageDiscovery)
     $id = $Resource['id']
     $name = $Resource['name']
     $version = $null
@@ -111,6 +111,7 @@ function Get-ReportingPublisher {
     $functionCount = $null
     $blocked = $null
     $package = $null
+    $discoveryPackageRevision = $null
 
     if ($Resource['type'] -eq 'Microsoft.Automation/automationAccounts') {
         $kind = 'Automation'
@@ -173,40 +174,20 @@ function Get-ReportingPublisher {
     }
     elseif ($Resource['type'] -eq 'Microsoft.Web/sites' -and $Resource['kind'] -match '\bfunctionapp\b') {
         $kind = 'Function'
-        $functions = @(Get-UpdateArmCollection "$id/functions?${webApi}" "List functions in $name")
+        $registrationError = $null
+        $functions = @()
+        try { $functions = @(Get-UpdateArmCollection "$id/functions?${webApi}" "List functions in $name") }
+        catch {
+            if (-not $AllowLegacyFlexPackageDiscovery) { throw }
+            $registrationError = $_
+        }
         $functionCount = $functions.Count
         $reportingFunctions = @($functions | Where-Object { ($_['name'] -split '/')[-1] -eq 'ExportAndGenerate' })
-        if (-not $reportingFunctions.Count) { return }
-        if ($functions.Count -ne 1) { $blocked = 'The ZIP would replace other functions in this app.' }
+        if ($functions.Count -and -not $reportingFunctions.Count) { return }
+        if (-not $reportingFunctions.Count -and -not $AllowLegacyFlexPackageDiscovery) { return }
+        if ($functions.Count -gt 1) { $blocked = 'The ZIP would replace other functions in this app.' }
         $site = Get-UpdateArmResource "${id}?${webApi}" "Read Function App $name"
         $settings = (Get-UpdateArmResource "$id/config/appsettings/list?${webApi}" "Read reporting settings in $name" -Post)['properties']
-        $principalId = if ($site['identity']) { $site['identity']['principalId'] }
-        $functionState = $site['properties']['state']
-        $timerConfiguredDisabled = $settings['AzureWebJobs.ExportAndGenerate.Disabled'] -in 'true', '1'
-        $hostStorage = $settings['AzureWebJobsStorage__accountName']
-        if (-not $hostStorage -and $settings['AzureWebJobsStorage'] -match '(?:^|;)AccountName=(?<account>[a-z0-9]{3,24})(?:;|$)') {
-            $hostStorage = $Matches.account
-        }
-        $timerTimeZone = $settings['WEBSITE_TIME_ZONE'], $settings['TZ'] | Where-Object { $_ }
-        if ($settings['STORAGE_ACCOUNT_NAME']) { $storage += $settings['STORAGE_ACCOUNT_NAME'] }
-        $mode = $settings['DASHBOARD_DELIVERY_MODE']
-        $functionProperties = $reportingFunctions[0]['properties']
-        $timer = if (($functionProperties -and $functionProperties['isDisabled'] -eq $true) -or
-            $settings['AzureWebJobs.ExportAndGenerate.Disabled'] -in 'true', '1') { 'disabled' } else { 'enabled' }
-        $binding = if ($functionProperties) { Get-UpdateTimerBinding $functionProperties['config'] }
-        if ($binding -and $binding['schedule'] -is [string] -and
-            ((Test-UpdateTimerCronShape $binding['schedule']) -or
-                $binding['schedule'] -cmatch $timerReferencePattern)) {
-            $bindingSchedule = $binding['schedule']
-        }
-        $schedule = "Timer $timer, schedule unavailable from Azure, app $($site['properties']['state'])"
-        if ($bindingSchedule) { $schedule = "Timer $timer, $bindingSchedule, app $($site['properties']['state'])" }
-        $scheduleSettingNames = @($settings.Keys | Where-Object { Test-UpdateTimerCronShape $settings[$_] })
-        $effectiveSchedule = if ($bindingSchedule -cmatch $timerReferencePattern) {
-            if ($Matches.setting -cin $scheduleSettingNames) { $settings[$Matches.setting] }
-        }
-        else { $bindingSchedule }
-        $scheduleEnabled = $timer -eq 'enabled' -and $functionState -eq 'Running'
         $planId = $site['properties']['serverFarmId']
         if (-not $planId) { throw "Function App $name did not return a hosting plan." }
         $plan = Get-UpdateArmResource "${planId}?${webApi}" "Read hosting plan for $name"
@@ -221,17 +202,68 @@ function Get-ReportingPublisher {
             $blocked = 'Requires a verified Flex Consumption PowerShell 7.6 app.'
         }
         else {
-            $deploymentStorage = $config['deployment']['storage']
-            $deploymentUrl = $deploymentStorage['value']
+            $deploymentUrl = $config['deployment']['storage']['value']
             if ($deploymentUrl -match '^https://(?<account>[a-z0-9]{3,24})\.blob\.core\.windows\.net/(?<container>[a-z0-9-]+)/?$') {
                 $package = @{ Account = $Matches.account; Container = $Matches.container }
-                if ($version -eq '7.4') {
+                if ($version -eq '7.4' -and -not $blocked) {
                     $runtimeUpgradeAvailable = $true
                     $blocked = 'Flex PowerShell 7.4 can be upgraded with -UpgradePowerShellRuntime.'
                 }
             }
             else { $blocked = 'Could not identify the existing Flex deployment container for backup.' }
         }
+
+        $timerFromPackage = $false
+        $functionProperties = if ($reportingFunctions.Count) { $reportingFunctions[0]['properties'] }
+        if ($functionProperties) { $binding = Get-UpdateTimerBinding $functionProperties['config'] }
+        if (-not $reportingFunctions.Count) {
+            if (-not $settings['STORAGE_ACCOUNT_NAME']) { return }
+            if (-not $runtimeUpgradeAvailable) {
+                if ($registrationError) { throw $registrationError }
+                return
+            }
+            # A retired worker may fail to enumerate triggers although its last deployment is intact.
+            $path = [IO.Path]::GetTempFileName()
+            try {
+                $revision = Save-UpdateFunctionPackage -Publisher @{ Name = $name; Package = $package } -Path $path -PassThru
+                $zip = [IO.Compression.ZipFile]::OpenRead($path)
+                try { $definition = Read-UpdateFunctionDefinition -Zip $zip -Description "Active Function package for $name" }
+                finally { $zip.Dispose() }
+                $binding = Get-UpdateTimerBinding $definition
+                if (-not $binding) { throw "The active package for $name does not contain one reporting timer." }
+                $discoveryPackageRevision = $revision.Identity
+                $timerFromPackage = $true
+                $functionCount = 1
+            }
+            finally { [IO.File]::Delete($path) }
+        }
+        $principalId = if ($site['identity']) { $site['identity']['principalId'] }
+        $functionState = $site['properties']['state']
+        $timerConfiguredDisabled = $settings['AzureWebJobs.ExportAndGenerate.Disabled'] -in 'true', '1'
+        $hostStorage = $settings['AzureWebJobsStorage__accountName']
+        if (-not $hostStorage -and $settings['AzureWebJobsStorage'] -match '(?:^|;)AccountName=(?<account>[a-z0-9]{3,24})(?:;|$)') {
+            $hostStorage = $Matches.account
+        }
+        $timerTimeZone = $settings['WEBSITE_TIME_ZONE'], $settings['TZ'] | Where-Object { $_ }
+        if ($settings['STORAGE_ACCOUNT_NAME']) { $storage += $settings['STORAGE_ACCOUNT_NAME'] }
+        $mode = $settings['DASHBOARD_DELIVERY_MODE']
+        $timer = if (($functionProperties -and $functionProperties['isDisabled'] -eq $true) -or $timerConfiguredDisabled) { 'disabled' } else { 'enabled' }
+        if ($binding -and $binding['schedule'] -is [string] -and
+            ((Test-UpdateTimerCronShape $binding['schedule']) -or $binding['schedule'] -cmatch $timerReferencePattern)) {
+            $bindingSchedule = $binding['schedule']
+        }
+        $scheduleSettingNames = @($settings.Keys | Where-Object { Test-UpdateTimerCronShape $settings[$_] })
+        $effectiveSchedule = if ($bindingSchedule -cmatch $timerReferencePattern) {
+            if ($Matches.setting -cin $scheduleSettingNames) { $settings[$Matches.setting] }
+        }
+        else { $bindingSchedule }
+        if ($timerFromPackage -and (-not $effectiveSchedule -or $binding['runOnStartup'])) {
+            throw "The active package for $name must have a verifiable schedule without startup invocations."
+        }
+        $schedule = "Timer $timer, schedule unavailable from Azure, app $functionState"
+        if ($bindingSchedule) { $schedule = "Timer $timer, $bindingSchedule, app $functionState" }
+        if ($timerFromPackage) { $schedule += ' (verified active ZIP; host registration unavailable)' }
+        $scheduleEnabled = $timer -eq 'enabled' -and $functionState -eq 'Running'
     }
     else { return }
 
@@ -266,6 +298,7 @@ function Get-ReportingPublisher {
         DeliveryMode = $mode
         Storage = $storage
         Package = $package
+        DiscoveryPackageRevision = $discoveryPackageRevision
         Blocked = $blocked
     }
 }
@@ -397,6 +430,8 @@ function Read-UpdateFunctionDefinition {
     if ($entries.Count -ne 1 -or $entries[0].FullName -cne $functionDefinitionEntry) {
         throw "$Description must contain one $functionDefinitionEntry."
     }
+    $otherDefinitions = @($Zip.Entries | Where-Object { $_.FullName -match '^[^/\\]+[/\\]function\.json$' -and $_.FullName -cne $functionDefinitionEntry })
+    if ($otherDefinitions.Count) { throw "$Description contains other functions and cannot be replaced by this updater." }
     $runScripts = @($Zip.Entries | Where-Object FullName -EQ 'ExportAndGenerate/run.ps1')
     if ($runScripts.Count -ne 1 -or $runScripts[0].FullName -cne 'ExportAndGenerate/run.ps1') {
         throw "$Description must contain one ExportAndGenerate/run.ps1."
