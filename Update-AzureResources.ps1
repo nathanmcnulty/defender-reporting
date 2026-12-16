@@ -3,7 +3,7 @@
 .SYNOPSIS
     Discovers and updates existing Defender Reporting publishers.
 .PARAMETER UpgradePowerShellRuntime
-    Include eligible PowerShell 7.4 Automation and Flex runtime upgrades in the update plan.
+    Include eligible Automation (PowerShell 5.1 or 7.4) and Flex (PowerShell 7.4) runtime upgrades in the update plan.
     Enabled by default. Set -UpgradePowerShellRuntime:$false to disallow runtime changes.
 .EXAMPLE
     ./Update-AzureResources.ps1 -SubscriptionId <guid> -ResourceGroupName rg-reporting -WhatIf
@@ -43,7 +43,7 @@ if (-not $publishers.Count) { throw 'No Defender Reporting publishers were ident
 foreach ($publisher in $publishers) {
     $selection = if ($PublisherName -and $publisher.Name -notin $PublisherName) { 'Not selected' }
     elseif ($includeRuntimeUpgrades -and $publisher.RuntimeUpgradeAvailable -and $publisher.Kind -eq 'Automation') {
-        "Publish reporting runbook and switch $($publisher.RuntimeEnvironment) to $reportingAutomationRuntime"
+        "Publish reporting runbook and switch PowerShell $($publisher.Runtime) ($($publisher.RuntimeEnvironment)) to $reportingAutomationRuntime"
     }
     elseif ($includeRuntimeUpgrades -and $publisher.RuntimeUpgradeAvailable) { 'Deploy Function ZIP and switch Flex PowerShell 7.4 to 7.6' }
     elseif ($publisher.Blocked) { "Blocked. $($publisher.Blocked)" }
@@ -225,7 +225,8 @@ try {
             if ($includeRuntimeUpgrades -and $publisher.RuntimeUpgradeAvailable) {
                 $targetRuntime = Initialize-ReportingAutomationRuntime -AccountId $publisher.Id -Headers $headers
                 $currentRunbook = Get-UpdateArmResource "$base`?${automationApi}" "Recheck runtime for $($publisher.Name)"
-                if ($currentRunbook['properties']['runtimeEnvironment'] -cne $publisher.RuntimeEnvironment -or
+                if ([string]$currentRunbook['properties']['runtimeEnvironment'] -cne [string]$publisher.LinkedRuntimeEnvironment -or
+                    $currentRunbook['properties']['runbookType'] -ne $publisher.RunbookType -or
                     $currentRunbook['properties']['state'] -ne 'Published' -or $currentRunbook['properties']['draft']) {
                     throw "Runbook runtime or draft changed during preparation for $($publisher.Name)."
                 }
