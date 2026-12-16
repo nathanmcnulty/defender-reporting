@@ -105,6 +105,8 @@ function Get-ReportingPublisher {
     $timerTimeZone = $null
     $principalId = $null
     $runtimeName = $null
+    $linkedRuntimeName = $null
+    $runbookType = $null
     $runtimeUpgradeAvailable = $false
     $scheduleSettingNames = @()
     $mode = $null
@@ -119,17 +121,26 @@ function Get-ReportingPublisher {
             Where-Object { $_['name'] -eq 'Invoke-DashboardPipeline' } | Select-Object -First 1
         if (-not $runbook) { return }
         $details = Get-UpdateArmResource "$id/runbooks/Invoke-DashboardPipeline?${automationApi}" "Read runbook in $name"
-        $runtimeName = $details['properties']['runtimeEnvironment']
+        $runbookType = $details['properties']['runbookType']
+        $linkedRuntimeName = $details['properties']['runtimeEnvironment']
+        $runtimeName = $linkedRuntimeName
+        if (-not $runtimeName -and $runbookType -eq 'PowerShell') {
+            # Classic text runbooks can omit the link and use the system 5.1 environment.
+            $runtimeName = 'PowerShell-5.1'
+        }
         if ($runtimeName) {
             $escaped = [uri]::EscapeDataString($runtimeName)
             $runtime = Get-UpdateArmResource "$id/runtimeEnvironments/${escaped}?${automationApi}" "Read runtime in $name"
             $version = $runtime['properties']['runtime']['version']
         }
         $language = if ($runtimeName) { $runtime['properties']['runtime']['language'] }
-        if ($version -ne '7.6' -or $language -ne 'PowerShell') {
-            if ($version -eq '7.4' -and $language -eq 'PowerShell') {
+        if ($runbookType -notin 'PowerShell', 'PowerShell72') {
+            $blocked = 'Requires a standard text PowerShell runbook.'
+        }
+        elseif ($version -ne '7.6' -or $language -ne 'PowerShell') {
+            if ($version -in '5.1', '7.4' -and $language -eq 'PowerShell') {
                 $runtimeUpgradeAvailable = $true
-                $blocked = 'PowerShell 7.4 requires a runtime upgrade.'
+                $blocked = "PowerShell $version requires a runtime upgrade."
             }
             else { $blocked = 'Requires a PowerShell 7.6 Automation runtime with Az.Accounts.' }
         }
@@ -279,6 +290,8 @@ function Get-ReportingPublisher {
         Id = $id
         Runtime = $version
         RuntimeEnvironment = $runtimeName
+        LinkedRuntimeEnvironment = $linkedRuntimeName
+        RunbookType = $runbookType
         RuntimeUpgradeAvailable = $runtimeUpgradeAvailable
         Schedule = $schedule
         BindingSchedule = $bindingSchedule
