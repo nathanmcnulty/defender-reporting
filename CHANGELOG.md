@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+- Run the in-place Azure updater with Azure PowerShell, get tenant-specific Advanced Hunting grant commands, and back up reporting blobs before deployment.
+
 ### Compiled normalization by default
 
 #### Changed

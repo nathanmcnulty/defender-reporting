@@ -5,6 +5,9 @@
 .PARAMETER UpgradePowerShellRuntime
     Include eligible Automation (PowerShell 5.1 or 7.4) and Flex (PowerShell 7.4) runtime upgrades in the update plan.
     Enabled by default. Set -UpgradePowerShellRuntime:$false to disallow runtime changes.
+.PARAMETER SkipDataBackup
+    Skip the local copy of exports and dashboards if a verified recovery copy already exists.
+    Compute and template backups still run.
 .EXAMPLE
     ./Update-AzureResources.ps1 -SubscriptionId <guid> -ResourceGroupName rg-reporting -WhatIf
 #>
@@ -14,6 +17,7 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^[a-zA-Z0-9_.()-]{1,90}(?<!\.)$')][string]$ResourceGroupName,
     [string[]]$PublisherName,
     [switch]$UpgradePowerShellRuntime,
+    [switch]$SkipDataBackup,
     [string]$BackupDirectory = (Join-Path $PWD 'defender-reporting-backups')
 )
 
@@ -23,13 +27,29 @@ $includeRuntimeUpgrades = -not $PSBoundParameters.ContainsKey('UpgradePowerShell
 
 . (Join-Path $PSScriptRoot 'azure/PublisherOperations.ps1')
 
-Get-Command az -ErrorAction Stop | Out-Null
+if (Get-Command Get-AzContext -ErrorAction SilentlyContinue) {
+    $context = Get-AzContext
+    if ($context -and $context.Account) {
+        if ($context.Environment.Name -ne 'AzureCloud') { throw 'The updater supports the Azure public cloud.' }
+        $updateAzContext = if ($context.Subscription.Id -eq "$SubscriptionId") { $context }
+        else { Set-AzContext -Subscription $SubscriptionId -Scope Process -WhatIf:$false -ErrorAction Stop }
+    }
+}
+if (-not $updateAzContext -and -not (Get-Command az -ErrorAction SilentlyContinue)) {
+    throw "Sign in to Azure PowerShell with Connect-AzAccount -Subscription '$SubscriptionId', then rerun the update."
+}
+
 $scope = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroupName"
 $repeat = 'Rerun with -PublisherName to select the publishers you intend to update.'
-$resources = Invoke-UpdateAzureCli -Arguments @('resource','list','--resource-group',$ResourceGroupName,'--output','json') -Operation 'List resource group'
+$resources = if ($updateAzContext) {
+    Get-UpdateArmCollection "$scope/resources?api-version=2021-04-01" 'List resource group'
+}
+else {
+    Invoke-UpdateAzureCli -Arguments @('resource','list','--resource-group',$ResourceGroupName,'--output','json') -Operation 'List resource group'
+}
 $publishers = @(foreach ($resource in $resources) {
     if ($resource['id'] -notlike "$scope/providers/*") { throw 'Azure returned a resource outside the requested group.' }
-    Get-ReportingPublisher -Resource $resource -AllowLegacyFlexPackageDiscovery:$includeRuntimeUpgrades
+    Get-ReportingPublisher -Resource $resource -AllowLegacyFlexPackageDiscovery:$includeRuntimeUpgrades -DiscoverGraphIdentity
 })
 $reportingApps = @($publishers | Where-Object Package)
 foreach ($app in $reportingApps) {
@@ -71,7 +91,12 @@ $groupStores = @($resources | Where-Object { $_['type'] -eq 'Microsoft.Storage/s
     ForEach-Object { $_['name'] })
 $otherStores = @($stores | Where-Object { $_ -notin $groupStores })
 if ($otherStores.Count) {
-    $storageAccounts = Invoke-UpdateAzureCli -Arguments @('storage','account','list','--output','json') -Operation 'Verify reporting storage accounts outside the group'
+    $storageAccounts = if ($updateAzContext) {
+        Get-UpdateArmCollection "/subscriptions/$SubscriptionId/providers/Microsoft.Storage/storageAccounts?api-version=2023-05-01" 'Verify reporting storage accounts outside the group'
+    }
+    else {
+        Invoke-UpdateAzureCli -Arguments @('storage','account','list','--output','json') -Operation 'Verify reporting storage accounts outside the group'
+    }
     foreach ($account in $otherStores) {
         if ($account -notin @($storageAccounts | ForEach-Object { $_['name'] })) {
             throw "Reporting storage account '$account' is not visible in the selected subscription."
@@ -102,14 +127,29 @@ if ($usesFunction) { Write-Host 'Function deployment can restart the selected ap
 if ($includeRuntimeUpgrades -and ($selected | Where-Object { $_.Kind -eq 'Automation' -and $_.RuntimeUpgradeAvailable })) {
     Write-Host "Prepare PowerShell 7.6 and Az.Accounts $reportingAutomationAzAccountsVersion. Keep each former runtime available for rollback."
 }
+$tenantId = if ($updateAzContext) { $updateAzContext.Tenant.Id }
+else {
+    Invoke-UpdateAzureCli -Arguments @('account','show','--query','tenantId','--output','tsv') -Operation 'Read deployment tenant' -Raw
+}
+Write-UpdateGraphPermissionGuidance -Publisher $selected -TenantId $tenantId
+
 Write-Host "Create rollback files under $BackupDirectory before deploying."
+if ($SkipDataBackup) {
+    Write-Host 'Data backup skipped by request. Confirm you have a verified copy of exports and dashboards.'
+}
+else {
+    Write-Host "Copy exports and dashboards from each reporting store to the local rollback folder."
+    Write-Host 'Use -BackupDirectory to choose a private drive with enough space.'
+}
+Write-Host 'Before confirming, resolve any required Graph grants and make sure all reporting publishers will stay idle until the update finishes.'
 $updateAction = "Back up and update Defender Reporting to $localVersion"
 if ($includeRuntimeUpgrades -and ($selected | Where-Object RuntimeUpgradeAvailable)) {
     $updateAction += ', including the planned PowerShell 7.6 upgrades'
 }
 if (-not $PSCmdlet.ShouldProcess("$ResourceGroupName ($($selected.Name -join ', '))", $updateAction)) { return }
 
-$backup = Join-Path $BackupDirectory ([guid]::NewGuid().ToString('N'))
+$backupRoot = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($BackupDirectory)
+$backup = Join-Path $backupRoot ([guid]::NewGuid().ToString('N'))
 if ($IsWindows) {
     [IO.Directory]::CreateDirectory($backup) | Out-Null
 }
@@ -133,7 +173,7 @@ if ($usesFunction) {
     }
 }
 if ($usesAutomation) {
-    $token = Invoke-UpdateAzureCli -Arguments @('account','get-access-token','--resource','https://management.azure.com/','--query','accessToken','--output','tsv') -Operation 'Get ARM access token' -Raw
+    $token = [Net.NetworkCredential]::new('', (Get-UpdateToken 'https://management.azure.com/')).Password
 }
 foreach ($publisher in $selected) {
     $backupPath = Join-Path $backup "$($publisher.Kind)-$($publisher.Name)"
@@ -163,28 +203,34 @@ foreach ($publisher in $selected) {
     $previous.Add($backupEntry)
 }
 
+$backupContainers = @('templates')
+if (-not $SkipDataBackup) { $backupContainers += 'exports', 'dashboards' }
 foreach ($account in $stores) {
-    # Map blobs to local ordinal file names. Storage blob names are never local paths.
-    $folder = Join-Path $backup "templates-$account"
-    New-Item -ItemType Directory -Path $folder | Out-Null
-    $blobs = Invoke-UpdateAzureCli -Arguments @('storage','blob','list','--auth-mode','login','--account-name',$account,
-        '--container-name','templates','--num-results=*','--output','json') -Operation "List template backups for $account"
-    $index = 0
-    foreach ($blob in $blobs) {
-        $path = Join-Path $folder ('{0:D4}.blob' -f $index++)
-        $etag = $blob['properties']['etag']
-        if (-not $etag) { throw "Azure did not return an ETag for a template in $account." }
-        Save-UpdateBlob -Account $account -Container 'templates' -Name $blob['name'] -Path $path -ETag $etag
-        $previous.Add([ordered]@{ store = $account; container = 'templates'; blob = $blob['name']; path = $path
-            sha256 = (Get-FileHash -LiteralPath $path).Hash; etag = $etag; contentSettings = $blob['properties']['contentSettings']; metadata = $blob['metadata'] })
+    foreach ($container in $backupContainers) {
+        # Blob names never become local filesystem paths.
+        $folder = Join-Path $backup "$container-$account"
+        New-Item -ItemType Directory -Path $folder | Out-Null
+        $blobs = @(Get-UpdateBlobInventory -Account $account -Container $container -Operation "List backups for $account/$container")
+        if ($container -eq 'dashboards' -and ($blobs | Where-Object { $_['name'] -ceq $reportingMaintenanceLock })) {
+            throw "Another update or migration owns '$account'. Check its status before retrying."
+        }
+        Write-Host "Saving $($blobs.Count) blobs from $account/$container..."
+        $index = 0
+        foreach ($blob in $blobs) {
+            $file = '{0:D6}.blob' -f $index++
+            $path = Join-Path $folder $file
+            $etag = $blob['properties']['etag']
+            if (-not $etag) { throw "Azure did not return an ETag for a blob in $account/$container." }
+            Save-UpdateBlob -Account $account -Container $container -Name $blob['name'] -Path $path -ETag $etag
+            $previous.Add([ordered]@{ store = $account; container = $container; blob = $blob['name']; path = $path
+                sha256 = (Get-FileHash -LiteralPath $path).Hash; etag = $etag; contentSettings = $blob['properties']['contentSettings']; metadata = $blob['metadata'] })
+        }
     }
 }
 ConvertTo-Json -InputObject @($previous.ToArray()) -Depth 8 | Set-Content -LiteralPath (Join-Path $backup 'backup.json')
 
 # Fence ordinary updates and migrations on the same reporting store.
-$storageToken = Invoke-UpdateAzureCli -Arguments @('account','get-access-token','--resource','https://storage.azure.com/','--query','accessToken','--output','tsv') -Operation 'Get storage access token' -Raw
-$secureStorageToken = [Net.NetworkCredential]::new('', $storageToken).SecurePassword
-$storageToken = $null
+$secureStorageToken = Get-UpdateToken 'https://storage.azure.com/'
 $owner = [guid]::NewGuid().ToString('N')
 $lockBody = @{ id = $owner; operation = 'PublisherUpdate'; startedOnUtc = [datetime]::UtcNow.ToString('o'); publishers = $selected.Id } | ConvertTo-Json -Compress
 $attemptedLocks = [Collections.Generic.List[string]]::new()
@@ -207,13 +253,16 @@ try {
         }
     }
     foreach ($account in $stores) {
-        $current = @(Invoke-UpdateAzureCli -Arguments @('storage','blob','list','--auth-mode','login','--account-name',$account,
-            '--container-name','templates','--num-results=*','--output','json') -Operation "Recheck template backups for $account")
-        $saved = @($previous | Where-Object { $_['store'] -eq $account })
-        $etags = @{}
-        foreach ($blob in $current) { $etags[$blob['name']] = $blob['properties']['etag'] }
-        if ($current.Count -ne $saved.Count -or @($saved | Where-Object { $etags[$_['blob']] -cne $_['etag'] }).Count) {
-            throw "Templates changed since backup for '$account'."
+        foreach ($container in $backupContainers) {
+            $current = @(Get-UpdateBlobInventory -Account $account -Container $container -Operation "Recheck backups for $account/$container" |
+                Where-Object { $container -ne 'dashboards' -or $_['name'] -cne $reportingMaintenanceLock })
+            $saved = @($previous | Where-Object { $_['store'] -eq $account -and $_['container'] -eq $container })
+            # Azure treats blob names as case sensitive.
+            $etags = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+            foreach ($blob in $current) { $etags.Add($blob['name'], $blob['properties']['etag']) }
+            if ($current.Count -ne $saved.Count -or @($saved | Where-Object { $etags[$_['blob']] -cne $_['etag'] }).Count) {
+                throw "Blobs changed during backup of '$account/$container'. Keep all publishers idle and rerun the update."
+            }
         }
     }
     foreach ($publisher in $selected) {
@@ -273,8 +322,15 @@ try {
                     -not $deployment -or $deployment.TrimEnd('/') -cne $expectedDeployment) {
                     throw "Flex runtime or deployment storage changed during preparation for $($publisher.Name)."
                 }
-                Invoke-UpdateAzureCli -Arguments @('functionapp','runtime','config','set','--ids',$publisher.Id,
-                    '--runtime-version','7.6','--output','none') -Operation "Upgrade Flex runtime for $($publisher.Name)"
+                if ($updateAzContext) {
+                    $config['runtime']['version'] = '7.6'
+                    $payload = @{ properties = @{ functionAppConfig = $config } } | ConvertTo-Json -Depth 20 -Compress
+                    Invoke-UpdateAzArm -Path $appUri -Method PATCH -Payload $payload -Operation "Upgrade Flex runtime for $($publisher.Name)" | Out-Null
+                }
+                else {
+                    Invoke-UpdateAzureCli -Arguments @('functionapp','runtime','config','set','--ids',$publisher.Id,
+                        '--runtime-version','7.6','--output','none') -Operation "Upgrade Flex runtime for $($publisher.Name)"
+                }
                 $updatedApp = Get-UpdateArmResource $appUri "Verify runtime for $($publisher.Name)"
                 $updatedConfig = $updatedApp['properties']['functionAppConfig']
                 if ($updatedConfig['runtime']['name'] -ne 'powershell' -or $updatedConfig['runtime']['version'] -cne '7.6' -or
@@ -282,8 +338,13 @@ try {
                     throw "Flex runtime or deployment storage could not be verified for $($publisher.Name)."
                 }
             }
-            Invoke-UpdateAzureCli -Arguments @('functionapp','deployment','source','config-zip','--src',$candidate.Path,'--name',$publisher.Name,
-                '--resource-group',$ResourceGroupName,'--output','none') -Operation "Deploy $($publisher.Name)"
+            if ($updateAzContext) {
+                Publish-UpdateFlexPackage -Publisher $publisher -Path $candidate.Path
+            }
+            else {
+                Invoke-UpdateAzureCli -Arguments @('functionapp','deployment','source','config-zip','--src',$candidate.Path,'--name',$publisher.Name,
+                    '--resource-group',$ResourceGroupName,'--output','none') -Operation "Deploy $($publisher.Name)"
+            }
             $verified = $false
             $registrationError = $null
             for ($attempt = 0; $attempt -lt 18; $attempt++) {
@@ -321,8 +382,7 @@ try {
         }
         $updates.Add($publisher.Id)
     }
-    # The template publisher authenticates independently using Az.Accounts or Azure CLI.
-    # Use the Azure CLI identity that performed the backup, with the explicit subscription.
+    # Use the same identity that performed the backup.
     foreach ($account in $stores) {
         & $templatePublisher -StorageAccountName $account -AccessToken $secureStorageToken -Confirm:$false
         $updates.Add("$account/templates")
