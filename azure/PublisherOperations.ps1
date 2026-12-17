@@ -1,7 +1,8 @@
 #Requires -Version 7.6
 
-# Shared publisher discovery, Azure CLI and package operations.
+# Shared publisher discovery, authentication and package operations.
 
+$updateAzContext = $null
 $automationApi = 'api-version=2024-10-23'
 $scheduleApi = 'api-version=2023-11-01'
 $reportingAutomationAzAccountsVersion = '5.5.5'
@@ -58,8 +59,84 @@ function Get-UpdateArmResource {
     if ($uri.Scheme -ne 'https' -or $uri.Authority -ne 'management.azure.com' -or $uri.UserInfo) {
         throw 'Azure returned an unexpected ARM endpoint.'
     }
+    if ($updateAzContext) {
+        $method = if ($Post) { 'POST' } else { 'GET' }
+        return Invoke-UpdateAzArm -Path $uri.PathAndQuery -Method $method -Operation $Operation
+    }
     $method = if ($Post) { 'post' } else { 'get' }
     Invoke-UpdateAzureCli -Arguments @('rest', '--method', $method, '--url', $url, '--output', 'json') -Operation $Operation
+}
+
+function Invoke-UpdateAzArm {
+    param([string]$Path, [string]$Method, [string]$Operation, [string]$Payload)
+    $parameters = @{ Path = $Path; Method = $Method; DefaultProfile = $updateAzContext; ErrorAction = 'Stop'; Confirm = $false }
+    if ($Payload) { $parameters['Payload'] = $Payload }
+    # App Service uses POST to read app settings. Az otherwise suppresses this read during -WhatIf.
+    if ($Method -eq 'POST' -and $Path -match '^/subscriptions/[^/]+/resourceGroups/[^/]+/providers/Microsoft\.Web/sites/[^/]+/config/appsettings/list\?api-version=[0-9-]+$') {
+        $parameters['WhatIf'] = $false
+    }
+    try { $response = Invoke-AzRestMethod @parameters }
+    catch { throw "$Operation failed. Check Azure sign-in and access to the resource." }
+    if ([int]$response.StatusCode -notin 200, 201, 202, 204) {
+        throw "$Operation failed (HTTP $($response.StatusCode))."
+    }
+    if ($response.Content) { ConvertFrom-Json -InputObject $response.Content -AsHashtable -DateKind String -NoEnumerate }
+}
+
+function Get-UpdateToken {
+    param([string]$ResourceUrl)
+    if ($updateAzContext) {
+        return (Get-AzAccessToken -ResourceUrl $ResourceUrl -AsSecureString -DefaultProfile $updateAzContext -ErrorAction Stop).Token
+    }
+    $plainText = Invoke-UpdateAzureCli -Arguments @('account','get-access-token','--resource',$ResourceUrl,
+        '--query','accessToken','--output','tsv') -Operation 'Get Azure access token' -Raw
+    [Net.NetworkCredential]::new('', $plainText).SecurePassword
+}
+
+function Get-UpdateBlobInventory {
+    param([string]$Account, [string]$Container, [string]$Operation)
+    if (-not $updateAzContext) {
+        foreach ($blob in (Invoke-UpdateAzureCli -Arguments @('storage','blob','list','--auth-mode','login','--account-name',$Account,
+            '--container-name',$Container,'--num-results=*','--output','json') -Operation $Operation)) { $blob }
+        return
+    }
+    $accessToken = Get-UpdateToken 'https://storage.azure.com/'
+    $url = "https://$Account.blob.core.windows.net/${Container}?restype=container&comp=list&include=metadata"
+    $nextMarker = ''
+    do {
+        $response = Invoke-WebRequest -Uri "$url&marker=$([uri]::EscapeDataString($nextMarker))" -Authentication Bearer -Token $accessToken `
+            -Headers @{ 'x-ms-version' = '2021-12-02'; 'x-ms-date' = [datetime]::UtcNow.ToString('R') } -MaximumRedirection 0 -ConnectionTimeoutSeconds 15 -OperationTimeoutSeconds 120 -SkipHttpErrorCheck
+        if ($response.StatusCode -eq 403) {
+            throw "$Operation was denied. Check storage network access and your Storage Blob Data Reader or Contributor role on $Account/$Container."
+        }
+        if ($response.StatusCode -ne 200) { throw "$Operation failed (HTTP $($response.StatusCode))." }
+        try { [xml]$inventory = ([string]$response.Content).TrimStart([char]0xFEFF) }
+        catch { throw "$Operation returned an unreadable blob inventory." }
+        if ($inventory.DocumentElement.Name -ne 'EnumerationResults') { throw "$Operation returned an invalid blob inventory." }
+        foreach ($blob in $inventory.SelectNodes('/EnumerationResults/Blobs/Blob')) {
+            $nameNode = $blob.SelectSingleNode('Name')
+            $name = if ($nameNode.GetAttribute('Encoded') -eq 'true') { [uri]::UnescapeDataString($nameNode.InnerText) } else { $nameNode.InnerText }
+            $contentSettings = @{}
+            $metadata = @{}
+            foreach ($header in 'Content-Type','Content-Encoding','Content-Language','Content-MD5','Content-Disposition','Cache-Control') {
+                $node = $blob.SelectSingleNode("Properties/$header")
+                if ($node -and $node.InnerText) {
+                    $key = [char]::ToLowerInvariant($header[0]) + ($header.Substring(1) -replace '-')
+                    $contentSettings[$key] = $node.InnerText
+                }
+            }
+            foreach ($entry in $blob.SelectNodes('Metadata/*')) { $metadata[$entry.Name] = $entry.InnerText }
+            $etagNode = $blob.SelectSingleNode('Properties/Etag')
+            if (-not $etagNode -or -not $etagNode.InnerText) { throw "$Operation returned a blob without an ETag." }
+            $etag = $etagNode.InnerText.Trim('"')
+            @{
+                name = $name
+                properties = @{ etag = '"' + $etag + '"'; contentSettings = $contentSettings }
+                metadata = $metadata
+            }
+        }
+        $nextMarker = [string]$inventory.SelectSingleNode('/EnumerationResults/NextMarker').InnerText
+    } while ($nextMarker)
 }
 
 function Get-UpdateArmCollection {
@@ -89,7 +166,7 @@ function Get-UpdateTimerBinding {
 }
 
 function Get-ReportingPublisher {
-    param([System.Collections.IDictionary]$Resource, [switch]$AllowLegacyFlexPackageDiscovery)
+    param([System.Collections.IDictionary]$Resource, [switch]$AllowLegacyFlexPackageDiscovery, [switch]$DiscoverGraphIdentity)
     $id = $Resource['id']
     $name = $Resource['name']
     $version = $null
@@ -181,6 +258,10 @@ function Get-ReportingPublisher {
             if ($deliveryOverride) { "$scheduleName ($state, $deliveryOverride)" }
             else { "$scheduleName ($state)" }
         }
+        if ($DiscoverGraphIdentity) {
+            $account = Get-UpdateArmResource "${id}?${automationApi}" "Read managed identity in $name"
+            if ($account['identity']) { $principalId = $account['identity']['principalId'] }
+        }
         $schedule = if ($scheduleNames) { $scheduleNames -join ', ' } else { 'No linked schedule' }
     }
     elseif ($Resource['type'] -eq 'Microsoft.Web/sites' -and $Resource['kind'] -match '\bfunctionapp\b') {
@@ -249,6 +330,18 @@ function Get-ReportingPublisher {
             finally { [IO.File]::Delete($path) }
         }
         $principalId = if ($site['identity']) { $site['identity']['principalId'] }
+        if ($DiscoverGraphIdentity) {
+            $clientId = @($settings['AZURE_CLIENT_ID'], $settings['AzureWebJobsStorage__clientId']) |
+                Where-Object { $_ } | Select-Object -First 1
+            if ($clientId) {
+                $principalId = $null
+                if ($site['identity'] -and $site['identity']['userAssignedIdentities']) {
+                    $identity = $site['identity']['userAssignedIdentities'].Values |
+                        Where-Object { $_['clientId'] -eq $clientId } | Select-Object -First 1
+                    if ($identity) { $principalId = $identity['principalId'] }
+                }
+            }
+        }
         $functionState = $site['properties']['state']
         $timerConfiguredDisabled = $settings['AzureWebJobs.ExportAndGenerate.Disabled'] -in 'true', '1'
         $hostStorage = $settings['AzureWebJobsStorage__accountName']
@@ -371,10 +464,44 @@ function Initialize-ReportingAutomationRuntime {
 
 function Save-UpdateBlob {
     param([string]$Account, [string]$Container, [string]$Name, [string]$Path, [string]$ETag)
-    $arguments = @('storage','blob','download','--auth-mode','login','--account-name',$Account,'--container-name',$Container,
-        '--name',$Name,'--file',$Path,'--no-progress','--output','none')
-    if ($ETag) { $arguments += @('--if-match', $ETag) }
-    Invoke-UpdateAzureCli -Arguments $arguments -Operation "Back up $Account/$Container/$Name"
+    if ($updateAzContext) {
+        if (($Name -split '/') -match '^\.{1,2}$' -or $Name.Contains([char]92)) {
+            throw "Back up $Account/$Container failed because a blob name could not be addressed safely."
+        }
+        $token = Get-UpdateToken 'https://storage.azure.com/'
+        $encodedName = ((($Name -split '/') | ForEach-Object { [uri]::EscapeDataString($_) }) -join '/')
+        # Preserve stored bytes even when a blob declares Content-Encoding: gzip.
+        $handler = [Net.Http.HttpClientHandler]::new()
+        $handler.AllowAutoRedirect = $false
+        $client = [Net.Http.HttpClient]::new($handler)
+        $request = [Net.Http.HttpRequestMessage]::new([Net.Http.HttpMethod]::Get, "https://$Account.blob.core.windows.net/$Container/$encodedName")
+        $deadline = [Threading.CancellationTokenSource]::new([timespan]::FromMinutes(15))
+        try {
+            $request.Headers.Authorization = [Net.Http.Headers.AuthenticationHeaderValue]::new('Bearer', [Net.NetworkCredential]::new('', $token).Password)
+            $request.Headers.Add('x-ms-version', '2020-10-02')
+            $request.Headers.Add('x-ms-date', [datetime]::UtcNow.ToString('R'))
+            if ($ETag) { $request.Headers.Add('If-Match', $ETag) }
+            $response = $client.Send($request, [Net.Http.HttpCompletionOption]::ResponseHeadersRead, $deadline.Token)
+            try {
+                if ([int]$response.StatusCode -ne 200) { throw "Back up $Account/$Container/$Name failed (HTTP $([int]$response.StatusCode))." }
+                $stream = [IO.File]::Open($Path, [IO.FileMode]::Create)
+                try { $response.Content.CopyToAsync($stream, $deadline.Token).GetAwaiter().GetResult() | Out-Null }
+                finally { $stream.Dispose() }
+            }
+            finally { $response.Dispose() }
+        }
+        finally {
+            $deadline.Dispose()
+            $request.Dispose()
+            $client.Dispose()
+        }
+    }
+    else {
+        $arguments = @('storage','blob','download','--auth-mode','login','--account-name',$Account,'--container-name',$Container,
+            '--name',$Name,'--file',$Path,'--no-progress','--output','none')
+        if ($ETag) { $arguments += @('--if-match', $ETag) }
+        Invoke-UpdateAzureCli -Arguments $arguments -Operation "Back up $Account/$Container/$Name"
+    }
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
         throw "Azure did not return $Account/$Container/$Name."
     }
@@ -384,8 +511,7 @@ function Get-UpdateFunctionRevision {
     param($Publisher)
     $account = $Publisher.Package.Account
     $container = $Publisher.Package.Container
-    $entries = @(Invoke-UpdateAzureCli -Arguments @('storage','blob','list','--auth-mode','login','--account-name',$account,
-        '--container-name',$container,'--num-results=*','--output','json') -Operation "List deployment blobs for $($Publisher.Name)")
+    $entries = @(Get-UpdateBlobInventory -Account $account -Container $container -Operation "List deployment blobs for $($Publisher.Name)")
     $pointers = @($entries | Where-Object { $_['name'] -cmatch '^kudu-state(?:-[0-9a-f]{64})?\.json$' })
     if ($pointers.Count -gt 1) { throw "Multiple deployment state blobs found for $($Publisher.Name). Use a dedicated deployment container." }
 
@@ -549,10 +675,119 @@ function Get-UpdateFunctionPackageFileHash {
     return ,$hashes
 }
 
+function Set-UpdateAzFlexRuntime {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'The caller confirms deployment and holds maintenance ownership.')]
+    param($Publisher, [System.Collections.IDictionary]$Config)
+    # This Web Apps Update version supports functionAppConfig on the PATCH resource.
+    $Config['runtime']['version'] = '7.6'
+    $payload = @{ properties = @{ functionAppConfig = $Config } } | ConvertTo-Json -Depth 20 -Compress
+    Invoke-UpdateAzArm -Path "$($Publisher.Id)?api-version=2026-03-15" -Method PATCH -Payload $payload -Operation "Upgrade Flex runtime for $($Publisher.Name)" | Out-Null
+}
+
+function Publish-UpdateFlexPackage {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'The caller confirms deployment and holds maintenance ownership.')]
+    param($Publisher, [string]$Path)
+    $site = Get-UpdateArmResource "$($Publisher.Id)?${webApi}" "Read deployment endpoint for $($Publisher.Name)"
+    $hosts = @($site['properties']['hostNameSslStates'] | Where-Object { $_['hostType'] -eq 'Repository' })
+    if ($hosts.Count -ne 1 -or $hosts[0]['name'] -notmatch '\A[a-z0-9-]+\.scm\.(?:[a-z0-9-]+\.)*azurewebsites\.net\z') {
+        throw "Could not verify the SCM endpoint for $($Publisher.Name)."
+    }
+    $endpoint = "https://$($hosts[0]['name'])"
+    $token = Get-UpdateToken 'https://appservice.azure.com'
+    $response = Invoke-WebRequest -Uri "$endpoint/api/publish?RemoteBuild=false&Deployer=defender_reporting" -Method Post `
+        -Authentication Bearer -Token $token -ContentType 'application/zip' -InFile $Path -Headers @{ 'Cache-Control' = 'no-cache' } `
+        -MaximumRedirection 0 -ConnectionTimeoutSeconds 30 -OperationTimeoutSeconds 300 -SkipHttpErrorCheck
+    if ($response.StatusCode -eq 200) { return }
+    if ($response.StatusCode -ne 202) { throw "OneDeploy failed for $($Publisher.Name) (HTTP $($response.StatusCode))." }
+    $id = [guid]::Empty
+    if (-not [guid]::TryParse(([string]$response.Content).Trim().Trim('"'), [ref]$id)) {
+        throw "OneDeploy accepted the package for $($Publisher.Name), but its deployment ID could not be read. Inspect Azure before retrying."
+    }
+    for ($attempt = 0; $attempt -lt 60; $attempt++) {
+        $status = Invoke-WebRequest -Uri "$endpoint/api/deployments/$id" -Authentication Bearer -Token $token `
+            -MaximumRedirection 0 -ConnectionTimeoutSeconds 10 -OperationTimeoutSeconds 15 -SkipHttpErrorCheck
+        if ($status.StatusCode -eq 200) {
+            $deployment = $status.Content | ConvertFrom-Json -AsHashtable
+            if ($deployment['status'] -eq 3) { throw "OneDeploy reported a failed deployment for $($Publisher.Name)." }
+            if ($deployment['status'] -eq 4 -and $deployment['complete'] -eq $true) { return }
+        }
+        elseif ($status.StatusCode -notin 404, 408, 429, 500, 502, 503, 504) {
+            throw "OneDeploy status unavailable for $($Publisher.Name) (HTTP $($status.StatusCode))."
+        }
+        Start-Sleep -Seconds 5
+    }
+    throw "OneDeploy did not reach a verified terminal state for $($Publisher.Name). Inspect Azure before retrying."
+}
+
 function Get-UpdateRunbookContent {
     param([string]$Id, [string]$AccessToken)
     $uri = "https://management.azure.com$Id/runbooks/Invoke-DashboardPipeline/content?${scheduleApi}"
     $result = Invoke-WebRequest -Uri $uri -MaximumRedirection 0 -Headers @{ Authorization = "Bearer $AccessToken" }
     if ($result.Content -is [byte[]]) { return [Text.Encoding]::UTF8.GetString($result.Content) }
     return [string]$result.Content
+}
+
+function Write-UpdateGraphPermissionGuidance {
+    param([object[]]$Publisher, [string]$TenantId)
+
+    $tenantGuid = [guid]::Empty
+    if (-not [guid]::TryParse($TenantId, [ref]$tenantGuid) -or $tenantGuid -eq [guid]::Empty) {
+        Write-Warning 'Could not identify the deployment tenant. An Entra administrator must verify ThreatHunting.Read.All before you continue.'
+        return
+    }
+
+    $principalIds = @(foreach ($item in $Publisher) {
+        $principalGuid = [guid]::Empty
+        if ([guid]::TryParse($item.PrincipalId, [ref]$principalGuid) -and $principalGuid -ne [guid]::Empty) {
+            Write-Host "Advanced Hunting identity for $($item.Name): $principalGuid"
+            $principalGuid.ToString()
+        }
+        else {
+            Write-Warning "Could not identify the Advanced Hunting identity for $($item.Name). Ask your Entra administrator to verify its managed identity and Graph permission before updating."
+        }
+    })
+    if (-not $principalIds.Count) { return }
+    $idArray = ($principalIds | Sort-Object -Unique | ForEach-Object { "    '$_'" }) -join "`n"
+
+    Write-Host @'
+Microsoft Graph permission for Advanced Hunting
+If these publishers collect Advanced Hunting data, have a Privileged Role Administrator
+copy and run the block below in PowerShell before confirming the upgrade. The block checks
+the role and grants it only where missing. If a publisher intentionally skips hunting,
+leave its managed identity out of the list. The updater displays this block on every preview.
+
+----- Copy from here -----
+'@
+    Write-Host @'
+if (-not (Get-Module -ListAvailable Microsoft.Graph.Authentication)) {
+    Install-Module Microsoft.Graph.Authentication -Scope CurrentUser -ErrorAction Stop
+}
+'@
+    Write-Host "Connect-MgGraph -TenantId '$tenantGuid' -Scopes 'Application.Read.All','AppRoleAssignment.ReadWrite.All' -ContextScope Process -ErrorAction Stop"
+    Write-Host "`$principalIds = @(`n$idArray`n)"
+    Write-Host @'
+$uri = 'https://graph.microsoft.com/v1.0'
+$graphUri = "$uri/servicePrincipals(appId='00000003-0000-0000-c000-000000000000')?`$select=id,appRoles"
+$graph = Invoke-MgGraphRequest -Method GET -Uri $graphUri -ErrorAction Stop
+$role = $graph.appRoles | Where-Object {
+    $_.value -eq 'ThreatHunting.Read.All' -and $_.isEnabled -and $_.allowedMemberTypes -contains 'Application'
+}
+if (-not $role) { throw 'Microsoft Graph ThreatHunting.Read.All application role was not found.' }
+foreach ($principalId in $principalIds) {
+    $next = "$uri/servicePrincipals/$principalId/appRoleAssignments"
+    $assigned = $false
+    while ($next -and -not $assigned) {
+        $page = Invoke-MgGraphRequest -Method GET -Uri $next -ErrorAction Stop
+        $assigned = [bool]($page.value | Where-Object { $_.resourceId -eq $graph.id -and $_.appRoleId -eq $role.id })
+        $next = $page['@odata.nextLink']
+    }
+    if (-not $assigned) {
+        $body = @{ principalId = $principalId; resourceId = $graph.id; appRoleId = $role.id } | ConvertTo-Json -Compress
+        Invoke-MgGraphRequest -Method POST -Uri "$uri/servicePrincipals/$($graph.id)/appRoleAssignedTo" `
+            -ContentType 'application/json' -Body $body -ErrorAction Stop | Out-Null
+    }
+    Write-Host "ThreatHunting.Read.All is assigned to $principalId."
+}
+----- End of block -----
+'@
 }

@@ -13,6 +13,11 @@ $fixtureSecondSite = "$base/Microsoft.Web/sites/report-app-second"
 $fixtureLegacy = "$base/Microsoft.Web/sites/report-legacy"
 $fixturePlan = "$base/Microsoft.Web/serverfarms/report-plan"
 $fixtureLegacyPlan = "$base/Microsoft.Web/serverfarms/legacy-plan"
+$fixtureTenant = '7db9cb29-276c-4e53-bb95-43c08bfc0e19'
+$fixtureAutomationPrincipal = 'd758b99b-72c7-473e-a305-0dd08b137a42'
+$fixtureFunctionPrincipal = '38be2940-e4ca-4de1-a195-3c66f446ee4d'
+$fixtureUserPrincipal = 'a7ab8346-451b-443b-96a6-1f1eceddd3fc'
+$fixtureUserClient = '255a211e-aeea-4dbf-9828-b3ac9ded35af'
 $fixtureLinkid = '47c9b380-3e66-4ef8-8134-3eef8045c253'
 $backup = Join-Path ([IO.Path]::GetTempPath()) ('update-mock-' + [guid]::NewGuid().ToString('N'))
 $mock = @{
@@ -58,6 +63,7 @@ function az {
         )
         if ($mock.IncludeLegacy) { $data += @{ id = $fixtureLegacy; name = 'report-legacy'; type = 'Microsoft.Web/sites'; kind = 'functionapp' } }
     }
+    elseif ($arguments[0..1] -join ' ' -eq 'account show') { return $fixtureTenant }
     elseif ($arguments[0..2] -join ' ' -eq 'account get-access-token --resource') {
         return 'mock-token'
     }
@@ -74,6 +80,9 @@ function az {
         if ($container -eq 'templates') {
             $templateTag = if ($mock.TemplateDrift -and $mock.MaintenanceOwner) { '"fixture-template-edited"' } else { '"fixture-template"' }
             $data = @(@{ name = 'dashboard.html'; properties = @{ etag = $templateTag; contentSettings = @{ contentType = 'text/html' } }; metadata = @{} })
+        }
+        elseif ($container -in 'exports','dashboards') {
+            $data = @(@{ name = "$container/example"; properties = @{ etag = '"data"'; contentSettings = @{ contentEncoding = 'gzip' } }; metadata = @{ fixture = $container } })
         }
         else { $data = @(@{ name = 'released-package.zip'; properties = @{ etag = '"fixture-package"' } }) }
     }
@@ -119,7 +128,7 @@ function az {
     elseif ($arguments[0] -eq 'rest') {
         $url = [uri]$arguments[$arguments.IndexOf('--url') + 1]
         $data = switch -Exact ($url.AbsolutePath) {
-            $fixtureAutomation { @{ location = 'centralus' } }
+            $fixtureAutomation { @{ location = 'centralus'; identity = @{ principalId = $fixtureAutomationPrincipal } } }
             "$fixtureAutomation/runbooks" { @{ value = @(@{ name = 'Invoke-DashboardPipeline' }) } }
             "$fixtureAutomation/runbooks/Invoke-DashboardPipeline" { @{ properties = @{ state = 'Published'; runbookType = $mock.RunbookType; runtimeEnvironment = $mock.Environment } } }
             "$fixtureAutomation/runtimeEnvironments/pwsh-release" { @{ properties = @{ runtime = @{ language = 'PowerShell'; version = $mock.RuntimeVersion } } } }
@@ -145,7 +154,9 @@ function az {
                 config = @{ bindings = @(@{ type = 'timerTrigger'; schedule = $mock.SecondSchedule }) }
             } }) } }
             "$fixtureLegacy/functions" { @{ value = @(@{ name = 'report-legacy/ExportAndGenerate' }) } }
-            $fixtureSite { @{ kind = 'functionapp,linux'; properties = @{ state = 'Running'; serverFarmId = $fixturePlan; functionAppConfig = @{
+            $fixtureSite { @{ kind = 'functionapp,linux'; identity = @{ principalId = $fixtureFunctionPrincipal
+                userAssignedIdentities = @{ fixture = @{ clientId = $fixtureUserClient; principalId = $fixtureUserPrincipal } }
+            }; properties = @{ state = 'Running'; serverFarmId = $fixturePlan; hostNameSslStates = @(@{ hostType = 'Repository'; name = 'report-app.scm.azurewebsites.net' }); functionAppConfig = @{
                 runtime = @{ name = 'powershell'; version = $mock.FlexRuntimeVersion }
                 deployment = @{ storage = @{ value = 'https://reportstore.blob.core.windows.net/app-package' } }
             } } } }
@@ -154,7 +165,7 @@ function az {
                 deployment = @{ storage = @{ value = if ($mock.DuplicateDeploymentContainer) { 'https://reportstore.blob.core.windows.net/app-package' } else { 'https://reportstore.blob.core.windows.net/second-app-package' } } }
             } } } }
             $fixtureLegacy { @{ kind = 'functionapp'; properties = @{ state = 'Running'; serverFarmId = $fixtureLegacyPlan } } }
-            "$fixtureSite/config/appsettings/list" { @{ properties = @{ STORAGE_ACCOUNT_NAME = 'reportstore'; DASHBOARD_DELIVERY_MODE = 'Dual'; 'AzureWebJobs.ExportAndGenerate.Disabled' = 'true'; ClientSecret = $mock.PrivateSetting } } }
+            "$fixtureSite/config/appsettings/list" { @{ properties = @{ STORAGE_ACCOUNT_NAME = 'reportstore'; DASHBOARD_DELIVERY_MODE = 'Dual'; AZURE_CLIENT_ID = $fixtureUserClient; 'AzureWebJobs.ExportAndGenerate.Disabled' = 'true'; ClientSecret = $mock.PrivateSetting } } }
             "$fixtureSecondSite/config/appsettings/list" { @{ properties = @{ STORAGE_ACCOUNT_NAME = 'reportstore'; REPORT_TIMER = $mock.ResolvedSecondSchedule } } }
             "$fixtureLegacy/config/appsettings/list" { @{ properties = @{ STORAGE_ACCOUNT_NAME = 'legacyreportstore' } } }
             $fixturePlan { @{ sku = @{ name = 'FC1' } } }
@@ -263,10 +274,138 @@ Set-Alias -Name Invoke-RestMethod -Value Invoke-MockRestMethod -Scope Script
 
 try {
     $fixturePlanText = (& $updater -SubscriptionId $fixtureSubscription -ResourceGroupName reporting -BackupDirectory $backup -WhatIf *>&1) -join "`n"
-    foreach ($expected in 'report-auto', 'report-app', 'daily (enabled)', 'Timer disabled', $mock.FirstSchedule, $mock.SecondSchedule, 'reportstore') {
+    foreach ($expected in 'report-auto', 'report-app', 'daily (enabled)', 'Timer disabled', $mock.FirstSchedule, $mock.SecondSchedule, 'reportstore', $fixtureTenant, $fixtureAutomationPrincipal, $fixtureUserPrincipal, 'Invoke-MgGraphRequest -Method POST') {
         if (-not $fixturePlanText.Contains($expected)) { throw "Plan is missing $expected. $fixturePlanText" }
     }
-    if ($fixturePlanText.Contains($mock.PrivateSetting) -or $fixturePlanText.Contains($mock.ResolvedSecondSchedule) -or (Test-Path -LiteralPath $backup)) { throw 'WhatIf wrote files or logged secret settings.' }
+    if ($fixturePlanText.Contains($fixtureFunctionPrincipal) -or $fixturePlanText.Contains($mock.PrivateSetting) -or $fixturePlanText.Contains($mock.ResolvedSecondSchedule) -or (Test-Path -LiteralPath $backup)) { throw 'WhatIf wrote files or logged secret settings.' }
+
+    & {
+        function Get-MockGraphModule {
+            param([switch]$ListAvailable, $Name)
+            if (-not $ListAvailable -or $Name -ne 'Microsoft.Graph.Authentication') { throw 'Incorrect Graph module discovery.' }
+            @{ Name = $Name }
+        }
+        Set-Alias Get-Module Get-MockGraphModule -Scope Local
+        function Connect-MgGraph {
+            param($TenantId, $Scopes, $ContextScope)
+            if ($TenantId -ne $fixtureTenant -or $ContextScope -ne 'Process' -or
+                'AppRoleAssignment.ReadWrite.All' -notin $Scopes) { throw 'Incorrect Graph connection instructions.' }
+        }
+        $granted = [Collections.Generic.List[string]]::new()
+        function Invoke-MgGraphRequest {
+            param($Method, $Uri, $ContentType, $Body)
+            if ($Uri -like '*servicePrincipals(appId=*') {
+                if ($Method -ne 'GET' -or $Uri -notlike '*$select=id,appRoles') { throw 'Incorrect Graph role lookup.' }
+                return @{ id = 'graph'; appRoles = @(@{
+                    id = 'role'; value = 'ThreatHunting.Read.All'; isEnabled = $true; allowedMemberTypes = @('Application')
+                }) }
+            }
+            if ($Method -eq 'POST' -and $Uri -like '*/servicePrincipals/graph/appRoleAssignedTo') {
+                $assignment = ConvertFrom-Json -InputObject $Body -AsHashtable
+                if ($ContentType -ne 'application/json' -or $assignment['appRoleId'] -ne 'role' -or $assignment['resourceId'] -ne 'graph') {
+                    throw 'Invalid Graph role assignment.'
+                }
+                $granted.Add($assignment['principalId'])
+                return
+            }
+            if ($Uri -like "*/$fixtureAutomationPrincipal/appRoleAssignments") {
+                return @{ value = @(); '@odata.nextLink' = 'https://graph.microsoft.com/v1.0/next' }
+            }
+            if ($Uri -like '*/next') { return @{ value = @(@{ resourceId = 'graph'; appRoleId = 'role' }) } }
+            if ($Uri -like "*/$fixtureUserPrincipal/appRoleAssignments") { return @{ value = @() } }
+            throw 'Unexpected Graph call.'
+        }
+        $graphCode = ($fixturePlanText -split '----- Copy from here -----', 2)[1] -split '----- End of block -----', 2
+        & ([scriptblock]::Create($graphCode[0])) 6>$null
+        if ($granted.Count -ne 1 -or $granted[0] -ne $fixtureUserPrincipal) { throw 'Copyable Graph grant did not skip the existing role.' }
+    }
+
+    & {
+        $azContext = [pscustomobject]@{
+            Account = 'fixture'; Environment = @{ Name = 'AzureCloud' }; Tenant = @{ Id = $fixtureTenant }; Subscription = @{ Id = $fixtureSubscription }
+        }
+        function Get-AzContext { $azContext }
+        function Select-MockAzContext { throw 'Updater should reuse the already selected subscription.' }
+        Set-Alias Set-AzContext Select-MockAzContext -Scope Local
+        function Get-AzAccessToken {
+            param($ResourceUrl, $DefaultProfile, [switch]$AsSecureString)
+            if (-not $AsSecureString -or $DefaultProfile -ne $azContext -or $ResourceUrl -notin 'https://storage.azure.com/', 'https://appservice.azure.com') {
+                throw 'Incorrect Az token context.'
+            }
+            @{ Token = [Net.NetworkCredential]::new('', 'mock-token').SecurePassword }
+        }
+        $runtimePatch = @{}
+        function Invoke-AzRestMethod {
+            [CmdletBinding(SupportsShouldProcess)]
+            param($Path, $Method, $DefaultProfile, $Payload)
+            if ($DefaultProfile -ne $azContext) { throw 'Incorrect ARM profile.' }
+            if ($Method -eq 'POST' -and (-not $PSBoundParameters.ContainsKey('WhatIf') -or $Path -notlike '*/config/appsettings/list?*' -or
+                -not $PSCmdlet.ShouldProcess($Path, $Method))) {
+                throw 'App settings discovery did not permit the read-only POST during WhatIf.'
+            }
+            if ($Method -eq 'PATCH') {
+                if ($Path -ne "$fixtureSite`?api-version=2026-03-15") { throw 'Incorrect Flex runtime PATCH endpoint.' }
+                $runtimePatch['body'] = ConvertFrom-Json -InputObject $Payload -AsHashtable
+                return @{ StatusCode = 202; Content = '' }
+            }
+            if ($Path -like '*/resourceGroups/reporting/resources?*') {
+                $content = @{ value = @(az resource list --subscription $fixtureSubscription | ConvertFrom-Json -AsHashtable) } | ConvertTo-Json -Depth 10
+            }
+            else {
+                $content = az rest --method $Method --url "https://management.azure.com$Path" --subscription $fixtureSubscription
+            }
+            @{ StatusCode = 200; Content = $content }
+        }
+        $plan = (& $updater -SubscriptionId $fixtureSubscription -ResourceGroupName reporting -BackupDirectory $backup -WhatIf *>&1) -join "`n"
+        if ($plan -notlike "*$fixtureAutomationPrincipal*" -or $plan -notlike "*$fixtureUserPrincipal*" -or (Test-Path -LiteralPath $backup)) {
+            throw 'Azure PowerShell WhatIf did not discover identities without writing files.'
+        }
+
+        . (Join-Path $PSScriptRoot '../azure/PublisherOperations.ps1')
+        $updateAzContext = $azContext
+        if (-not $updateAzContext.Account) { throw 'Native transport fixture lacks an Azure account.' }
+        function Invoke-TransportMockWebRequest {
+            param($Uri, $Headers, $MaximumRedirection, $Method, $Authentication, $Token, $ConnectionTimeoutSeconds,
+                $OperationTimeoutSeconds, [switch]$SkipHttpErrorCheck, $ContentType, $InFile)
+            if ($Authentication -ne 'Bearer' -or -not $Token -or $MaximumRedirection -ne 0 -or
+                -not $SkipHttpErrorCheck -or $ConnectionTimeoutSeconds -le 0 -or $OperationTimeoutSeconds -le 0) {
+                throw 'Unsafe Azure transport call.'
+            }
+            if ($Uri -like '*comp=list*') {
+                if (-not $Headers['x-ms-version']) { throw 'Storage API version is missing.' }
+                $nextMarker = if ($Uri -like '*marker=') { 'page two' } else { '' }
+                $blobName = if ($nextMarker) { 'folder%2Fgzip%2Btest' } else { 'root.html' }
+                if (-not $nextMarker -and $Uri -notlike '*marker=page%20two') { throw 'Blob continuation was not escaped.' }
+                return @{ StatusCode = 200; Content = [string][char]0xFEFF + @"
+<?xml version="1.0" encoding="utf-8"?><EnumerationResults><Blobs><Blob><Name Encoded="true">$blobName</Name><Properties><Etag>0x123</Etag><Content-Encoding>gzip</Content-Encoding></Properties><Metadata><example>value</example></Metadata></Blob></Blobs><NextMarker>$nextMarker</NextMarker></EnumerationResults>
+"@ }
+            }
+            if ($Uri -like 'https://report-app.scm.azurewebsites.net/api/publish*' -and
+                $Method -eq 'Post' -and $ContentType -eq 'application/zip' -and $InFile -eq 'test.zip') {
+                return @{ StatusCode = 202; Content = $fixtureLinkid }
+            }
+            if ($Uri -eq "https://report-app.scm.azurewebsites.net/api/deployments/$fixtureLinkid") {
+                return @{ StatusCode = 200; Content = '{"status":4,"complete":true}' }
+            }
+            throw "Unexpected Azure PowerShell transport request $Uri."
+        }
+        Set-Alias Invoke-WebRequest Invoke-TransportMockWebRequest -Scope Local
+        $inventory = @(Get-UpdateBlobInventory -Account reportstore -Container dashboards -Operation 'List backup fixtures')
+        if ($inventory.Count -ne 2 -or $inventory[0]['name'] -cne 'folder/gzip+test' -or
+            $inventory[0]['properties']['etag'] -cne '"0x123"' -or $inventory[0]['properties']['contentSettings']['contentEncoding'] -cne 'gzip' -or
+            $inventory[0]['metadata']['example'] -ne 'value') {
+            throw 'Native backup inventory did not preserve pagination, blob names, ETags and properties.'
+        }
+        Set-UpdateAzFlexRuntime -Publisher @{ Name = 'report-app'; Id = $fixtureSite } -Config @{
+            runtime = @{ name = 'powershell'; version = '7.4' }
+            deployment = @{ storage = @{ value = 'https://reportstore.blob.core.windows.net/app-package' } }
+        }
+        $config = $runtimePatch['body']['properties']['functionAppConfig']
+        if ($config['runtime']['version'] -cne '7.6' -or $config['deployment']['storage']['value'] -cne 'https://reportstore.blob.core.windows.net/app-package') {
+            throw 'Azure PowerShell changed the wrong Flex settings.'
+        }
+        Publish-UpdateFlexPackage -Publisher @{ Name = 'report-app'; Id = $fixtureSite } -Path 'test.zip'
+    }
 
     $errorText = try {
         & $updater -SubscriptionId $fixtureSubscription -ResourceGroupName reporting -PublisherName report-app -BackupDirectory $backup -WhatIf 6>$null
@@ -332,7 +471,7 @@ if ($PSCmdlet.ShouldProcess($StorageAccountName, 'Mock upload')) {
     $mock.MaintenanceOwner = $null
     $mock.TemplateDrift = $true
     $failure = try { & (Join-Path $fixture 'Update-AzureResources.ps1') @scopeArguments 6>$null; '' } catch { $_.Exception.Message }
-    if ($failure -notlike '*Templates changed since backup*' -or $mock.MutationCount -or
+    if ($failure -notlike '*Blobs changed during backup*reportstore/templates*' -or $mock.MutationCount -or
         $mock.MaintenanceOwner -or $mock.LockReleases -ne 1) {
         throw "Updater did not guard concurrently modified templates. $failure"
     }
@@ -404,6 +543,15 @@ if ($PSCmdlet.ShouldProcess($StorageAccountName, 'Mock upload')) {
     $runbookBackup = Get-Content (Join-Path $result.BackupPath 'backup.json') -Raw | ConvertFrom-Json -AsHashtable | Where-Object { $_['id'] -eq $fixtureAutomation }
     $functionBackup = Get-Content (Join-Path $result.BackupPath 'backup.json') -Raw | ConvertFrom-Json -AsHashtable | Where-Object { $_['id'] -eq $fixtureSite }
     if ($runbookBackup.runtimeEnvironment -cne 'PowerShell-5.1' -or $runbookBackup.runtime -cne '5.1' -or $functionBackup.runtime -cne '7.4') { throw 'Rollback did not retain the original runtimes.' }
+    $dataBackups = @(Get-Content (Join-Path $result.BackupPath 'backup.json') -Raw | ConvertFrom-Json -AsHashtable |
+        Where-Object { $_['container'] -in 'exports','dashboards' })
+    if ($dataBackups.Count -ne 2) { throw 'Missing backup data for the shared reporting store.' }
+    foreach ($entry in $dataBackups) {
+        if ($entry['metadata']['fixture'] -cne $entry['container'] -or $entry['contentSettings']['contentEncoding'] -cne 'gzip' -or
+            (Get-FileHash -LiteralPath $entry['path']).Hash -cne $entry['sha256']) {
+            throw 'Invalid data backup manifest or bytes.'
+        }
+    }
     if ($mock.DeployedZips['app-package'] -eq $mock.DeployedZips['second-app-package']) {
         throw 'The updater deployed the same candidate path to both Function Apps.'
     }
