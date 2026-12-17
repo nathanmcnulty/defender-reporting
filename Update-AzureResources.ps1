@@ -323,20 +323,23 @@ try {
                     throw "Flex runtime or deployment storage changed during preparation for $($publisher.Name)."
                 }
                 if ($updateAzContext) {
-                    $config['runtime']['version'] = '7.6'
-                    $payload = @{ properties = @{ functionAppConfig = $config } } | ConvertTo-Json -Depth 20 -Compress
-                    Invoke-UpdateAzArm -Path $appUri -Method PATCH -Payload $payload -Operation "Upgrade Flex runtime for $($publisher.Name)" | Out-Null
+                    Set-UpdateAzFlexRuntime -Publisher $publisher -Config $config
                 }
                 else {
                     Invoke-UpdateAzureCli -Arguments @('functionapp','runtime','config','set','--ids',$publisher.Id,
                         '--runtime-version','7.6','--output','none') -Operation "Upgrade Flex runtime for $($publisher.Name)"
                 }
-                $updatedApp = Get-UpdateArmResource $appUri "Verify runtime for $($publisher.Name)"
-                $updatedConfig = $updatedApp['properties']['functionAppConfig']
-                if ($updatedConfig['runtime']['name'] -ne 'powershell' -or $updatedConfig['runtime']['version'] -cne '7.6' -or
-                    $updatedConfig['deployment']['storage']['value'] -cne $deployment) {
-                    throw "Flex runtime or deployment storage could not be verified for $($publisher.Name)."
+                $attempts = if ($updateAzContext) { 12 } else { 1 }
+                for ($attempt = 0; $attempt -lt $attempts; $attempt++) {
+                    $updatedApp = Get-UpdateArmResource $appUri "Verify runtime for $($publisher.Name)"
+                    $updatedConfig = $updatedApp['properties']['functionAppConfig']
+                    if ($updatedConfig['runtime']['name'] -ne 'powershell' -or $updatedConfig['deployment']['storage']['value'] -cne $deployment) {
+                        throw "Flex deployment configuration changed unexpectedly for $($publisher.Name)."
+                    }
+                    if ($updatedConfig['runtime']['version'] -ceq '7.6') { break }
+                    if ($attempt -lt ($attempts - 1)) { Start-Sleep -Seconds 5 }
                 }
+                if ($updatedConfig['runtime']['version'] -cne '7.6') { throw "Flex runtime could not be verified for $($publisher.Name)." }
             }
             if ($updateAzContext) {
                 Publish-UpdateFlexPackage -Publisher $publisher -Path $candidate.Path

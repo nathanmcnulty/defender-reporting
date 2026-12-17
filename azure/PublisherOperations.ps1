@@ -69,8 +69,12 @@ function Get-UpdateArmResource {
 
 function Invoke-UpdateAzArm {
     param([string]$Path, [string]$Method, [string]$Operation, [string]$Payload)
-    $parameters = @{ Path = $Path; Method = $Method; DefaultProfile = $updateAzContext; ErrorAction = 'Stop' }
+    $parameters = @{ Path = $Path; Method = $Method; DefaultProfile = $updateAzContext; ErrorAction = 'Stop'; Confirm = $false }
     if ($Payload) { $parameters['Payload'] = $Payload }
+    # App Service uses POST to read app settings. Az otherwise suppresses this read during -WhatIf.
+    if ($Method -eq 'POST' -and $Path -match '^/subscriptions/[^/]+/resourceGroups/[^/]+/providers/Microsoft\.Web/sites/[^/]+/config/appsettings/list\?api-version=[0-9-]+$') {
+        $parameters['WhatIf'] = $false
+    }
     try { $response = Invoke-AzRestMethod @parameters }
     catch { throw "$Operation failed. Check Azure sign-in and access to the resource." }
     if ([int]$response.StatusCode -notin 200, 201, 202, 204) {
@@ -669,6 +673,15 @@ function Get-UpdateFunctionPackageFileHash {
     }
     finally { $zip.Dispose() }
     return ,$hashes
+}
+
+function Set-UpdateAzFlexRuntime {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'The caller confirms deployment and holds maintenance ownership.')]
+    param($Publisher, [System.Collections.IDictionary]$Config)
+    # This Web Apps Update version supports functionAppConfig on the PATCH resource.
+    $Config['runtime']['version'] = '7.6'
+    $payload = @{ properties = @{ functionAppConfig = $Config } } | ConvertTo-Json -Depth 20 -Compress
+    Invoke-UpdateAzArm -Path "$($Publisher.Id)?api-version=2026-03-15" -Method PATCH -Payload $payload -Operation "Upgrade Flex runtime for $($Publisher.Name)" | Out-Null
 }
 
 function Publish-UpdateFlexPackage {

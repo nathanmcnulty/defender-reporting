@@ -334,9 +334,20 @@ try {
             }
             @{ Token = [Net.NetworkCredential]::new('', 'mock-token').SecurePassword }
         }
+        $runtimePatch = @{}
         function Invoke-AzRestMethod {
-            param($Path, $Method, $DefaultProfile)
+            [CmdletBinding(SupportsShouldProcess)]
+            param($Path, $Method, $DefaultProfile, $Payload)
             if ($DefaultProfile -ne $azContext) { throw 'Incorrect ARM profile.' }
+            if ($Method -eq 'POST' -and (-not $PSBoundParameters.ContainsKey('WhatIf') -or $Path -notlike '*/config/appsettings/list?*' -or
+                -not $PSCmdlet.ShouldProcess($Path, $Method))) {
+                throw 'App settings discovery did not permit the read-only POST during WhatIf.'
+            }
+            if ($Method -eq 'PATCH') {
+                if ($Path -ne "$fixtureSite`?api-version=2026-03-15") { throw 'Incorrect Flex runtime PATCH endpoint.' }
+                $runtimePatch['body'] = ConvertFrom-Json -InputObject $Payload -AsHashtable
+                return @{ StatusCode = 202; Content = '' }
+            }
             if ($Path -like '*/resourceGroups/reporting/resources?*') {
                 $content = @{ value = @(az resource list --subscription $fixtureSubscription | ConvertFrom-Json -AsHashtable) } | ConvertTo-Json -Depth 10
             }
@@ -384,6 +395,14 @@ try {
             $inventory[0]['properties']['etag'] -cne '"0x123"' -or $inventory[0]['properties']['contentSettings']['contentEncoding'] -cne 'gzip' -or
             $inventory[0]['metadata']['example'] -ne 'value') {
             throw 'Native backup inventory did not preserve pagination, blob names, ETags and properties.'
+        }
+        Set-UpdateAzFlexRuntime -Publisher @{ Name = 'report-app'; Id = $fixtureSite } -Config @{
+            runtime = @{ name = 'powershell'; version = '7.4' }
+            deployment = @{ storage = @{ value = 'https://reportstore.blob.core.windows.net/app-package' } }
+        }
+        $config = $runtimePatch['body']['properties']['functionAppConfig']
+        if ($config['runtime']['version'] -cne '7.6' -or $config['deployment']['storage']['value'] -cne 'https://reportstore.blob.core.windows.net/app-package') {
+            throw 'Azure PowerShell changed the wrong Flex settings.'
         }
         Publish-UpdateFlexPackage -Publisher @{ Name = 'report-app'; Id = $fixtureSite } -Path 'test.zip'
     }
