@@ -106,7 +106,8 @@ function Get-UpdateBlobInventory {
             throw "$Operation was denied. Check storage network access and your Storage Blob Data Reader or Contributor role on $Account/$Container."
         }
         if ($response.StatusCode -ne 200) { throw "$Operation failed (HTTP $($response.StatusCode))." }
-        [xml]$inventory = $response.Content
+        try { [xml]$inventory = ([string]$response.Content).TrimStart([char]0xFEFF) }
+        catch { throw "$Operation returned an unreadable blob inventory." }
         if ($inventory.DocumentElement.Name -ne 'EnumerationResults') { throw "$Operation returned an invalid blob inventory." }
         foreach ($blob in $inventory.SelectNodes('/EnumerationResults/Blobs/Blob')) {
             $nameNode = $blob.SelectSingleNode('Name')

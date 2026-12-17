@@ -365,8 +365,8 @@ try {
                 $nextMarker = if ($Uri -like '*marker=') { 'page two' } else { '' }
                 $blobName = if ($nextMarker) { 'folder%2Fgzip%2Btest' } else { 'root.html' }
                 if (-not $nextMarker -and $Uri -notlike '*marker=page%20two') { throw 'Blob continuation was not escaped.' }
-                return @{ StatusCode = 200; Content = @"
-<EnumerationResults><Blobs><Blob><Name Encoded="true">$blobName</Name><Properties><Etag>0x123</Etag><Content-Encoding>gzip</Content-Encoding></Properties><Metadata><example>value</example></Metadata></Blob></Blobs><NextMarker>$nextMarker</NextMarker></EnumerationResults>
+                return @{ StatusCode = 200; Content = [string][char]0xFEFF + @"
+<?xml version="1.0" encoding="utf-8"?><EnumerationResults><Blobs><Blob><Name Encoded="true">$blobName</Name><Properties><Etag>0x123</Etag><Content-Encoding>gzip</Content-Encoding></Properties><Metadata><example>value</example></Metadata></Blob></Blobs><NextMarker>$nextMarker</NextMarker></EnumerationResults>
 "@ }
             }
             if ($Uri -like 'https://report-app.scm.azurewebsites.net/api/publish*' -and
