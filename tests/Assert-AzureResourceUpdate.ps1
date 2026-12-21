@@ -48,6 +48,10 @@ $mock = @{
     RuntimeProvisioned = $false
     PackageProvisioned = $false
     PackageFailed = $false
+    LegacyKuduTransition = $false
+    LegacyDeploymentId = '11111111-1111-4111-8111-111111111111'
+    DeployedDeploymentId = '22222222-2222-4222-8222-222222222222'
+    ReportAppStateBlob = ('kudu-state-' + [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes('report-app.azurewebsites.net'))).ToLowerInvariant() + '.json')
 }
 
 function az {
@@ -84,16 +88,62 @@ function az {
         elseif ($container -in 'exports','dashboards') {
             $data = @(@{ name = "$container/example"; properties = @{ etag = '"data"'; contentSettings = @{ contentEncoding = 'gzip' } }; metadata = @{ fixture = $container } })
         }
+        elseif ($container -eq 'app-package' -and $mock.LegacyKuduTransition) {
+            $data = @(
+                @{ name = 'kudu-state.json'; properties = @{ etag = '"legacy-state"'; lastModified = '2026-07-15T06:00:00+00:00' } }
+                @{ name = "$($mock.LegacyDeploymentId).zip"; properties = @{ etag = '"legacy-package"' } }
+            )
+            if ($mock.DeployedZips['app-package']) {
+                $data += @(
+                    @{ name = $mock.ReportAppStateBlob; properties = @{ etag = '"host-state"'; lastModified = '2026-12-21T06:00:00+00:00' } }
+                    @{ name = "$($mock.DeployedDeploymentId).zip"; properties = @{ etag = '"deployed-package"' } }
+                )
+            }
+        }
         else { $data = @(@{ name = 'released-package.zip'; properties = @{ etag = '"fixture-package"' } }) }
     }
     elseif ($arguments[0..2] -join ' ' -eq 'storage blob download') {
         $target = $arguments[$arguments.IndexOf('--file') + 1]
         $blobName = $arguments[$arguments.IndexOf('--name') + 1]
-        if ($blobName -eq 'released-package.zip') {
-            $container = $arguments[$arguments.IndexOf('--container-name') + 1]
-            $previousZip = if ($mock.DeployedZips[$container]) { $mock.DeployedZips[$container] } else { $mock.OldZips[$container] }
+        $container = $arguments[$arguments.IndexOf('--container-name') + 1]
+        if ($blobName -eq 'kudu-state.json') {
+            $stateDoc = @{
+                ActiveDeploymentId = $mock.LegacyDeploymentId
+                LatestDeploymentId = $mock.LegacyDeploymentId
+                Deployments = @{
+                    $mock.LegacyDeploymentId = @{
+                        Id = $mock.LegacyDeploymentId; Complete = $true; Status = 4
+                        UploadedPackageName = "$($mock.LegacyDeploymentId).zip"
+                    }
+                }
+            }
+            [IO.File]::WriteAllText($target, ($stateDoc | ConvertTo-Json -Depth 8))
+        }
+        elseif ($blobName -eq $mock.ReportAppStateBlob) {
+            $stateDoc = @{
+                ActiveDeploymentId = $mock.DeployedDeploymentId
+                LatestDeploymentId = $mock.DeployedDeploymentId
+                Deployments = @{
+                    $mock.DeployedDeploymentId = @{
+                        Id = $mock.DeployedDeploymentId; Complete = $true; Status = 4
+                        UploadedPackageName = "$($mock.DeployedDeploymentId).zip"
+                    }
+                }
+            }
+            [IO.File]::WriteAllText($target, ($stateDoc | ConvertTo-Json -Depth 8))
+        }
+        elseif ($blobName -in 'released-package.zip', "$($mock.LegacyDeploymentId).zip", "$($mock.DeployedDeploymentId).zip") {
+            $previousZip = if ($blobName -eq "$($mock.LegacyDeploymentId).zip") {
+                $mock.OldZips[$container]
+            }
+            elseif ($mock.DeployedZips[$container]) {
+                $mock.DeployedZips[$container]
+            }
+            else {
+                $mock.OldZips[$container]
+            }
             Copy-Item -LiteralPath $previousZip -Destination $target -WhatIf:$false
-            if ($mock.DeployedZips[$container]) {
+            if ($mock.DeployedZips[$container] -and $blobName -ne "$($mock.LegacyDeploymentId).zip") {
                 $archive = [IO.Compression.ZipFile]::Open($target, [IO.Compression.ZipArchiveMode]::Update)
                 try { $archive.GetEntry('ExportAndGenerate/function.json').LastWriteTime = [datetime]'2000-01-01' }
                 finally { $archive.Dispose() }
@@ -156,11 +206,11 @@ function az {
             "$fixtureLegacy/functions" { @{ value = @(@{ name = 'report-legacy/ExportAndGenerate' }) } }
             $fixtureSite { @{ kind = 'functionapp,linux'; identity = @{ principalId = $fixtureFunctionPrincipal
                 userAssignedIdentities = @{ fixture = @{ clientId = $fixtureUserClient; principalId = $fixtureUserPrincipal } }
-            }; properties = @{ state = 'Running'; serverFarmId = $fixturePlan; hostNameSslStates = @(@{ hostType = 'Repository'; name = 'report-app.scm.azurewebsites.net' }); functionAppConfig = @{
+            }; properties = @{ state = 'Running'; defaultHostName = 'report-app.azurewebsites.net'; serverFarmId = $fixturePlan; hostNameSslStates = @(@{ hostType = 'Repository'; name = 'report-app.scm.azurewebsites.net' }); functionAppConfig = @{
                 runtime = @{ name = 'powershell'; version = $mock.FlexRuntimeVersion }
                 deployment = @{ storage = @{ value = 'https://reportstore.blob.core.windows.net/app-package' } }
             } } } }
-            $fixtureSecondSite { @{ kind = 'functionapp,linux'; properties = @{ state = 'Running'; serverFarmId = $fixturePlan; functionAppConfig = @{
+            $fixtureSecondSite { @{ kind = 'functionapp,linux'; properties = @{ state = 'Running'; defaultHostName = 'report-app-second.azurewebsites.net'; serverFarmId = $fixturePlan; functionAppConfig = @{
                 runtime = @{ name = 'powershell'; version = '7.6' }
                 deployment = @{ storage = @{ value = if ($mock.DuplicateDeploymentContainer) { 'https://reportstore.blob.core.windows.net/app-package' } else { 'https://reportstore.blob.core.windows.net/second-app-package' } } }
             } } } }
@@ -377,7 +427,7 @@ try {
                 $blobName = if ($nextMarker) { 'folder%2Fgzip%2Btest' } else { 'root.html' }
                 if (-not $nextMarker -and $Uri -notlike '*marker=page%20two') { throw 'Blob continuation was not escaped.' }
                 return @{ StatusCode = 200; Content = [string][char]0xFEFF + @"
-<?xml version="1.0" encoding="utf-8"?><EnumerationResults><Blobs><Blob><Name Encoded="true">$blobName</Name><Properties><Etag>0x123</Etag><Content-Encoding>gzip</Content-Encoding></Properties><Metadata><example>value</example></Metadata></Blob></Blobs><NextMarker>$nextMarker</NextMarker></EnumerationResults>
+<?xml version="1.0" encoding="utf-8"?><EnumerationResults><Blobs><Blob><Name Encoded="true">$blobName</Name><Properties><Last-Modified>Mon, 21 Dec 2026 06:00:00 GMT</Last-Modified><Etag>0x123</Etag><Content-Encoding>gzip</Content-Encoding></Properties><Metadata><example>value</example></Metadata></Blob></Blobs><NextMarker>$nextMarker</NextMarker></EnumerationResults>
 "@ }
             }
             if ($Uri -like 'https://report-app.scm.azurewebsites.net/api/publish*' -and
@@ -392,9 +442,10 @@ try {
         Set-Alias Invoke-WebRequest Invoke-TransportMockWebRequest -Scope Local
         $inventory = @(Get-UpdateBlobInventory -Account reportstore -Container dashboards -Operation 'List backup fixtures')
         if ($inventory.Count -ne 2 -or $inventory[0]['name'] -cne 'folder/gzip+test' -or
-            $inventory[0]['properties']['etag'] -cne '"0x123"' -or $inventory[0]['properties']['contentSettings']['contentEncoding'] -cne 'gzip' -or
+            $inventory[0]['properties']['etag'] -cne '"0x123"' -or $inventory[0]['properties']['lastModified'] -cne 'Mon, 21 Dec 2026 06:00:00 GMT' -or
+            $inventory[0]['properties']['contentSettings']['contentEncoding'] -cne 'gzip' -or
             $inventory[0]['metadata']['example'] -ne 'value') {
-            throw 'Native backup inventory did not preserve pagination, blob names, ETags and properties.'
+            throw 'Native backup inventory did not preserve pagination, blob names, ETags, timestamps and properties.'
         }
         Set-UpdateAzFlexRuntime -Publisher @{ Name = 'report-app'; Id = $fixtureSite } -Config @{
             runtime = @{ name = 'powershell'; version = '7.4' }
@@ -405,6 +456,88 @@ try {
             throw 'Azure PowerShell changed the wrong Flex settings.'
         }
         Publish-UpdateFlexPackage -Publisher @{ Name = 'report-app'; Id = $fixtureSite } -Path 'test.zip'
+
+        # Verify legacy kudu-state.json -> host-scoped kudu-state-<sha256(defaultHostName)>.json resolution and shared-container rejections.
+        $kuduCase = @{ Entries = @(); DeploymentId = '33333333-3333-4333-8333-333333333333'; ExpectedStateName = ''; ExpectedStateETag = '"host"' }
+        function Get-UpdateBlobInventory {
+            param($Account, $Container, $Operation)
+            if ($Account -cne 'store' -or $Container -cne 'app-package' -or [string]::IsNullOrWhiteSpace($Operation)) {
+                throw "Unexpected Kudu inventory request: $Account/$Container ($Operation)."
+            }
+            $kuduCase.Entries
+        }
+        function Save-UpdateBlob {
+            param($Account, $Container, $Name, $Path, $ETag)
+            if ($Account -cne 'store' -or $Container -cne 'app-package' -or
+                $Name -cne $kuduCase.ExpectedStateName -or $ETag -cne $kuduCase.ExpectedStateETag) {
+                throw "Unexpected Kudu state download: $Account/$Container/$Name ($ETag)."
+            }
+            $doc = @{
+                ActiveDeploymentId = $kuduCase.DeploymentId
+                LatestDeploymentId = $kuduCase.DeploymentId
+                Deployments = @{
+                    $kuduCase.DeploymentId = @{
+                        Id = $kuduCase.DeploymentId; Complete = $true; Status = 4
+                        UploadedPackageName = "$($kuduCase.DeploymentId).zip"
+                    }
+                }
+            }
+            [IO.File]::WriteAllText($Path, ($doc | ConvertTo-Json -Depth 8))
+        }
+        $regionalHost = 'FA-Defender-Reporting-abc.WestUS2-01.AzureWebsites.Net'
+        $regionalHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($regionalHost.ToLowerInvariant()))).ToLowerInvariant()
+        $regionalBlob = "kudu-state-$regionalHash.json"
+        $kuduCase.ExpectedStateName = $regionalBlob
+        $otherBlob = 'kudu-state-' + ('9' * 64) + '.json'
+        $kuduPublisher = @{ Name = 'fa-defender-reporting'; Package = @{ Account = 'store'; Container = 'app-package'; DefaultHostName = $regionalHost } }
+        $kuduCase.Entries = @(
+            @{ name = 'kudu-state.json'; properties = @{ etag = '"legacy"'; lastModified = 'Wed, 15 Jul 2026 06:00:00 GMT' } }
+            @{ name = $regionalBlob; properties = @{ etag = '"host"'; lastModified = 'Mon, 21 Dec 2026 06:00:00 GMT' } }
+            @{ name = "$($kuduCase.DeploymentId).zip"; properties = @{ etag = '"pkg"' } }
+        )
+        $resolved = Get-UpdateFunctionRevision $kuduPublisher
+        if ($resolved.Name -cne "$($kuduCase.DeploymentId).zip" -or $resolved.Identity -notlike "*$regionalBlob*|legacy:`"legacy`"") {
+            throw "Legacy-to-host Kudu state transition did not resolve the expected package. $($resolved.Identity)"
+        }
+        $kuduCase.Entries[0]['properties']['lastModified'] = 'Mon, 21 Dec 2026 06:00:00 GMT'
+        if ((Get-UpdateFunctionRevision $kuduPublisher).Name -cne "$($kuduCase.DeploymentId).zip") {
+            throw 'Same-second legacy-to-host Kudu state transition did not resolve.'
+        }
+        $rejectCases = @(
+            @{ Entries = @(
+                @{ name = 'kudu-state.json'; properties = @{ etag = '"legacy"'; lastModified = 'Tue, 22 Dec 2026 06:00:00 GMT' } }
+                @{ name = $regionalBlob; properties = @{ etag = '"host"'; lastModified = 'Mon, 21 Dec 2026 06:00:00 GMT' } }
+                @{ name = "$($kuduCase.DeploymentId).zip"; properties = @{ etag = '"pkg"' } }
+            ) }
+            @{ Entries = @(
+                @{ name = 'kudu-state.json'; properties = @{ etag = '"legacy"'; lastModified = 'Wed, 15 Jul 2026 06:00:00 GMT' } }
+                @{ name = $otherBlob; properties = @{ etag = '"other"'; lastModified = 'Mon, 21 Dec 2026 06:00:00 GMT' } }
+                @{ name = "$($kuduCase.DeploymentId).zip"; properties = @{ etag = '"pkg"' } }
+            ) }
+            @{ Entries = @(
+                @{ name = $regionalBlob; properties = @{ etag = '"host"'; lastModified = 'Mon, 21 Dec 2026 06:00:00 GMT' } }
+                @{ name = $otherBlob; properties = @{ etag = '"other"'; lastModified = 'Wed, 15 Jul 2026 06:00:00 GMT' } }
+                @{ name = "$($kuduCase.DeploymentId).zip"; properties = @{ etag = '"pkg"' } }
+            ) }
+            @{ Entries = @(
+                @{ name = 'kudu-state.json'; properties = @{ etag = '"legacy"'; lastModified = 'Wed, 15 Jul 2026 06:00:00 GMT' } }
+                @{ name = $regionalBlob; properties = @{ etag = '"host"'; lastModified = 'Mon, 21 Dec 2026 06:00:00 GMT' } }
+                @{ name = $otherBlob; properties = @{ etag = '"other"'; lastModified = 'Wed, 15 Jul 2026 06:00:00 GMT' } }
+                @{ name = "$($kuduCase.DeploymentId).zip"; properties = @{ etag = '"pkg"' } }
+            ) }
+            @{ Entries = @(
+                @{ name = 'kudu-state.json'; properties = @{ etag = '"legacy"' } }
+                @{ name = $regionalBlob; properties = @{ etag = '"host"' } }
+                @{ name = "$($kuduCase.DeploymentId).zip"; properties = @{ etag = '"pkg"' } }
+            ) }
+        )
+        foreach ($rejectCase in $rejectCases) {
+            $kuduCase.Entries = $rejectCase.Entries
+            $rejectError = try { Get-UpdateFunctionRevision $kuduPublisher | Out-Null; '' } catch { $_.Exception.Message }
+            if ($rejectError -notlike '*Multiple deployment state blobs*') {
+                throw "Ambiguous Kudu state case was not rejected. $rejectError"
+            }
+        }
     }
 
     $errorText = try {
@@ -533,6 +666,7 @@ if ($PSCmdlet.ShouldProcess($StorageAccountName, 'Mock upload')) {
     $mock.PackageFailed = $false
     $mock.PackageProvisioned = $false
     $mock.RuntimeProvisioned = $false
+    $mock.LegacyKuduTransition = $true
     $mock.MutationCount = 0
     $result = & (Join-Path $fixture 'Update-AzureResources.ps1') -SubscriptionId $fixtureSubscription -ResourceGroupName reporting -BackupDirectory (Join-Path $backup 'rollback') -Confirm:$false 6>$null
     if ($result.Status -ne 'Deployed' -or $result.RefreshVerified -or $result.PublisherIds.Count -ne 3 -or
