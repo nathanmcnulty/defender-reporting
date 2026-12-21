@@ -53,6 +53,10 @@ function Get-MigrationApp {
         Sku = $plan['sku']['name']
         Runtime = if ($config) { $config['runtime'] }
         Package = if ($config) { $config['deployment']['storage']['value'] }
+        DefaultHostName = if ($site['properties']['defaultHostName'] -is [string] -and
+            $site['properties']['defaultHostName'].Trim() -match '^[a-z0-9.-]+$') {
+            $site['properties']['defaultHostName'].Trim().ToLowerInvariant()
+        }
         HostStore = $hostStore
         Store = $settings['STORAGE_ACCOUNT_NAME']
         Mode = if ($settings['DASHBOARD_DELIVERY_MODE']) { $settings['DASHBOARD_DELIVERY_MODE'] } else { 'SelfContained' }
@@ -242,7 +246,7 @@ function Assert-MigrationPackage {
     if ($state.FlexPackage -notmatch '^https://(?<account>[a-z0-9]{3,24})\.blob\.core\.windows\.net/(?<container>[a-z0-9-]+)/?$') {
         throw 'The Flex deployment container could not be verified.'
     }
-    $publisher = @{ Name = $FlexApp; Package = @{ Account = $Matches.account; Container = $Matches.container } }
+    $publisher = @{ Name = $FlexApp; Package = @{ Account = $Matches.account; Container = $Matches.container; DefaultHostName = $flex.DefaultHostName } }
     if ((Get-UpdateFunctionRevision $publisher).Identity -cne $state.StagedPackageRevision) {
         throw 'The Flex package changed since staging. Reconcile or restage before cutover.'
     }

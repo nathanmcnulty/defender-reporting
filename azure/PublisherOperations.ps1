@@ -129,9 +129,14 @@ function Get-UpdateBlobInventory {
             $etagNode = $blob.SelectSingleNode('Properties/Etag')
             if (-not $etagNode -or -not $etagNode.InnerText) { throw "$Operation returned a blob without an ETag." }
             $etag = $etagNode.InnerText.Trim('"')
+            $properties = @{ etag = '"' + $etag + '"'; contentSettings = $contentSettings }
+            $lastModifiedNode = $blob.SelectSingleNode('Properties/Last-Modified')
+            if ($lastModifiedNode -and $lastModifiedNode.InnerText) {
+                $properties['lastModified'] = $lastModifiedNode.InnerText
+            }
             @{
                 name = $name
-                properties = @{ etag = '"' + $etag + '"'; contentSettings = $contentSettings }
+                properties = $properties
                 metadata = $metadata
             }
         }
@@ -297,7 +302,13 @@ function Get-ReportingPublisher {
         else {
             $deploymentUrl = $config['deployment']['storage']['value']
             if ($deploymentUrl -match '^https://(?<account>[a-z0-9]{3,24})\.blob\.core\.windows\.net/(?<container>[a-z0-9-]+)/?$') {
-                $package = @{ Account = $Matches.account; Container = $Matches.container }
+                $packageAccount = $Matches.account
+                $packageContainer = $Matches.container
+                $defaultHostName = if ($site['properties']['defaultHostName'] -is [string] -and
+                    $site['properties']['defaultHostName'].Trim() -match '^[a-z0-9.-]+$') {
+                    $site['properties']['defaultHostName'].Trim().ToLowerInvariant()
+                }
+                $package = @{ Account = $packageAccount; Container = $packageContainer; DefaultHostName = $defaultHostName }
                 if ($version -eq '7.4' -and -not $blocked) {
                     $runtimeUpgradeAvailable = $true
                     $blocked = 'Flex PowerShell 7.4 requires a runtime upgrade.'
@@ -507,22 +518,78 @@ function Save-UpdateBlob {
     }
 }
 
+function ConvertTo-UpdateUtcTimestamp {
+    param($Value)
+    if ($Value -is [datetimeoffset]) { return $Value.ToUniversalTime() }
+    if ($Value -is [datetime]) {
+        if ($Value.Kind -eq [DateTimeKind]::Unspecified) { return [datetimeoffset]::new($Value, [timespan]::Zero) }
+        return ([datetimeoffset]$Value).ToUniversalTime()
+    }
+    if ($Value -is [string] -and -not [string]::IsNullOrWhiteSpace($Value)) {
+        $parsed = [datetimeoffset]::MinValue
+        $styles = [Globalization.DateTimeStyles]::AssumeUniversal -bor [Globalization.DateTimeStyles]::AdjustToUniversal
+        if ([datetimeoffset]::TryParse($Value, [Globalization.CultureInfo]::InvariantCulture, $styles, [ref]$parsed)) {
+            return $parsed
+        }
+    }
+    $null
+}
+
+function Get-UpdateExpectedKuduStateBlobName {
+    param($Publisher)
+    $defaultHostName = if ($Publisher.Package -is [System.Collections.IDictionary]) {
+        $Publisher.Package['DefaultHostName']
+    }
+    elseif ($Publisher.Package -and $Publisher.Package.PSObject.Properties['DefaultHostName']) {
+        $Publisher.Package.DefaultHostName
+    }
+    if ($defaultHostName -isnot [string] -or [string]::IsNullOrWhiteSpace($defaultHostName)) { return $null }
+    $normalized = $defaultHostName.Trim().ToLowerInvariant()
+    $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($normalized))).ToLowerInvariant()
+    "kudu-state-$hash.json"
+}
+
 function Get-UpdateFunctionRevision {
     param($Publisher)
     $account = $Publisher.Package.Account
     $container = $Publisher.Package.Container
     $entries = @(Get-UpdateBlobInventory -Account $account -Container $container -Operation "List deployment blobs for $($Publisher.Name)")
     $pointers = @($entries | Where-Object { $_['name'] -cmatch '^kudu-state(?:-[0-9a-f]{64})?\.json$' })
-    if ($pointers.Count -gt 1) { throw "Multiple deployment state blobs found for $($Publisher.Name). Use a dedicated deployment container." }
+    $selectedPointer = $null
+    $legacyPointerETag = $null
+    if ($pointers.Count -eq 1) {
+        $selectedPointer = $pointers[0]
+    }
+    elseif ($pointers.Count -gt 1) {
+        # Older Flex Consumption deployments wrote kudu-state.json before Kudu switched to
+        # host-scoped kudu-state-<sha256(defaultHostName)>.json blobs. Allow that single-app
+        # transition only when the host-scoped blob matches this app and is at least as recent
+        # as the legacy blob, while still rejecting containers shared by multiple apps.
+        $expectedStateBlob = Get-UpdateExpectedKuduStateBlobName $Publisher
+        $hostPointers = @(if ($expectedStateBlob) { $pointers | Where-Object { $_['name'] -ceq $expectedStateBlob } })
+        $legacyPointers = @($pointers | Where-Object { $_['name'] -ceq 'kudu-state.json' })
+        if ($pointers.Count -eq 2 -and $hostPointers.Count -eq 1 -and $legacyPointers.Count -eq 1) {
+            $hostModified = ConvertTo-UpdateUtcTimestamp $hostPointers[0]['properties']['lastModified']
+            $legacyModified = ConvertTo-UpdateUtcTimestamp $legacyPointers[0]['properties']['lastModified']
+            $legacyETag = $legacyPointers[0]['properties']['etag']
+            if ($null -ne $hostModified -and $null -ne $legacyModified -and $hostModified -ge $legacyModified -and $legacyETag) {
+                $selectedPointer = $hostPointers[0]
+                $legacyPointerETag = $legacyETag
+            }
+        }
+        if (-not $selectedPointer) {
+            throw "Multiple deployment state blobs found for $($Publisher.Name). Use a dedicated deployment container."
+        }
+    }
 
     $name = 'released-package.zip'
-    $stateETag = $null
-    if ($pointers.Count -eq 1) {
-        $stateETag = $pointers[0]['properties']['etag']
+    $stateIdentity = $null
+    if ($selectedPointer) {
+        $stateETag = $selectedPointer['properties']['etag']
         if (-not $stateETag) { throw "Deployment state lacks a revision for $($Publisher.Name)." }
         $path = [IO.Path]::GetTempFileName()
         try {
-            Save-UpdateBlob -Account $account -Container $container -Name $pointers[0]['name'] -Path $path -ETag $stateETag
+            Save-UpdateBlob -Account $account -Container $container -Name $selectedPointer['name'] -Path $path -ETag $stateETag
             $deployment = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json -AsHashtable -DateKind String
         }
         finally { [IO.File]::Delete($path) }
@@ -541,6 +608,7 @@ function Get-UpdateFunctionRevision {
         if ($name -cnotmatch '^(?:released-package|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.zip$') {
             throw "Deployment state contains an unsupported package name for $($Publisher.Name)."
         }
+        $stateIdentity = if ($legacyPointerETag) { "$($selectedPointer['name'])|${stateETag}|legacy:${legacyPointerETag}" } else { $stateETag }
     }
     elseif (@($entries | Where-Object { $_['name'] -ilike '*.zip' -and $_['name'] -cne $name }).Count) {
         throw "The active package could not be determined for $($Publisher.Name)."
@@ -550,7 +618,7 @@ function Get-UpdateFunctionRevision {
         throw "The active package or its ETag is unavailable for $($Publisher.Name)."
     }
     $etag = $blob[0]['properties']['etag']
-    [pscustomobject]@{ Name = $name; ETag = $etag; Identity = "$account/$container/$name|${etag}|$stateETag" }
+    [pscustomobject]@{ Name = $name; ETag = $etag; Identity = "$account/$container/$name|${etag}|$stateIdentity" }
 }
 
 function Save-UpdateFunctionPackage {

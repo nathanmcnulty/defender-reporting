@@ -5,6 +5,7 @@ All notable changes to this project will be documented in this file.
 ## Unreleased
 
 - Run the in-place Azure updater with Azure PowerShell, get tenant-specific Advanced Hunting grant commands, and back up reporting blobs before deployment.
+- Resolve legacy `kudu-state.json` to host-scoped `kudu-state-<sha256(defaultHostName)>.json` Flex Consumption deployment state transitions during in-place upgrades while continuing to reject shared deployment containers.
 
 ### Compiled normalization by default
 
