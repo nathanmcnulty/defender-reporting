@@ -483,6 +483,103 @@ function Test-SequentialExportRefresh {
     $errorText = try { Publish-Store $legacyOnly (Get-Snapshot); '' } catch { $_.Exception.Message }
     Assert-True ($errorText -ceq 'Duplicate export generation filename.' -and $script:UploadCount -eq $before) 'Duplicate guard was bypassed.'
     Write-Host 'Sequential multipart publication, prior generation recovery, saved replay and duplicate guard passed.'
+
+    function Assert-ObservationWindow {
+        param($Path, $Id, $First, $Last, [switch]$Closed)
+        $rows = @(
+            if ($Closed) {
+                $history = Read-GzipTextFile (Get-VulnHistoryPath $Path '2026Q1') | ConvertFrom-Json -Depth 20
+                Assert-True ($history.snapshots.Count -eq 1 -and $history.snapshots[0].date -ceq '2026-01-03') 'Wrong closure snapshot.'
+                $history.snapshots[0].closed.row
+                Read-VulnNdjsonRecordsFromPath (Get-VulnHistoryRowsPath $Path '2026Q1')
+            }
+            else { Read-VulnNdjsonRecordsFromPath (Get-VulnCurrentPath $Path) }
+            Read-VulnContentStoreRow $Path | Where-Object Id -eq $Id
+        )
+        Assert-True ($rows.Count -eq (2 + [int]$Closed.IsPresent)) 'Missing or duplicate observation.'
+        foreach ($row in $rows) {
+            Assert-True ($row.Id -ceq $Id -and $row.FirstSeenTimestamp -ceq $First -and $row.LastSeenTimestamp -ceq $Last) "Lost observation for $Id ($First through $Last)."
+        }
+        $refs = if ($Closed) { Get-VulnHistoryRefsPath $Path '2026Q1' } else { Get-VulnCurrentRefsPath $Path }
+        $tuple = Read-GzipTextFile $refs | ConvertFrom-Json
+        Assert-True ($tuple[0] -ceq $Id -and $tuple[3] -ceq $First -and $tuple[4] -ceq $Last) 'Ref sidecar lost the observed window.'
+    }
+
+    function Assert-UnchangedGeneration($Prior, $Uploads) {
+        $active = Get-Snapshot
+        Assert-True ($script:UploadCount -eq $Uploads -and $active.ETag -ceq $Prior.ETag -and
+            ($active.Manifest | ConvertTo-Json -Depth 12) -ceq ($Prior.Manifest | ConvertTo-Json -Depth 12)) 'Unexpected write or pointer change.'
+        Receive-ExportGeneration -AccountName fixture -StorageToken synthetic -Snapshot $Prior -DestinationPath (Join-Path $script:Root ([guid]::NewGuid().ToString('N')))
+    }
+
+    $secondGroup = '1'
+    foreach ($publisher in $automation,$flex) {
+        # Four independent jobs. The third download reports only the first
+        # observation. The fourth removes A and must retain its Jan 2 endpoint.
+        $script:Blobs = @{}
+        $script:Version = 0
+        $replacementIds = @('A')
+        $observation = @{}
+        $snapshotDate = '2026-01-01'
+        $null = Invoke-MultipartRefresh $publisher $replacementIds
+        $snapshotDate = '2026-01-02'
+        $priorDay = Invoke-MultipartRefresh $publisher $replacementIds
+        Assert-ObservationWindow $priorDay A '2026-01-01' '2026-01-02'
+        $snapshotDate = '2026-01-03'
+        $observation = @{ A = '2026-01-01' }
+        $narrowed = Invoke-MultipartRefresh $publisher $replacementIds
+        Assert-ObservationWindow $narrowed A '2026-01-01' '2026-01-02'
+        $replacementIds = @('B')
+        $corrected = Invoke-MultipartRefresh $publisher @('A','B')
+        Assert-ObservationWindow $corrected A '2026-01-01' '2026-01-02' -Closed
+        Assert-ObservationWindow $corrected B '2026-01-03' '2026-01-03'
+        $prior = Get-Snapshot
+        $before = $script:UploadCount
+        $null = Invoke-MultipartRefresh $publisher @('A','B')
+        $null = Invoke-MultipartRefresh $publisher @('A','B') -UseExistingExportsOnly
+        Assert-UnchangedGeneration $prior $before
+
+        # A Jan 3 endpoint can hide Jan 2. A correction to Jan 1 alone
+        # cannot resolve this, whereas an explicit Jan 2 observation can.
+        $script:Blobs = @{}
+        $script:Version = 0
+        Publish-Store $priorDay (Get-Snapshot) '2026-01-02'
+        $replacementIds = @('A')
+        $observation = @{}
+        $null = Invoke-MultipartRefresh $publisher $replacementIds
+        $prior = Get-Snapshot
+        $before = $script:UploadCount
+        $observation.A = '2026-01-01'
+        $errorText = try { Invoke-MultipartRefresh $publisher $replacementIds } catch { $_.Exception.Message }
+        Assert-True ($errorText -like '*prior observation window for a narrowed*') 'Ambiguous same-day shrink passed.'
+        Assert-UnchangedGeneration $prior $before
+        $observation.A = '2026-01-02'
+        $retracted = Invoke-MultipartRefresh $publisher $replacementIds
+        Assert-ObservationWindow $retracted A '2026-01-01' '2026-01-02'
+        $prior = Get-Snapshot
+        $before = $script:UploadCount
+        $observation.A = '2026-01-01'
+        $errorText = try {
+            & {
+                function Publish-StoreFilesTransactional { throw 'Synthetic transaction failure' }
+                Invoke-MultipartRefresh $publisher $replacementIds
+            }
+        } catch { $_.Exception.Message }
+        Assert-True ($errorText -eq 'Synthetic transaction failure') 'Expected a transaction failure while preserving the endpoint.'
+        Assert-UnchangedGeneration $prior $before
+        $retry = Invoke-MultipartRefresh $publisher $replacementIds
+        Assert-ObservationWindow $retry A '2026-01-01' '2026-01-02'
+        Assert-UnchangedGeneration $prior $before
+        Write-Host "$publisher passed endpoint preservation, verified closure, ambiguity rejection, retraction, atomic retry and zero-write replay."
+    }
+
+    # Import the same narrower payload against Jan 2 without the Azure opt-in.
+    $localFile = Join-Path $priorDay 'VulnExport_1_2026-01-03.json'
+    $localRow = Get-TestVulnRow -Id A -CveId 'CVE-2026-0001' -SnapshotDate '2026-01-01' -Version '1'
+    Write-NdjsonRecordsFile -Path $localFile -Records @($localRow)
+    $null = Publish-VulnStoreFromBulkSnapshot -BasePath $priorDay -SnapshotFilePaths @($localFile)
+    Assert-ObservationWindow $priorDay A '2026-01-01' '2026-01-01'
+    Write-Host 'Local snapshot import retained its original observation semantics.'
 }
 
 $script:Root = Join-Path ([System.IO.Path]::GetTempPath()) ('atomic-export-regression-' + [guid]::NewGuid().ToString('N'))

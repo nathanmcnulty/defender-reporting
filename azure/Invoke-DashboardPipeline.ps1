@@ -7332,6 +7332,19 @@ function Publish-VulnStoreFromBulkSnapshot {
 								# Persist continuity on the first transition as well as retries.
 								# A reopened identity has no current entry and starts today.
 								$openRecord.FirstSeenTimestamp = $versionStartDate
+								# Yesterday is the latest possible pre-snapshot observation.
+								# Only a narrower window needs evidence from the prior row.
+								if ($openRecord.LastSeenTimestamp -lt $closedOn) {
+									$priorRecord = $existing.Json | ConvertFrom-Json -Depth 20
+									$priorLast = Convert-VulnToYmdDate (Get-VulnPropertyValue $priorRecord 'LastSeenTimestamp')
+									if ($priorLast -ge $snapshotDate -or ($replaceToday -and -not $priorLast)) {
+										# Today's endpoint can hide an intervening observation.
+										throw 'Cannot establish the prior observation window for a narrowed vulnerability. Rebuild from complete snapshots before retrying this correction.'
+									}
+									if ($priorLast -gt $openRecord.LastSeenTimestamp) {
+										$openRecord.LastSeenTimestamp = $priorLast
+									}
+								}
 							}
 							$snapshotRows[$id] = [PSCustomObject]@{
 								Json = $openRecord | ConvertTo-Json -Compress -Depth 20
@@ -22670,7 +22683,7 @@ function ConvertTo-NormalizedData {
 		PayloadPath = $writerCloseResult.PayloadPath
 	}
 }
-# ArtifactFingerprint: 08815704617d89b1d6a066fdafd56cb5158dfeed3533ba946f77ec32fff15af5
+# ArtifactFingerprint: c60921dfc6ec55437ddf7fc8ae03c45cea5e653bfaf809d58e85e8d65806b2bb
 
 
 
