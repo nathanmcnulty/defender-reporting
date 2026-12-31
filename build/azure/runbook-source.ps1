@@ -1279,6 +1279,12 @@ function Assert-ExportGenerationManifest {
             throw 'Invalid export generation file entry.'
         }
     }
+    if ($null -ne $Manifest.PSObject.Properties['VulnerabilitySnapshotDate']) {
+        Assert-VulnSnapshotDate $Manifest.VulnerabilitySnapshotDate
+        if (-not $names.Contains($Script:VulnCurrentFileName)) {
+            throw 'Vulnerability snapshot coverage requires a canonical current store.'
+        }
+    }
 }
 
 function Get-ExportPublicationSnapshot {
@@ -1295,7 +1301,7 @@ function Get-ExportPublicationSnapshot {
     }
     $etag = [string]@($response.Headers.ETag)[0]
     if ([string]::IsNullOrWhiteSpace($etag)) { throw 'Export generation pointer has no ETag.' }
-    $manifest = $response.Content | ConvertFrom-Json -Depth 12 -ErrorAction Stop
+    $manifest = $response.Content | ConvertFrom-Json -Depth 12 -DateKind String -ErrorAction Stop
     Assert-ExportGenerationManifest -Manifest $manifest
     return [pscustomobject]@{ ETag = $etag; Manifest = $manifest }
 }
@@ -1317,7 +1323,7 @@ function Receive-ExportGeneration {
 
 function Publish-ExportGeneration {
     [CmdletBinding()]
-    param([string]$AccountName, [string]$StorageToken, [string]$ExportsPath, [Parameter(Mandatory)]$Snapshot, [bool]$UseGzip = $true)
+    param([string]$AccountName, [string]$StorageToken, [string]$ExportsPath, [Parameter(Mandatory)]$Snapshot, [bool]$UseGzip = $true, $VulnerabilitySnapshotDate)
 
     $generation = [guid]::NewGuid().ToString('N')
     $scratch = Join-Path ([System.IO.Path]::GetTempPath()) ("export-publication-$generation")
@@ -1327,11 +1333,18 @@ function Publish-ExportGeneration {
         $names = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
         $sources = @{}
         $previous = [System.Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+        $previousDate = $null
         if ($null -ne $Snapshot.Manifest) {
             Assert-ExportGenerationManifest -Manifest $Snapshot.Manifest
+            $previousDate = $Snapshot.Manifest.PSObject.Properties['VulnerabilitySnapshotDate']?.Value
             foreach ($member in $Snapshot.Manifest.Files) { $previous.Add($member.Name, $member) }
         }
-        $identical = $previous.Count -gt 0
+        if ($null -eq $VulnerabilitySnapshotDate) { $VulnerabilitySnapshotDate = $previousDate }
+        if ($null -ne $VulnerabilitySnapshotDate) {
+            Assert-VulnSnapshotDate $VulnerabilitySnapshotDate
+            if ($previousDate -gt $VulnerabilitySnapshotDate) { throw 'Cannot regress vulnerability snapshot coverage.' }
+        }
+        $identical = $previous.Count -gt 0 -and $previousDate -ceq $VulnerabilitySnapshotDate
         foreach ($name in @(Get-ExportTransferArtifactNames -BasePath $ExportsPath)) {
             $sourcePath = Join-Path $ExportsPath $name
             $storedName = $name
@@ -1357,6 +1370,11 @@ function Publish-ExportGeneration {
             }
         }
         if ($files.Count -eq 0) { throw 'Cannot publish an empty export generation.' }
+        $manifest = [pscustomobject]@{ Version = 1; Generation = $generation; Files = $files.ToArray() }
+        if ($null -ne $VulnerabilitySnapshotDate) {
+            $manifest | Add-Member -NotePropertyName VulnerabilitySnapshotDate -NotePropertyValue $VulnerabilitySnapshotDate
+        }
+        Assert-ExportGenerationManifest -Manifest $manifest
         if ($identical -and $files.Count -eq $previous.Count) {
             # Verify stored bytes one member at a time. The final pointer read
             # is the no-write equivalent of the changed generation's CAS.
@@ -1364,7 +1382,8 @@ function Publish-ExportGeneration {
             Receive-ExportGeneration -AccountName $AccountName -StorageToken $StorageToken -Snapshot $Snapshot -DestinationPath $scratch -VerifyOnly
             Write-Host '  [publication] Checking the unchanged export pointer.'
             $current = Get-ExportPublicationSnapshot -AccountName $AccountName -StorageToken $StorageToken
-            if ($null -eq $current.Manifest -or $current.ETag -cne $Snapshot.ETag -or $current.Manifest.Generation -cne $Snapshot.Manifest.Generation) {
+            if ($null -eq $current.Manifest -or $current.ETag -cne $Snapshot.ETag -or
+                ($current.Manifest | ConvertTo-Json -Depth 12 -Compress) -cne ($Snapshot.Manifest | ConvertTo-Json -Depth 12 -Compress)) {
                 throw 'Export generation changed during replay.'
             }
             return $Snapshot.Manifest.Generation
@@ -1392,8 +1411,6 @@ function Publish-ExportGeneration {
             if ((Get-Item -LiteralPath $check).Length -ne $file.Length -or (Get-FileSha256Hex -Path $check) -cne $file.Sha256) { throw 'Export upload verification failed.' }
             Remove-Item -LiteralPath $check -Force
         }
-        $manifest = [pscustomobject]@{ Version = 1; Generation = $generation; Files = $files.ToArray() }
-        Assert-ExportGenerationManifest -Manifest $manifest
         $manifestPath = Join-Path $scratch 'manifest.json'
         $manifest | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $manifestPath -Encoding utf8
         $conditions = if ($null -eq $Snapshot.Manifest) { @{ 'If-None-Match' = '*' } } else { @{ 'If-Match' = $Snapshot.ETag } }
@@ -1523,11 +1540,12 @@ function Export-ToBlobStorage {
 
     # The export store has its own transaction, independent of HTML publication.
     # Preserve the old call shape for dashboard-only publication tests/tools.
+    $coverage = if ($PublicationSourceHealth) { $PublicationSourceHealth['vulnerabilitySnapshotDate'] }
     if (@(Get-ExportTransferArtifactNames -BasePath $ExportsPath).Count -gt 0) {
         if ($null -eq $ExportSnapshot) {
             throw 'Export publication requires the snapshot captured before reading export inputs.'
         }
-        $Script:CommittedExportGeneration = Publish-ExportGeneration -AccountName $AccountName -StorageToken $StorageToken -ExportsPath $ExportsPath -Snapshot $ExportSnapshot -UseGzip $UseGzip
+        $Script:CommittedExportGeneration = Publish-ExportGeneration -AccountName $AccountName -StorageToken $StorageToken -ExportsPath $ExportsPath -Snapshot $ExportSnapshot -UseGzip $UseGzip -VulnerabilitySnapshotDate $coverage
     }
 
     # Upload dashboard output bundle
@@ -1630,6 +1648,7 @@ function Export-ToBlobStorage {
             if ($PublicationRunId) {
                 $export = Get-ExportPublicationSnapshot -AccountName $AccountName -StorageToken $StorageToken
                 if (-not $Script:CommittedExportGeneration -or $null -eq $export.Manifest -or $export.Manifest.Generation -cne $Script:CommittedExportGeneration -or
+                    $export.Manifest.PSObject.Properties['VulnerabilitySnapshotDate']?.Value -cne $coverage -or
                     -not (Register-DashboardPublicationAttempt -Lock $publicationLock -ExistingNames $existingNames -WorkPath $backupRoot -RunId $PublicationRunId -StartedOnUtc $PublicationStartedOnUtc)) {
                     $Script:DashboardPublicationOutcome = 'DashboardPublicationSuperseded'
                     throw 'Dashboard publication was superseded by a newer export generation or pipeline invocation.'
@@ -1975,6 +1994,9 @@ try {
     Write-Output "`n--- Stage C: Export fresh MDE data ---"
 
     $vulnerabilitySnapshotDate = $null
+    if ($null -ne $exportSnapshot.Manifest) {
+        $vulnerabilitySnapshotDate = $exportSnapshot.Manifest.PSObject.Properties['VulnerabilitySnapshotDate']?.Value
+    }
     $advancedHuntingRefresh = if ($IncludeAdvancedHunting) { 'unavailable' } else { 'disabled' }
     if ($UseExistingExportsOnly) {
         Write-Output 'Skipping fresh MDE export and reusing downloaded exports.'
@@ -1993,6 +2015,9 @@ try {
             Write-MemoryUsage -Label "Post-VulnStorePublish"
         }
 
+        if ($vulnerabilitySnapshotDate -and (Get-VulnStoreLatestSnapshotDate -BasePath $tempExports) -gt $vulnerabilitySnapshotDate) {
+            throw 'Saved vulnerability store conflicts with committed snapshot coverage.'
+        }
         $machineCurrentPath = Get-MachineCurrentPath -BasePath $tempExports
         if (-not (Test-Path -LiteralPath $machineCurrentPath -PathType Leaf)) {
             throw "UseExistingExportsOnly was specified, but '$($Script:MachineCurrentFileName)' was not found in '$tempExports'."
@@ -2035,7 +2060,7 @@ try {
         $snapshotInputs = @($bulkExport.DownloadedFiles) + @(foreach ($part in $restoredParts) {
             if (-not $freshDates.ContainsKey((Get-VulnSnapshotDateFromName -Name $part.Name))) { $part.FullName }
         })
-        $vulnStore = Publish-VulnStoreFromBulkSnapshot -BasePath $tempExports -SnapshotFilePaths $snapshotInputs -FreshAzureSnapshotDates @($freshDates.Keys)
+        $vulnStore = Publish-VulnStoreFromBulkSnapshot -BasePath $tempExports -SnapshotFilePaths $snapshotInputs -FreshAzureSnapshotDates @($freshDates.Keys) -PreviousAzureSnapshotDate $vulnerabilitySnapshotDate
         # Only remove private job copies after successful canonicalization.
         # The verified previous generation and legacy root blobs stay intact.
         foreach ($part in $restoredParts) { Remove-Item -LiteralPath $part.FullName -Force -ErrorAction Stop }
@@ -2675,6 +2700,8 @@ try {
         $publishedArtifactSha256[$publishedName] = Get-FileSha256Hex -Path $publishedFile.FullName
     }
     $finalStatusUploaded = Write-PipelineExecutionStatus -AccountName $StorageAccountName -StorageToken $storageToken -Status 'succeeded' -AdditionalProperties @{
+            vulnerabilitySnapshotDate = $vulnerabilitySnapshotDate
+            collection = $dataQualityMeta.collection
             vulnerabilities = [int]$vulnCount
             devices = [int]$deviceCount
             cves = [int]$cveCount

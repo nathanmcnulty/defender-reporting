@@ -21,12 +21,14 @@ $fixtureDefinition = $fixtureAst.Find({ param($node) $node -is [System.Managemen
 $Script:BlobContainers = @{ Exports = 'exports' }
 $Script:BlobAccessTiers = @{ Exports = 'Hot' }
 $script:Blobs = @{}
+$script:BlobDirectory = $null
 $script:Version = 0
 $script:UploadCount = 0
 $script:FailAt = 0
 $script:CommitThenFail = $false
 $script:FailRead = $false
 $script:HideReadbackOnFailure = $false
+$script:MismatchCoverageOnReadback = $false
 $script:CorruptUploadAt = 0
 $script:ObserveUploads = $false
 $script:ExpectedId = 'old'
@@ -52,15 +54,22 @@ function Get-BlobHeader {
     param($StorageToken)
     return @{}
 }
+function Get-FixtureBlobContent($Name) {
+    $value = $script:Blobs[$Name]
+    if ($value -is [IO.FileInfo]) { return ,([IO.File]::ReadAllBytes($value.FullName)) }
+    return ,$value
+}
 function Invoke-WebRequestWithRetry {
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', '', Justification = 'In-memory storage mock preserves production signature.')]
     param($Uri, $Method, $Headers)
     if ($script:FailRead) { throw 'Synthetic unavailable pointer readback' }
     Assert-True ($Uri -like "*/exports/$script:PointerName") 'Unexpected snapshot request.'
     if (-not $script:Blobs.ContainsKey($script:PointerName)) { Invoke-HttpFailure 404 }
+    $content = [System.Text.Encoding]::UTF8.GetString((Get-FixtureBlobContent $script:PointerName))
+    if ($script:MismatchCoverageOnReadback) { $content = $content.Replace('2026-01-02', '2026-01-03') }
     return [pscustomobject]@{
         Headers = @{ ETag = @('"version-' + $script:Version + '"') }
-        Content = [System.Text.Encoding]::UTF8.GetString($script:Blobs[$script:PointerName])
+        Content = $content
     }
 }
 function Get-BlobContent {
@@ -69,7 +78,7 @@ function Get-BlobContent {
     if ($script:FailRead) { throw 'Synthetic unavailable readback' }
     if (-not $script:Blobs.ContainsKey($BlobName)) { Invoke-HttpFailure 404 }
     [void](New-Item -Path (Split-Path $DestinationPath -Parent) -ItemType Directory -Force)
-    [System.IO.File]::WriteAllBytes($DestinationPath, $script:Blobs[$BlobName])
+    [System.IO.File]::WriteAllBytes($DestinationPath, (Get-FixtureBlobContent $BlobName))
 }
 function Set-BlobContent {
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'In-memory storage mock.')]
@@ -79,7 +88,12 @@ function Set-BlobContent {
     if ($Conditions.ContainsKey('If-None-Match') -and $script:Blobs.ContainsKey($BlobName)) { Invoke-HttpFailure 412 }
     if ($Conditions.ContainsKey('If-Match') -and $Conditions['If-Match'] -cne ('"version-' + $script:Version + '"')) { Invoke-HttpFailure 412 }
     if ($script:UploadCount -eq $script:FailAt -and -not $script:CommitThenFail) { throw 'Synthetic upload interruption' }
-    $script:Blobs[$BlobName] = [System.IO.File]::ReadAllBytes($SourcePath)
+    if ($script:BlobDirectory) {
+        $destination = Join-Path $script:BlobDirectory $BlobName
+        [void][IO.Directory]::CreateDirectory((Split-Path $destination -Parent))
+        $script:Blobs[$BlobName] = Copy-Item -LiteralPath $SourcePath -Destination $destination -Force -PassThru
+    }
+    else { $script:Blobs[$BlobName] = [System.IO.File]::ReadAllBytes($SourcePath) }
     if ($script:UploadCount -eq $script:CorruptUploadAt) { $script:Blobs[$BlobName] = [byte[]]@(0, 1, 2) }
     if ($BlobName -eq $script:PointerName) { $script:Version++ }
     if ($script:ObserveUploads) {
@@ -91,11 +105,13 @@ function Set-BlobContent {
         throw 'Synthetic committed response loss'
     }
 }
-function Publish-Store([string]$Path, $Snapshot) {
-    $null = Publish-ExportGeneration -AccountName fixture -StorageToken synthetic -ExportsPath $Path -Snapshot $Snapshot
+function Publish-Store([string]$Path, $Snapshot, $Coverage) {
+    $null = Publish-ExportGeneration -AccountName fixture -StorageToken synthetic -ExportsPath $Path -Snapshot $Snapshot -VulnerabilitySnapshotDate $Coverage
 }
 function Get-Snapshot { Get-ExportPublicationSnapshot -AccountName fixture -StorageToken synthetic }
 function Assert-VisibleStore([string]$ExpectedId, $Snapshot = (Get-Snapshot)) {
+    $expectedDate = if ($ExpectedId -eq 'old') { '2026-01-01' } else { '2026-01-02' }
+    Assert-True ($Snapshot.Manifest.VulnerabilitySnapshotDate -ceq $expectedDate) 'Snapshot coverage and verified store diverged.'
     $readPath = Join-Path $script:Root ([guid]::NewGuid().ToString('N'))
     [void](New-Item -Path $readPath -ItemType Directory)
     Receive-ExportGeneration -AccountName fixture -StorageToken synthetic -Snapshot $Snapshot -DestinationPath $readPath
@@ -115,6 +131,7 @@ function Test-SequentialExportRefresh {
     param()
     $script:Blobs = @{}
     $script:Version = 0
+    $script:BlobDirectory = Join-Path $script:Root storage
     $StorageAccountName = $storageToken = 'synthetic'
     $Script:MdeApiUrl = $Script:MdeBulkExportUrl = 'https://example.invalid/bulk'
     $IncludeAdvancedHunting = $false
@@ -123,6 +140,8 @@ function Test-SequentialExportRefresh {
     $secondGroup = '2'
     $replacementIds = @()
     $payloadVersion = '1'
+    $observation = @{}
+    $emptyCurrent = $false
     function Get-BlobList { $script:Blobs.Keys }
     function Write-MemoryUsage {}
     function Invoke-FullGarbageCollection {}
@@ -151,6 +170,8 @@ function Test-SequentialExportRefresh {
         $part = ([uri]$Uri).Segments[-1]
         $id = if ($replacementIds.Count) { $replacementIds[[int]$part-1] } else { "$snapshotDate-$part" }
         $row = Get-TestVulnRow -Id $id -CveId "CVE-2026-000$part" -SnapshotDate $snapshotDate -Version $payloadVersion
+        if ($emptyCurrent) { $row.IsOnboarded = $false }
+        if ($observation.ContainsKey($id)) { $row.FirstSeenTimestamp = $row.LastSeenTimestamp = $observation[$id] }
         # Later replacements report only today's window for a continuing ID.
         if ($payloadVersion -eq '1' -and $id -match '^(\d{4}-\d{2}-\d{2})-') { $row.FirstSeenTimestamp = $Matches[1] }
         Write-GzipTextFile -Path $OutFile -Content ($row | ConvertTo-Json -Compress)
@@ -166,7 +187,18 @@ function Test-SequentialExportRefresh {
         $templates = $source.IndexOf('# Download templates', $restore)
         $collect = $source.IndexOf('$vulnerabilitySnapshotDate = $null', $templates)
         $finish = $source.IndexOf('$Script:PipelineHuntingHealth.advancedHuntingRefresh =', $collect)
-        $stages[$publisher] = [scriptblock]::Create($source.Substring($restore, $templates - $restore) + "`n" + $source.Substring($collect, $finish - $collect))
+        $meta = $source.IndexOf('$dataQualityMeta = @{', $finish)
+        $metaEnd = $source.IndexOf('$dataQualityMetaScript =', $meta)
+        $publish = $source.IndexOf('Export-ToBlobStorage ' + [char]96, $metaEnd)
+        $end = $source.IndexOf('Set-PipelineExecutionStage', $publish)
+        $publisherAst = [Management.Automation.Language.Parser]::ParseInput($source, [ref]$null, [ref]$null)
+        $definitions = foreach ($name in 'Assert-VulnSnapshotDate','Publish-VulnStoreFromBulkSnapshot','Assert-ExportGenerationManifest',
+            'Get-ExportPublicationSnapshot','Receive-ExportGeneration','Publish-ExportGeneration','Export-ToBlobStorage') {
+            $functionAst = $publisherAst.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $true)
+            $functionAst.Extent.Text
+        }
+        $stages[$publisher] = [scriptblock]::Create(($definitions -join "`n") + "`n" + $source.Substring($restore, $templates - $restore) + "`n" + $source.Substring($collect, $finish - $collect) +
+            "`n" + $source.Substring($meta, $metaEnd - $meta) + "`n" + $source.Substring($publish, $end - $publish))
     }
     function Invoke-MultipartRefresh {
         param([string]$Publisher, [string[]]$ExpectedIds, [switch]$UseExistingExportsOnly)
@@ -174,10 +206,19 @@ function Test-SequentialExportRefresh {
         $tempRoot = Join-Path $script:Root ([guid]::NewGuid().ToString('N'))
         $tempExports = Join-Path $tempRoot exports
         [void][IO.Directory]::CreateDirectory($tempExports)
+        $tempDashboards = Join-Path $tempRoot dashboards
+        $dashboardStatusOutputPath = Join-Path $tempDashboards 'absent.html'
+        $useGzip = $UseBoundedPublicationMetadataReader = $true
+        $normalizedQuality = $null
+        $Script:PipelineRunId = [guid]::NewGuid().ToString('N')
+        $Script:PipelineStartedOnUtc = [datetime]::UtcNow
+        $generatedOnUtc = $Script:PipelineStartedOnUtc.ToString('o')
         $null = . $stages[$Publisher]
-        Publish-Store $tempExports $exportSnapshot
-
         $snapshot = Get-Snapshot
+        $expectedCollection = if ($UseExistingExportsOnly) { 'saved-exports' } else { 'fresh-mde' }
+        $coverage = if ($UseExistingExportsOnly) { $exportSnapshot.Manifest.PSObject.Properties['VulnerabilitySnapshotDate']?.Value } else { $snapshotDate }
+        Assert-True ($snapshot.Manifest.Generation -ceq $Script:CommittedExportGeneration -and $dataQualityMeta.collection -ceq $expectedCollection -and
+            $dataQualityMeta.vulnerabilitySnapshotDate -ceq $coverage -and $snapshot.Manifest.PSObject.Properties['VulnerabilitySnapshotDate']?.Value -ceq $coverage) 'Stage E metadata and committed coverage diverged.'
         $readback = Join-Path $tempRoot readback
         Receive-ExportGeneration -AccountName fixture -StorageToken synthetic -Snapshot $snapshot -DestinationPath $readback
         $raw = @(Get-VulnLegacySnapshotFile -BasePath $readback)
@@ -187,7 +228,7 @@ function Test-SequentialExportRefresh {
         $ids = @(Read-VulnContentStoreRow -BasePath $readback | ForEach-Object Id | Sort-Object)
         Assert-True (($ids -join ',') -ceq ($ExpectedIds -join ',')) "Unexpected current/history identities: $ids"
         $current = @(Read-VulnNdjsonRecordsFromPath -Path (Get-VulnCurrentPath $readback) | ForEach-Object Id | Sort-Object)
-        $expectedCurrent = if ($replacementIds.Count) { ($replacementIds | Sort-Object) -join ',' } else { "$snapshotDate-1,$snapshotDate-2,$snapshotDate-3" }
+        $expectedCurrent = if ($emptyCurrent) { '' } elseif ($replacementIds.Count) { ($replacementIds | Sort-Object) -join ',' } else { "$snapshotDate-1,$snapshotDate-2,$snapshotDate-3" }
         Assert-True (($current -join ',') -ceq $expectedCurrent) 'Current rows lost a part or mixed in stale data.'
         Write-Host "Verified $Publisher saved=$UseExistingExportsOnly date=$snapshotDate rows=$($ids.Count) raw=$($raw.Count)"
         return $readback
@@ -240,7 +281,30 @@ function Test-SequentialExportRefresh {
         $row = Get-TestVulnRow -Id "2026-01-02-$index" -CveId "CVE-2026-000$index" -SnapshotDate '2026-01-02' -Version '1'
         $roots["VulnExport_1_2026-01-02_part_$($index-1).json"] = [Text.Encoding]::UTF8.GetBytes(($row | ConvertTo-Json -Compress))
     }
-    $roots['VulnExport_9_2026-01-03_part_0.json'] = [Text.Encoding]::UTF8.GetBytes('{"Id":"stale"}')
+    $stale = Get-TestVulnRow -Id 'stale' -CveId 'CVE-2026-0004' -SnapshotDate '2026-01-03' -Version '1'
+    $roots['VulnExport_9_2026-01-03_part_0.json'] = [Text.Encoding]::UTF8.GetBytes(($stale | ConvertTo-Json -Compress))
+    # Reverse the order. Neither a root nor a committed generation can supply
+    # a later snapshot in place of the actual download.
+    $reversed = Join-Path $script:Root reversed
+    [void][IO.Directory]::CreateDirectory($reversed)
+    $script:Blobs = $roots.Clone()
+    $script:Version = 0
+    foreach ($name in $roots.Keys) {
+        if ($name -like '*2026-01-02*') { $script:Blobs.Remove($name); continue }
+        $path = Join-Path $reversed $name
+        [IO.File]::WriteAllBytes($path, (Get-FixtureBlobContent $name))
+        $script:Blobs[$name] = Get-Item $path
+    }
+    $snapshotDate = '2026-01-02'
+    foreach ($publisher in $automation,$flex) {
+        if ($publisher -eq $flex) { Publish-Store $reversed (Get-Snapshot) '2026-01-01' }
+        $before = $script:UploadCount
+        $hashes = @($script:Blobs.Values | ForEach-Object { Get-FileSha256Hex $_.FullName })
+        $errorText = try { Invoke-MultipartRefresh $publisher $bothDays } catch { $_.Exception.Message }
+        Assert-True ($errorText -like '*restored snapshot is newer*' -and $script:UploadCount -eq $before) 'Restored future input displaced the fresh export.'
+        Assert-True (-not (Compare-Object $hashes @($script:Blobs.Values | ForEach-Object { Get-FileSha256Hex $_.FullName }))) 'Reversed refresh altered the store.'
+    }
+    Write-Host 'Reversed incoming/restored order rejected without writes for legacy roots and immutable generations.'
     $script:Blobs = $roots.Clone()
     $script:Version = 0
     $snapshotDate = '2026-01-03'
@@ -298,8 +362,101 @@ function Test-SequentialExportRefresh {
     $snapshotDate = '2026-01-02'
     Write-Host 'Same-date replacement, changed partitioning, removal, continuity, content-only update and identical replay passed.'
 
+    # First transition has a narrow window. Serialize, restore, correct from
+    # a new job, then verify the closed observation in every representation.
+    $script:Blobs = @{}
+    $script:Version = 0
+    $snapshotDate = '2026-01-01'
+    $replacementIds = @('continuing')
+    $null = Invoke-MultipartRefresh $automation $replacementIds
+    $snapshotDate = '2026-01-02'
+    $payloadVersion = '2'
+    $narrow = Invoke-MultipartRefresh $flex $replacementIds
+    $carried = Read-VulnNdjsonRecordsFromPath (Get-VulnCurrentPath $narrow)
+    Assert-True ($carried.FirstSeenTimestamp -ceq '2026-01-01' -and $carried.LastSeenTimestamp -ceq '2026-01-02') 'First transition lost the observed start.'
+    $emptyCurrent = $true
+    $closed = Invoke-MultipartRefresh $automation $replacementIds
+    $views = @(
+        (Read-GzipTextFile (Get-VulnHistoryPath $closed '2026Q1') | ConvertFrom-Json -Depth 20).snapshots[0].closed.row
+        (Read-VulnNdjsonRecordsFromPath (Get-VulnHistoryRowsPath $closed '2026Q1'))
+        (Read-VulnContentStoreRow $closed)
+    )
+    Assert-True ($views.Count -eq 3) 'Expected one closure in each view.'
+    foreach ($view in $views) {
+        Assert-True ([string]$view.Id -ceq 'continuing' -and [string]$view.FirstSeenTimestamp -ceq '2026-01-01' -and
+            [string]$view.LastSeenTimestamp -ceq '2026-01-01') 'Prior interval lost in history, sidecar or projection.'
+    }
+    $snapshotDate = '2026-01-03'
+    $null = Invoke-MultipartRefresh $flex $replacementIds
+    $null = Invoke-MultipartRefresh $automation $replacementIds -UseExistingExportsOnly
+    $emptyCurrent = $false
+    Write-Host 'Narrow first transition, restored closure, zero current with surviving history and saved coverage passed.'
+
+    # The last Jan 2 observation disappears, leaving only Jan 1 endpoints.
+    $script:Blobs = @{}
+    $script:Version = 0
+    $snapshotDate = '2026-01-01'
+    $observation = @{ continuing = $snapshotDate }
+    $null = Invoke-MultipartRefresh $flex $replacementIds
+    $snapshotDate = '2026-01-02'
+    $replacementIds = @('continuing','temporary')
+    $null = Invoke-MultipartRefresh $automation $replacementIds
+    $replacementIds = @('continuing')
+    $corrected = Invoke-MultipartRefresh $flex $replacementIds
+    Assert-True ((Get-VulnStoreLatestSnapshotDate $corrected) -ceq '2026-01-01') 'Expected coverage independent of observed timestamps.'
+    $correctedSnapshot = Get-Snapshot
+    $snapshotDate = '2026-01-01'
+    $before = $script:UploadCount
+    $errorText = try { Invoke-MultipartRefresh $automation $replacementIds } catch { $_.Exception.Message }
+    Assert-True ($errorText -like '*older than*' -and $script:UploadCount -eq $before) 'Post-correction backfill was accepted.'
+    $snapshotDate = '2026-01-03'
+    $null = Invoke-MultipartRefresh $automation $replacementIds
+    $advanced = Get-Snapshot
+    Assert-True ($advanced.Manifest.Generation -cne $correctedSnapshot.Manifest.Generation -and
+        ($advanced.Manifest.Files.Sha256 -join ',') -ceq ($correctedSnapshot.Manifest.Files.Sha256 -join ',') -and
+        $script:UploadCount -eq $before + $advanced.Manifest.Files.Count + 1) 'Coverage-only advance did not commit a new complete generation.'
+    $before = $script:UploadCount
+    $null = Invoke-MultipartRefresh $flex $replacementIds
+    Assert-True ($script:UploadCount -eq $before) 'Identical coverage replay wrote files.'
+    Assert-Failure { Publish-Store $corrected $correctedSnapshot '2026-01-04' } 'Stale coverage-only writer replaced a winner.'
+    Assert-True ((Get-Snapshot).ETag -ceq $advanced.ETag) 'Stale CAS changed coverage.'
+    Write-Host 'Post-correction coverage, identical-byte date advance, verified zero-write replay and competing pointer CAS passed.'
+
+    $emptyCurrent = $true
+    $known = Invoke-MultipartRefresh $flex $replacementIds
+    $knownRow = Read-VulnContentStoreRow $known
+    Assert-True ($knownRow.LastSeenTimestamp -ceq '2026-01-01') 'Closure advanced a known earlier observation to yesterday.'
+    $emptyCurrent = $false
+
+    # Jan 1 and Jan 3 evidence cannot prove Jan 2. A removal must stop
+    # without publishing a clipped/invented observation or losing history.
+    $script:Blobs = @{}
+    $script:Version = 0
+    $observation = @{}
+    $snapshotDate = '2026-01-01'
+    $null = Invoke-MultipartRefresh $automation $replacementIds
+    $snapshotDate = '2026-01-03'
+    $null = Invoke-MultipartRefresh $flex $replacementIds
+    $gap = Get-Snapshot
+    $before = $script:UploadCount
+    $replacementIds = @('replacement')
+    $errorText = try { Invoke-MultipartRefresh $automation $replacementIds } catch { $_.Exception.Message }
+    Assert-True ($errorText -like '*prior observation window*' -and $before -eq $script:UploadCount -and
+        (Get-Snapshot).ETag -ceq $gap.ETag) 'An ambiguous removal fabricated a prior observation.'
+    Receive-ExportGeneration -AccountName fixture -StorageToken synthetic -Snapshot $gap -DestinationPath (Join-Path $script:Root gap)
+    Write-Host 'Ambiguous Jan 1 to Jan 3 removal stopped before publication with prior generation intact.'
+    $gap.Manifest.VulnerabilitySnapshotDate = '2026-01-02'
+    $gap.Manifest | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $script:Blobs[$script:PointerName].FullName
+    $errorText = try { Invoke-MultipartRefresh $flex $replacementIds } catch { $_.Exception.Message }
+    Assert-True ($errorText -like '*conflicts with the canonical store*' -and $before -eq $script:UploadCount) 'Canonical conflict was accepted.'
+    $replacementIds = @()
+    $payloadVersion = '1'
+    $snapshotDate = '2026-01-02'
+
     # A raw-only generation must retain all older parts but no stale members
     # of the incoming date, including a bucket missing from the fresh export.
+    $script:Blobs = @{}
+    $script:Version = 0
     $legacyOnly = Join-Path $script:Root 'raw-only'
     [void][IO.Directory]::CreateDirectory($legacyOnly)
     foreach ($index in 1..3) {
@@ -332,6 +489,7 @@ $script:Root = Join-Path ([System.IO.Path]::GetTempPath()) ('atomic-export-regre
 [void](New-Item -Path $script:Root -ItemType Directory)
 try {
     Test-SequentialExportRefresh
+    $script:BlobDirectory = $null
     $script:Blobs = @{}; $script:Version = 0
     $old = Join-Path $script:Root 'old'
     $new = Join-Path $script:Root 'new'
@@ -357,10 +515,25 @@ try {
     foreach ($file in (Get-ChildItem -LiteralPath $old -File)) { $script:Blobs[$file.Name] = [System.IO.File]::ReadAllBytes($file.FullName) }
     $legacy = $script:Blobs.Clone()
     Publish-Store $old $absent
+    $undated = Get-Snapshot
+    Assert-True ($null -eq $undated.Manifest.PSObject.Properties['VulnerabilitySnapshotDate']) 'Legacy generation acquired invented coverage.'
+    Publish-Store $old $undated '2026-01-01'
     Assert-VisibleStore old
     $baseline = $script:Blobs.Clone()
     $baselineVersion = $script:Version
     $oldSnapshot = Get-Snapshot
+    Assert-True ($oldSnapshot.Manifest.Generation -cne $undated.Manifest.Generation) 'Adding authoritative coverage reused an undated generation.'
+    $invalid = $oldSnapshot.Manifest.PSObject.Copy()
+    $invalid.Files = @($invalid.Files | Where-Object Name -ne $Script:VulnCurrentFileName)
+    Assert-Failure { Assert-ExportGenerationManifest $invalid } 'Coverage was accepted without a canonical current store.'
+    foreach ($bad in $null, '', 20260101, @('2026-01-01'), '2026-02-29', '2026-1-01', '2026-01-01T00:00:00Z', "2026-01-01`n") {
+        $invalid = $oldSnapshot.Manifest.PSObject.Copy()
+        $invalid.VulnerabilitySnapshotDate = $bad
+        $script:Blobs[$script:PointerName] = [Text.Encoding]::UTF8.GetBytes(($invalid | ConvertTo-Json -Depth 12))
+        Assert-Failure { Get-Snapshot } 'Malformed coverage silently fell back to inference.'
+    }
+    $script:Blobs = $baseline.Clone()
+    Write-Host 'Missing optional coverage, date-only upgrade, malformed calendar dates and canonical conflict checks passed.'
     $fileCount = @(Get-ExportTransferArtifactNames -BasePath $new).Count
     Assert-True (@(Get-ExportTransferArtifactNames -BasePath $new | Where-Object { $_ -like 'VulnHistory*' }).Count -gt 0) 'Expected real history files in upload boundary coverage.'
 
@@ -369,7 +542,13 @@ try {
     $memberBytes = ($oldSnapshot.Manifest.Files | Measure-Object Length -Sum).Sum
     Assert-True ($script:UploadCount -eq 0 -and $reused -ceq $oldSnapshot.Manifest.Generation) 'Identical replay must verify and reuse without any PUT.'
     Write-Host "Identical replay avoided $($oldSnapshot.Manifest.Files.Count) member PUTs ($memberBytes bytes), plus pointer PUT."
-    Publish-Store $new $oldSnapshot
+    $different = $oldSnapshot.Manifest.PSObject.Copy()
+    $different.VulnerabilitySnapshotDate = '2026-01-02'
+    $script:Blobs[$script:PointerName] = [Text.Encoding]::UTF8.GetBytes(($different | ConvertTo-Json -Depth 12))
+    Assert-Failure { Publish-Store $old $oldSnapshot } 'Replay accepted a changed coverage field with matching generation and ETag.'
+    Assert-True ($script:UploadCount -eq 0) 'Failed replay wrote a member.'
+    $script:Blobs = $baseline.Clone()
+    Publish-Store $new $oldSnapshot '2026-01-02'
     $historySnapshot = Get-Snapshot
     $historyBaseline = $script:Blobs.Clone()
     $historyVersion = $script:Version
@@ -381,7 +560,9 @@ try {
         $bytes[-1] = $bytes[-1] -bxor 1
         [IO.File]::WriteAllBytes($path, $bytes)
         Publish-Store $changed $historySnapshot
-        Assert-True ((Get-Snapshot).Manifest.Generation -cne $historySnapshot.Manifest.Generation) "Same-length change to $member must publish."
+        $republished = Get-Snapshot
+        Assert-True ($republished.Manifest.Generation -cne $historySnapshot.Manifest.Generation -and
+            $republished.Manifest.VulnerabilitySnapshotDate -ceq $historySnapshot.Manifest.VulnerabilitySnapshotDate) "Change to $member must republish with existing coverage."
         Remove-Item -LiteralPath $changed -Recurse -Force
         $script:Blobs = $historyBaseline.Clone(); $script:Version = $historyVersion
     }
@@ -394,10 +575,10 @@ try {
     foreach ($boundary in 1..($fileCount + 1)) {
         $script:Blobs = $baseline.Clone(); $script:Version = $baselineVersion
         $script:UploadCount = 0; $script:FailAt = $boundary
-        Assert-Failure { Publish-Store $new $oldSnapshot } "Upload boundary $boundary should interrupt."
+        Assert-Failure { Publish-Store $new $oldSnapshot '2026-01-02' } "Upload boundary $boundary should interrupt."
         Assert-VisibleStore old
         $script:FailAt = 0
-        Publish-Store $new (Get-Snapshot)
+        Publish-Store $new (Get-Snapshot) '2026-01-02'
         Assert-VisibleStore new
         Assert-VisibleStore old $oldSnapshot
     }
@@ -405,16 +586,22 @@ try {
     foreach ($boundary in 1..($fileCount + 1)) {
         $script:Blobs = $baseline.Clone(); $script:Version = $baselineVersion
         $script:UploadCount = 0; $script:FailAt = $boundary; $script:CommitThenFail = $true
-        Publish-Store $new $oldSnapshot
+        Publish-Store $new $oldSnapshot '2026-01-02'
         Assert-VisibleStore new
     }
     # If response loss cannot be reconciled, stop. A committed pointer is still
     # coherent; an uncommitted pointer still selects the complete prior store.
+    $script:Blobs = $baseline.Clone(); $script:Version = $baselineVersion
+    $script:UploadCount = 0; $script:FailAt = $fileCount + 1
+    $script:MismatchCoverageOnReadback = $true
+    Assert-Failure { Publish-Store $new $oldSnapshot '2026-01-02' } 'Lost response accepted a readback with different coverage.'
+    $script:MismatchCoverageOnReadback = $false
+    Assert-VisibleStore new
     $script:HideReadbackOnFailure = $true
     foreach ($boundary in 1..($fileCount + 1)) {
         $script:Blobs = $baseline.Clone(); $script:Version = $baselineVersion
         $script:UploadCount = 0; $script:FailAt = $boundary
-        Assert-Failure { Publish-Store $new $oldSnapshot } 'Unavailable response-loss readback must stop.'
+        Assert-Failure { Publish-Store $new $oldSnapshot '2026-01-02' } 'Unavailable response-loss readback must stop.'
         $script:FailRead = $false
         Assert-VisibleStore $(if ($boundary -eq $fileCount + 1) { 'new' } else { 'old' })
     }
@@ -422,12 +609,12 @@ try {
     $script:FailAt = 0; $script:CommitThenFail = $false
     $script:Blobs = $baseline.Clone(); $script:Version = $baselineVersion
     $script:UploadCount = 0; $script:CorruptUploadAt = 1
-    Assert-Failure { Publish-Store $new $oldSnapshot } 'Incorrect successful upload bytes must not publish.'
+    Assert-Failure { Publish-Store $new $oldSnapshot '2026-01-02' } 'Incorrect successful upload bytes must not publish.'
     Assert-VisibleStore old
     $script:CorruptUploadAt = 0
     $script:Blobs = $baseline.Clone(); $script:Version = $baselineVersion
     $script:ObserveUploads = $true
-    Publish-Store $new $oldSnapshot
+    Publish-Store $new $oldSnapshot '2026-01-02'
     $script:ObserveUploads = $false
     Assert-Failure { Publish-Store $old $oldSnapshot } 'A stale concurrent publisher must not replace the winner.'
     Assert-VisibleStore new
@@ -435,8 +622,8 @@ try {
 
     # Two first-generation writers use create-only CAS, never last-writer wins.
     $script:Blobs = $legacy.Clone(); $script:Version = 0
-    Publish-Store $new $absent
-    Assert-Failure { Publish-Store $old $absent } 'A stale legacy publisher must not replace a new pointer.'
+    Publish-Store $new $absent '2026-01-02'
+    Assert-Failure { Publish-Store $old $absent '2026-01-01' } 'A stale legacy publisher must not replace a new pointer.'
     Assert-VisibleStore new
     foreach ($name in $legacy.Keys) {
         Assert-True ([Convert]::ToBase64String($legacy[$name]) -ceq [Convert]::ToBase64String($script:Blobs[$name])) 'Legacy canonical bytes were changed.'

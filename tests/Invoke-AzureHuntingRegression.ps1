@@ -111,7 +111,7 @@ try {
             $definition = $ast.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $true)
             . ([scriptblock]::Create($definition.Extent.Text))
         }
-        $start = $ast.Find({ param($node) $node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -eq '$vulnerabilitySnapshotDate' }, $true)
+        $start = $ast.Find({ param($node) $node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -ceq '$vulnerabilitySnapshotDate' }, $true)
         $end = $ast.Find({ param($node) $node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -eq '$Script:PipelineHuntingHealth.advancedHuntingRefresh' }, $true)
         $meta = $ast.Find({ param($node) $node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -eq '$dataQualityMeta' }, $true)
         $stage = [scriptblock]::Create($ast.Extent.Text.Substring($start.Extent.StartOffset, $end.Extent.EndOffset - $start.Extent.StartOffset) + "`n" + $meta.Extent.Text)
@@ -191,6 +191,13 @@ try {
             }
             if ($dataQualityMeta.advancedHuntingRefresh -ne $expected) { throw "Incorrect health for $case." }
             if ($case -in 'disabled','saved' -and $calls.Query) { throw 'Unexpected Graph request.' }
+            if ($UseExistingExportsOnly) {
+                . $publish
+                if (-not $finalStatusUploaded -or $calls.Status.collection -ne 'saved-exports' -or $calls.Health.collection -ne 'saved-exports' -or
+                    $null -ne $calls.Status.vulnerabilitySnapshotDate -or $null -ne $calls.Health.vulnerabilitySnapshotDate) {
+                    throw 'Saved legacy replay claimed fresh coverage.'
+                }
+            }
             if ($case -in 'current-cache','generation-cache','empty','saved','negative-evidence' -and ($calls.Blob -or (Get-FileHash $current).Hash -cne $prior)) { throw 'Cache changed or re-downloaded.' }
             if ($expected -like 'degraded-*') {
                 if ($dataQualityMeta.collection -ne 'fresh-mde' -or $dataQualityMeta.advancedHuntingHttpStatus -ne $httpCode -or
@@ -202,6 +209,8 @@ try {
                 . $publish
                 if (-not $finalStatusUploaded -or $calls.Status.status -ne 'succeeded' -or $calls.Status.stage -ne 'Completed' -or
                     -not $calls.RunId -or $calls.RunId -cne $calls.Status.runId -or $calls.Health.collection -ne 'fresh-mde' -or
+                    $calls.Status.collection -ne 'fresh-mde' -or $calls.Health.vulnerabilitySnapshotDate -cne '2026-01-01' -or
+                    $calls.Status.vulnerabilitySnapshotDate -cne $calls.Health.vulnerabilitySnapshotDate -or
                     $calls.Health.advancedHuntingRefresh -ne $expected -or $calls.Health.advancedHuntingHttpStatus -ne $httpCode -or
                     $calls.Status.advancedHuntingRefresh -ne $expected -or $calls.Status.advancedHuntingHttpStatus -ne $httpCode) {
                     throw "Stage E lost degraded health for $case."

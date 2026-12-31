@@ -175,18 +175,20 @@ $script:ReadExportSnapshot = [pscustomobject]@{ ETag = $null; Manifest = $null }
 $script:ExportTransactionCalls = 0
 function Publish-ExportGeneration {
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', '', Justification = 'The dedicated atomic-export regression exercises the real protocol; this suite isolates dashboard publication.')]
-    param($AccountName, $StorageToken, $ExportsPath, $Snapshot, $UseGzip)
+    param($AccountName, $StorageToken, $ExportsPath, $Snapshot, $UseGzip, $VulnerabilitySnapshotDate)
+    if ($PublicationRunId) { Assert-True ($VulnerabilitySnapshotDate -ceq '2026-08-02') 'Publication lost the snapshot date.' }
     Assert-True ([object]::ReferenceEquals($Snapshot, $script:ReadExportSnapshot)) 'Dashboard publication must forward the snapshot captured before export input reads.'
     $script:ExportTransactionCalls++
     return ('a' * 32)
 }
 $script:ActiveExportGeneration = 'a' * 32
+$script:ActiveCoverage = '2026-08-02'
 $script:FailReceipt = $false
 $script:StatusTransportFailure = ''
 function Get-ExportPublicationSnapshot {
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', '', Justification = 'Publication pointer mock.')]
     param([string]$AccountName, [string]$StorageToken)
-    return [pscustomobject]@{ Manifest = [pscustomobject]@{ Generation = $script:ActiveExportGeneration } }
+    return [pscustomobject]@{ Manifest = [pscustomobject]@{ Generation = $script:ActiveExportGeneration; VulnerabilitySnapshotDate = $script:ActiveCoverage } }
 }
 function Get-PipelineStatusSnapshot {
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', '', Justification = 'In-memory status snapshot.')]
@@ -533,7 +535,7 @@ try {
             param($Root, [bool]$ExplicitRoot = $true, [bool]$UseBoundedPublicationMetadataReader = $true, [string]$RunId, [datetime]$StartedOnUtc)
             $rootParameter = @{}
             if ($RunId) {
-                $rootParameter.PublicationSourceHealth = @{ collection = 'fresh-mde'; advancedHuntingRefresh = 'degraded-retained'; advancedHuntingHttpStatus = 403 }
+                $rootParameter.PublicationSourceHealth = @{ collection = 'fresh-mde'; vulnerabilitySnapshotDate = '2026-08-02'; advancedHuntingRefresh = 'degraded-retained'; advancedHuntingHttpStatus = 403 }
                 $rootParameter.PublicationRunId = $RunId
                 $rootParameter.PublicationStartedOnUtc = $StartedOnUtc
             }
@@ -733,6 +735,7 @@ try {
         $recordName = '_publication/dashboard.receipts.json'
         $record = [Text.Encoding]::UTF8.GetString($script:Blobs[$recordName]) | ConvertFrom-Json
         Assert-True ($record.receipts.Count -eq 1 -and $record.receipts[0].runId -ceq ('3' * 32)) 'Successful run did not get a durable receipt.'
+        Assert-True ($record.receipts[0].sourceHealth.vulnerabilitySnapshotDate -ceq '2026-08-02') 'Receipt lost snapshot coverage.'
         Assert-True ($record.receipts[0].sourceHealth.advancedHuntingRefresh -eq 'degraded-retained' -and $record.receipts[0].sourceHealth.advancedHuntingHttpStatus -eq 403) 'Receipt lost degraded hunting status.'
         $expectedRoot = Get-BlobHash $script:Blobs[$rootName]
         foreach ($name in $record.receipts[0].rootSha256.PSObject.Properties.Name) {
@@ -744,11 +747,13 @@ try {
         foreach ($entry in $artifactChecksums) {
             Assert-True ($entry.Value -eq (Get-BlobHash $script:Blobs[$entry.Name])) "Receipt checksum does not match '$($entry.Name)'."
         }
-        foreach ($activeGeneration in ('b' * 32), ('a' * 32)) {
-            $script:ActiveExportGeneration = $activeGeneration
+        foreach ($race in 'generation','coverage','older-invocation') {
+            $script:ActiveExportGeneration = if ($race -eq 'generation') { 'b' * 32 } else { 'a' * 32 }
+            $script:ActiveCoverage = if ($race -eq 'coverage') { '2026-08-03' } else { '2026-08-02' }
+            $candidateStart = if ($race -eq 'older-invocation') { $started.AddDays(-1) } else { $started.AddDays(1) }
             $script:Uploads.Clear()
             $failed = $false
-            try { & $publish $versions[1].Root $true $true ('2' * 32) $started.AddDays(-1) }
+            try { & $publish $versions[1].Root $true $true ('2' * 32) $candidateStart }
             catch { $failed = $_.Exception.Message -like '*superseded*' }
             Assert-True ($failed -and $Script:DashboardPublicationOutcome -eq 'DashboardPublicationSuperseded') 'Older writer was not fenced.'
             Assert-True (@($script:Uploads | Where-Object { $_ -in $Script:DashboardTrackedBlobNames }).Count -eq 0) 'Older writer attempted to upload a root.'
