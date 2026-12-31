@@ -110,9 +110,136 @@ function Assert-VisibleStore([string]$ExpectedId, $Snapshot = (Get-Snapshot)) {
     }
 }
 
+function Test-SequentialExportRefresh {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseDeclaredVarsMoreThanAssignments', '', Justification = 'The generated pipeline stages consume these variables.')]
+    param()
+    $script:Blobs = @{}
+    $script:Version = 0
+    $StorageAccountName = $storageToken = 'synthetic'
+    $Script:MdeApiUrl = $Script:MdeBulkExportUrl = 'https://example.invalid/bulk'
+    $IncludeAdvancedHunting = $false
+    $Script:PipelineHuntingHealth = @{}
+    $snapshotDate = '2026-01-01'
+    $secondGroup = '2'
+    function Get-BlobList { $script:Blobs.Keys }
+    function Write-MemoryUsage {}
+    function Invoke-FullGarbageCollection {}
+    function Invoke-MdeMachineStoreRefresh {
+        $path = Get-MachineCurrentPath $tempExports
+        Write-GzipTextFile -Path $path -Content '{"id":"device-001"}'
+        @{ MigratedLegacy = $false; OutputFiles = @($path) }
+    }
+    function Invoke-RestMethodWithRetry {
+        if ($UseExistingExportsOnly) { throw 'Saved replay requested fresh data.' }
+        @{ exportFiles = @(
+            "https://example.invalid/flat-va/$snapshotDate/set/json/_RbacGroupId=1/1"
+            "https://example.invalid/flat-va/$snapshotDate/set/json/_RbacGroupId=1/2"
+            "https://example.invalid/flat-va/$snapshotDate/set/json/_RbacGroupId=$secondGroup/3"
+        ) }
+    }
+    $pointerRequest = ${function:Invoke-WebRequestWithRetry}
+    function Invoke-WebRequestWithRetry {
+        param($Uri, $OutFile)
+        if (-not $OutFile) { return & $pointerRequest -Uri $Uri }
+        $part = ([uri]$Uri).Segments[-1]
+        $row = Get-TestVulnRow -Id "$snapshotDate-$part" -CveId "CVE-2026-000$part" -SnapshotDate $snapshotDate -Version '1'
+        Write-GzipTextFile -Path $OutFile -Content ($row | ConvertTo-Json -Compress)
+    }
+
+    # Execute the generated restore and collection stages in clean job directories.
+    $automation = 'azure/Invoke-DashboardPipeline.ps1'
+    $flex = 'azure/function-app/ExportAndGenerate/run.ps1'
+    $stages = @{}
+    foreach ($publisher in $automation,$flex) {
+        $source = Get-Content (Join-Path $repoRoot $publisher) -Raw
+        $restore = $source.IndexOf('$exportSnapshot = Get-ExportPublicationSnapshot')
+        $templates = $source.IndexOf('# Download templates', $restore)
+        $collect = $source.IndexOf('$vulnerabilitySnapshotDate = $null', $templates)
+        $finish = $source.IndexOf('$Script:PipelineHuntingHealth.advancedHuntingRefresh =', $collect)
+        $stages[$publisher] = [scriptblock]::Create($source.Substring($restore, $templates - $restore) + "`n" + $source.Substring($collect, $finish - $collect))
+    }
+    function Invoke-MultipartRefresh {
+        param([string]$Publisher, [string[]]$ExpectedIds, [switch]$UseExistingExportsOnly)
+        $mdeHeaders = @{}
+        $tempRoot = Join-Path $script:Root ([guid]::NewGuid().ToString('N'))
+        $tempExports = Join-Path $tempRoot exports
+        [void][IO.Directory]::CreateDirectory($tempExports)
+        $null = . $stages[$Publisher]
+        Publish-Store $tempExports $exportSnapshot
+
+        $snapshot = Get-Snapshot
+        $readback = Join-Path $tempRoot readback
+        Receive-ExportGeneration -AccountName fixture -StorageToken synthetic -Snapshot $snapshot -DestinationPath $readback
+        $raw = @(Get-VulnLegacySnapshotFile -BasePath $readback)
+        if (-not $UseExistingExportsOnly) {
+            Assert-True ($raw.Count -eq 0) 'A fresh generation published raw inputs.'
+        }
+        $ids = @(Read-VulnContentStoreRow -BasePath $readback | ForEach-Object Id | Sort-Object)
+        Assert-True (($ids -join ',') -ceq ($ExpectedIds -join ',')) "Unexpected current/history identities: $ids"
+        $current = @(Read-VulnNdjsonRecordsFromPath -Path (Get-VulnCurrentPath $readback) | ForEach-Object Id | Sort-Object)
+        Assert-True (($current -join ',') -ceq "$snapshotDate-1,$snapshotDate-2,$snapshotDate-3") 'Current rows lost a part or mixed in stale data.'
+        Write-Host "Verified $Publisher saved=$UseExistingExportsOnly date=$snapshotDate rows=$($ids.Count) raw=$($raw.Count)"
+        return $readback
+    }
+
+    $firstIds = @('2026-01-01-1','2026-01-01-2','2026-01-01-3')
+    foreach ($publisher in $automation,$flex,$automation) {
+        $published = Invoke-MultipartRefresh $publisher $firstIds
+    }
+    Assert-True ($script:Version -eq 1) 'Identical same-day refreshes should reuse the verified generation.'
+
+    # Recreate a generation written by an older publisher with unconsumed
+    # multipart files. Replay it as saved data, then recover on a fresh run.
+    foreach ($name in '1_2026-01-01_part_0','1_2026-01-01_part_1','2_2026-01-01_part_0') {
+        $row = Get-TestVulnRow -Id "old-$name" -CveId 'CVE-2026-0010' -SnapshotDate $snapshotDate -Version '1'
+        Write-GzipTextFile -Path (Join-Path $published "VulnExport_$name.json.gz") -Content ($row | ConvertTo-Json -Compress)
+    }
+    Publish-Store $published (Get-Snapshot)
+    $prior = Get-Snapshot
+    Assert-True ($prior.Manifest.Files.Count -eq 8) 'Expected five canonical files plus three raw members.'
+    $saved = Invoke-MultipartRefresh $automation $firstIds -UseExistingExportsOnly
+    Assert-True (@(Get-VulnLegacySnapshotFile $saved).Count -eq 3) 'Saved replay discarded unconsumed raw parts.'
+    $null = Invoke-MultipartRefresh $flex $firstIds
+    Receive-ExportGeneration -AccountName fixture -StorageToken synthetic -Snapshot $prior -DestinationPath (Join-Path $script:Root prior)
+    $snapshotDate = '2026-01-02'
+    $bothDays = $firstIds + @('2026-01-02-1','2026-01-02-2','2026-01-02-3')
+    $null = Invoke-MultipartRefresh $automation $bothDays
+
+    # A raw-only generation must retain all older parts but no stale members
+    # of the incoming date, including a bucket missing from the fresh export.
+    $legacyOnly = Join-Path $script:Root 'raw-only'
+    [void][IO.Directory]::CreateDirectory($legacyOnly)
+    foreach ($index in 1..3) {
+        $row = Get-TestVulnRow -Id $firstIds[$index-1] -CveId "CVE-2026-000$index" -SnapshotDate '2026-01-01' -Version '1'
+        Write-GzipTextFile -Path (Join-Path $legacyOnly "VulnExport_1_2026-01-01_part_$($index-1).json.gz") -Content ($row | ConvertTo-Json -Compress)
+    }
+    foreach ($bucket in 1,9) {
+        $row = Get-TestVulnRow -Id "stale-$bucket" -CveId 'CVE-2026-0099' -SnapshotDate $snapshotDate -Version '1'
+        Write-GzipTextFile -Path (Join-Path $legacyOnly "VulnExport_${bucket}_2026-01-02_part_0.json.gz") -Content ($row | ConvertTo-Json -Compress)
+    }
+    Publish-Store $legacyOnly (Get-Snapshot)
+    $null = Invoke-MultipartRefresh $flex $bothDays
+
+    # A part the store would filter out must stop the whole import.
+    $secondGroup = 'unknown'
+    $before = $script:UploadCount
+    $errorText = try { Invoke-MultipartRefresh $automation $bothDays } catch { $_.Exception.Message }
+    Assert-True ($errorText -like 'Unrecognized bulk vulnerability snapshot*' -and $script:UploadCount -eq $before) 'An incomplete export was accepted.'
+
+    # Unrelated publication callers must still fail on colliding output names.
+    $duplicate = Join-Path $legacyOnly 'VulnExport_1_2026-01-02_part_0.json'
+    Expand-GzipFile -InputPath "$duplicate.gz" -OutputPath $duplicate
+    $before = $script:UploadCount
+    $errorText = try { Publish-Store $legacyOnly (Get-Snapshot); '' } catch { $_.Exception.Message }
+    Assert-True ($errorText -ceq 'Duplicate export generation filename.' -and $script:UploadCount -eq $before) 'Duplicate guard was bypassed.'
+    Write-Host 'Sequential multipart publication, prior generation recovery, saved replay and duplicate guard passed.'
+}
+
 $script:Root = Join-Path ([System.IO.Path]::GetTempPath()) ('atomic-export-regression-' + [guid]::NewGuid().ToString('N'))
 [void](New-Item -Path $script:Root -ItemType Directory)
 try {
+    Test-SequentialExportRefresh
+    $script:Blobs = @{}; $script:Version = 0
     $old = Join-Path $script:Root 'old'
     $new = Join-Path $script:Root 'new'
     [void](New-Item -Path $old, $new -ItemType Directory)

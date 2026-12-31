@@ -24213,7 +24213,7 @@ try {
 	$downloadableBlobs = @($existingBlobs | Where-Object { Test-IsExportTransferArtifactName -Name $_ })
 	$legacyMachineBlobs = @($existingBlobs | Where-Object { $_ -match '^Machines_\d{4}-\d{2}-\d{2}\.json(\.gz)?$' })
 	$legacyAdvancedHuntingBlobs = @($existingBlobs | Where-Object { $_ -match '^AdvancedHunting_\d+_\d{4}-\d{2}-\d{2}\.json(\.gz)?$' })
-	$legacyVulnerabilityBlobs = @($existingBlobs | Where-Object { $_ -match '^VulnExport_\d+_\d{4}-\d{2}-\d{2}\.json(\.gz)?$' })
+	$legacyVulnerabilityBlobs = @($existingBlobs | Where-Object { Test-IsLegacyVulnSnapshotFileName -Name $_ })
 	$hasMachineCurrentBlob = $downloadableBlobs -contains $Script:MachineCurrentFileName
 	$hasAdvancedHuntingCurrentBlob = $downloadableBlobs -contains $Script:AdvancedHuntingCurrentFileName
 	$hasCanonicalVulnStore = ($downloadableBlobs -contains $Script:VulnCurrentFileName) -or (@($downloadableBlobs | Where-Object { Test-IsVulnHistoryFileName -Name $_ }).Count -gt 0)
@@ -24232,7 +24232,7 @@ try {
 		elseif (($blobName -in $legacyAdvancedHuntingBlobs) -and ($IncludeAdvancedHunting -or $hasAdvancedHuntingCurrentBlob)) {
 			$shouldDownload = $false
 		}
-		elseif (($blobName -in $legacyVulnerabilityBlobs) -and $hasCanonicalVulnStore -and -not $UseExistingExportsOnly) {
+		elseif ($null -eq $exportSnapshot.Manifest -and ($blobName -in $legacyVulnerabilityBlobs) -and $hasCanonicalVulnStore -and -not $UseExistingExportsOnly) {
 			$shouldDownload = $false
 		}
 		elseif ((Test-IsMachineHistorySegmentFileName -Name $blobName) -and $hasMachineCurrentBlob) {
@@ -24253,6 +24253,10 @@ try {
 		if ($null -eq $exportSnapshot.Manifest) {
 			Get-BlobContent -AccountName $StorageAccountName -Container $Script:BlobContainers.Exports -BlobName $blobName -DestinationPath $localFile -StorageToken $storageToken
 		}
+
+		# Fresh collection reads raw parts in their original compression.
+		# Expanding a restored gzip here can overwrite a plain snapshot.
+		if (-not $UseExistingExportsOnly -and $blobName -in $legacyVulnerabilityBlobs) { continue }
 
 		# Decompress .gz files
 		if (($blobName -like '.dashboard-cache/*') -or (Test-IsNativeCompressedStoreFileName -Name $blobName)) {
@@ -24327,14 +24331,35 @@ try {
 	else {
 		# Bulk vulnerability export
 		Write-Output 'Requesting bulk vulnerability export...'
-		$bulkExport = Invoke-MdeBulkVulnerabilitySnapshotDownload -Headers $mdeHeaders -OutputPath $tempExports -ExportUrl $Script:MdeBulkExportUrl
+		# The store deliberately leaves unconsumed same-day inputs intact.
+		# Keep downloads outside the directory published as the next generation.
+		$bulkPath = Join-Path $tempRoot 'bulk'
+		[void][IO.Directory]::CreateDirectory($bulkPath)
+		$bulkExport = Invoke-MdeBulkVulnerabilitySnapshotDownload -Headers $mdeHeaders -OutputPath $bulkPath -ExportUrl $Script:MdeBulkExportUrl
 		Write-Output "  Downloading $($bulkExport.ExportFileCount) export file(s)..."
+		$freshDates = @{}
 		foreach ($downloadedFile in $bulkExport.DownloadedFiles) {
-			Write-Output "  Downloading $(Split-Path -Leaf $downloadedFile)..."
+			$fileName = [IO.Path]::GetFileName($downloadedFile)
+			if (-not (Test-IsLegacyVulnSnapshotFileName -Name $fileName)) {
+				throw 'Unrecognized bulk vulnerability snapshot filename. Cannot safely select the complete export.'
+			}
+			$freshDates[(Get-VulnSnapshotDateFromName -Name $fileName)] = $true
+			Write-Output "  Downloading $fileName..."
 		}
 
 		Write-Output "Updating vulnerability current/history store..."
-		$vulnStore = Publish-VulnStoreFromBulkSnapshot -BasePath $tempExports -RemoveSnapshotFiles
+		# A complete new export supersedes the entire restored set for its
+		# date, even when bucket or part counts changed. Import other dates
+		# together so a legacy-only store retains its history.
+		$restoredParts = @(Get-VulnLegacySnapshotFile -BasePath $tempExports)
+		$snapshotInputs = @($bulkExport.DownloadedFiles) + @(foreach ($part in $restoredParts) {
+			if (-not $freshDates.ContainsKey((Get-VulnSnapshotDateFromName -Name $part.Name))) { $part.FullName }
+		})
+		$vulnStore = Publish-VulnStoreFromBulkSnapshot -BasePath $tempExports -SnapshotFilePaths $snapshotInputs
+		# Only remove private job copies after successful canonicalization.
+		# The verified previous generation and legacy root blobs stay intact.
+		foreach ($part in $restoredParts) { Remove-Item -LiteralPath $part.FullName -Force -ErrorAction Stop }
+		Remove-Item -LiteralPath $bulkPath -Recurse -Force -ErrorAction Stop
 		$vulnerabilitySnapshotDate = $vulnStore.LatestSnapshotDate
 		Write-Output "  Saved vulnerability current/history store with $($vulnStore.CurrentRows) current row(s) across $($vulnStore.HistoryYears) history period file(s)"
 		$bulkExport = $null
