@@ -1,6 +1,17 @@
 ﻿const assert = require('assert');
 const { createStubElement, loadDashboardHarness } = require('./helpers/dashboard-test-harness');
 
+const coverage = loadDashboardHarness(`
+module.exports = (state) => {
+    dataQualityMeta.collection = 'fresh-mde';
+    dataQualityMeta.advancedHuntingRefresh = state;
+    return getDashboardCoverageText();
+};
+`);
+assert.match(coverage('degraded-retained'), /Defender queried.*Graph access denied, cached enrichment retained/);
+assert.match(coverage('degraded-unavailable'), /Defender queried.*Graph access denied, no cached enrichment/);
+assert.doesNotMatch(coverage('retained'), /denied/);
+
 function assertSinglePillRefresh() {
     const dashboard = loadDashboardHarness(`
 let pillRefreshes = 0;

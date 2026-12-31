@@ -66,6 +66,9 @@
 .PARAMETER Location
     Azure region for all resources. Default: westus2.
 
+.PARAMETER SkipFunctionMonitoring
+    Leave Flex monitoring unchanged. Default setup enables workspace-based Application Insights.
+
 .PARAMETER SkipMdePermissions
     Skip the MDE API app role assignment step. Useful if you want to handle
     MDE permissions separately or don't have the required Entra ID role.
@@ -223,6 +226,8 @@ param(
 
     [Parameter(Mandatory = $false, HelpMessage = "Skip MDE API app role assignment")]
     [switch]$SkipMdePermissions,
+
+    [switch]$SkipFunctionMonitoring,
 
     [Parameter(Mandatory = $false, HelpMessage = "Optional local dataset path used to seed the exports container for deterministic validation when -SkipMdePermissions is set")]
     [string]$ValidationDatasetPath,
@@ -856,6 +861,7 @@ function Get-OptionalObjectPropertyValue {
 # =============================================================================
 
 try {
+    $monitoringChanges = [Collections.Generic.List[object]]::new()
     Write-Host "`n========================================" -ForegroundColor Cyan
     Write-Host "  Azure Resource Setup" -ForegroundColor Cyan
     Write-Host "========================================`n" -ForegroundColor Cyan
@@ -888,10 +894,13 @@ try {
     }
     else {
         Write-Host "  Setting subscription to: $SubscriptionId" -ForegroundColor Gray
-        Set-AzContext -SubscriptionId $SubscriptionId | Out-Null
+        Set-AzContext -SubscriptionId $SubscriptionId -Scope Process -WhatIf:$false -ErrorAction Stop | Out-Null
     }
 
     $subPath = "/subscriptions/$SubscriptionId"
+    if ($ComputeType -eq 'FunctionApp') {
+        . (Join-Path $PSScriptRoot 'azure/FunctionMonitoring.ps1')
+    }
 
     # -------------------------------------------------------------------------
     # Auto-discover ResourceGroupName and StorageAccountName from existing resource
@@ -1116,11 +1125,19 @@ try {
         $functionAppSettings = @{}
         if ($functionAppState.Exists) {
             $existingFunctionAppSettings = Invoke-ArmApi -Path $functionAppSettingsPath -Method POST -Description 'Read existing Function App settings'
-            $functionAppSettings = $existingFunctionAppSettings.properties | ConvertTo-Json -Depth 10 | ConvertFrom-Json -AsHashtable
-            if ($null -eq $functionAppSettings) {
+            $functionAppSettings = $existingFunctionAppSettings.properties | ConvertTo-Json -Depth 10 | ConvertFrom-Json -AsHashtable -DateKind String
+            if ($functionAppSettings -isnot [Collections.IDictionary] -or
+                @($functionAppSettings.psbase.Values | Where-Object { $_ -isnot [string] }).Count) {
                 throw 'Existing Function App settings were not returned; refusing to replace them.'
             }
         }
+        $configured = Test-FlexMonitoringConfigured $functionAppSettings
+        $monitorToken = if (-not $SkipFunctionMonitoring -and -not $configured) {
+            # Explicit-token Az contexts can require Setup's Azure CLI fallback.
+            [Net.NetworkCredential]::new('', (Get-ArmToken -Verbose:$false -Debug:$false)).SecurePassword
+        }
+        $monitoringPlan = Get-FlexMonitoringPlan -SiteId $functionAppPath.Split('?')[0] -Location $Location -Token $monitorToken `
+            -Configured $configured -Skip:$SkipFunctionMonitoring
         $functionAppSettings['AzureWebJobsStorage__accountName'] = $StorageAccountName
         $functionAppSettings['FUNCTIONS_EXTENSION_VERSION'] = '~4'
         $functionAppSettings['STORAGE_ACCOUNT_NAME'] = $StorageAccountName
@@ -1138,7 +1155,7 @@ try {
                 serverFarmId    = "/subscriptions/$subscriptionId/resourceGroups/$ResourceGroupName/providers/Microsoft.Web/serverfarms/$planName"
                 siteConfig      = @{
                     appSettings = @(
-                        foreach ($settingName in $functionAppSettings.Keys) {
+                        foreach ($settingName in $functionAppSettings.psbase.Keys) {
                             @{ name = $settingName; value = $functionAppSettings[$settingName] }
                         }
                     )
@@ -1165,11 +1182,16 @@ try {
             }
         }) -IsNewResource (-not $functionAppState.Exists) | ConvertTo-Json -Depth 10
 
-        if ($PSCmdlet.ShouldProcess($FunctionAppName, "Create/update Function App")) {
+        $action = 'Create/update Function App'
+        if ($monitoringPlan) { $action += ' and apply the monitoring plan' }
+        if ($PSCmdlet.ShouldProcess($FunctionAppName, $action)) {
             $null = Invoke-ArmApi -Path $functionAppPath -Method PUT -Payload $functionAppPayload -Description "Create/update Function App"
             $functionAppSettingsState = Invoke-ArmApi -Path $functionAppSettingsPath -Method POST -Description 'Verify Function App timer state'
             if ($functionAppSettingsState.properties.'AzureWebJobs.ExportAndGenerate.Disabled' -ne $functionAppSettings['AzureWebJobs.ExportAndGenerate.Disabled']) {
                 throw "Function App '$FunctionAppName' did not reach the requested timer disabled state ($SkipMdePermissions)."
+            }
+            if ($monitoringPlan) {
+                Enable-FlexMonitoring -Plan $monitoringPlan -Token $monitorToken -Changes $monitoringChanges
             }
             if ($functionAppState.Exists) {
                 Write-Host "  Function App '$FunctionAppName' already exists; configuration and Managed Identity confirmed" -ForegroundColor Green
@@ -1177,6 +1199,10 @@ try {
             else {
                 Write-Host "  Function App '$FunctionAppName' created with Managed Identity" -ForegroundColor Green
             }
+        }
+        else {
+            if ($WhatIfPreference) { Write-Host 'Flex preview ends before identity polling, role assignments, storage and deployment.' }
+            return
         }
 
         # Step 4: Poll for Managed Identity principal ID (Function App)
@@ -2840,6 +2866,7 @@ try {
 
 }
 catch {
+    if ($monitoringChanges.Count) { Undo-FlexMonitoring -Changes $monitoringChanges -Token $monitorToken }
     Write-Host "`n========================================" -ForegroundColor Red
     Write-Host "  Setup Failed!" -ForegroundColor Red
     Write-Host "========================================" -ForegroundColor Red

@@ -195,6 +195,7 @@ $Script:PipelineCurrentStage = 'Initializing'
 $Script:PipelineCurrentStageMessage = 'Initializing pipeline.'
 $Script:PipelineCurrentStageEnteredOnUtc = $Script:PipelineStartedOnUtc
 $Script:PipelineNormalizedPayloadCacheHit = $null
+$Script:PipelineHuntingHealth = @{}
 $Script:PipelineExecutionHostDescriptor = Resolve-PipelineExecutionHostDescriptor
 $Script:PipelineExecutionHost = [string]$Script:PipelineExecutionHostDescriptor.Name
 $Script:PipelineFunctionRuntimeSha256 = if ($Script:PipelineExecutionHost -eq 'FunctionApp' -and $PSCommandPath) {
@@ -519,6 +520,9 @@ function Write-PipelineExecutionStatus {
             $statusDocument.completedOnUtc = ([datetime]::UtcNow).ToString('o')
         }
 
+        foreach ($key in $Script:PipelineHuntingHealth.Keys) {
+            $statusDocument[$key] = $Script:PipelineHuntingHealth[$key]
+        }
         foreach ($key in $AdditionalProperties.Keys) {
             $statusDocument[$key] = $AdditionalProperties[$key]
         }
@@ -890,6 +894,40 @@ function Get-BlobContent {
         $request.RetryTransientTransportFailures = $true
     }
     Invoke-WebRequestWithRetry @request | Out-Null
+}
+
+function Restore-PipelineHuntingCache {
+    [CmdletBinding()]
+    param([string]$AccountName, [string]$StorageToken, [string]$ExportsPath, [string[]]$BlobNames)
+
+    $current = Get-AdvancedHuntingCurrentPath -BasePath $ExportsPath
+    if (Test-Path -LiteralPath $current -PathType Leaf) { return $true }
+
+    # Only pre-generation roots are eligible. Convert into the private run
+    # directory so normalization and the next immutable generation agree.
+    $legacy = @($BlobNames | Where-Object { $_ -cmatch '\AAdvancedHunting_Current\.json\z' })
+    if (-not $legacy.Count) {
+        $legacy = @($BlobNames | Where-Object { $_ -cmatch '\AAdvancedHunting_[0-9]+_[0-9]{4}-[0-9]{2}-[0-9]{2}\.json(\.gz)?\z' } | Sort-Object)
+    }
+    $records = @{}
+    $dates = @{}
+    foreach ($name in $legacy) {
+        $path = Join-Path (Split-Path $ExportsPath -Parent) $name
+        Get-BlobContent -AccountName $AccountName -Container $Script:BlobContainers.Exports -BlobName $name -DestinationPath $path -StorageToken $StorageToken
+        $date = [regex]::Match($name, '\d{4}-\d{2}-\d{2}').Value
+        foreach ($record in Read-AdvancedHuntingRecordsFromFile -Path $path) {
+            $key = Get-AdvancedHuntingStoreKey -Record $record
+            if (-not $key) { continue }
+            $modified = Get-AdvancedHuntingLastModifiedKey -LastModifiedTime $record.PSObject.Properties['LastModifiedTime']?.Value -FallbackDate $date
+            if (-not $records.ContainsKey($key) -or [string]::CompareOrdinal($modified, $dates[$key]) -gt 0) {
+                $records[$key] = $record
+                $dates[$key] = $modified
+            }
+        }
+    }
+    if (-not $records.Count) { return $false }
+    Write-NdjsonRecordsFile -Path $current -Records $records.Values
+    return $true
 }
 
 function Get-BlobTextContent {
@@ -1977,8 +2015,16 @@ try {
             Write-Output 'Exporting Advanced Hunting data...'
             $huntingTokenContext = New-AzResourceTokenContext -ResourceUrl 'https://graph.microsoft.com'
             $huntingHeaders = Get-MdeHeaderCollection -TokenContext $huntingTokenContext
-            $advancedHuntingExport = Invoke-MdeAdvancedHuntingStoreRefresh -Headers $huntingHeaders -OutputPath $tempExports -QueryUrl $Script:AdvancedHuntingUrl
-            if (-not $advancedHuntingExport.Success) {
+            $advancedHuntingExport = Invoke-MdeAdvancedHuntingStoreRefresh -Headers $huntingHeaders -OutputPath $tempExports -QueryUrl $Script:AdvancedHuntingUrl -AllowGraphAuthorizationFailure
+            if ($advancedHuntingExport.PSObject.Properties['GraphAuthorizationStatus']) {
+                $code = $advancedHuntingExport.GraphAuthorizationStatus
+                $Script:PipelineHuntingHealth.advancedHuntingHttpStatus = $code
+                Write-Warning "Advanced Hunting degraded (Microsoft Graph HTTP $code). Ask a Privileged Role Administrator to verify or grant the Microsoft Graph ThreatHunting.Read.All application role to this publisher's managed identity. Continuing with fresh MDE data."
+                $legacyRoots = if ($null -eq $exportSnapshot.Manifest) { $existingBlobs }
+                $retained = Restore-PipelineHuntingCache -AccountName $StorageAccountName -StorageToken $storageToken -ExportsPath $tempExports -BlobNames $legacyRoots
+                $advancedHuntingRefresh = if ($retained) { 'degraded-retained' } else { 'degraded-unavailable' }
+            }
+            elseif (-not $advancedHuntingExport.Success) {
                 if (Test-Path -LiteralPath (Get-AdvancedHuntingCurrentPath -BasePath $tempExports) -PathType Leaf) {
                     $advancedHuntingRefresh = 'retained'
                 }
@@ -2002,6 +2048,7 @@ try {
         }
     }
 
+    $Script:PipelineHuntingHealth.advancedHuntingRefresh = $advancedHuntingRefresh
     Write-MemoryUsage -Label "Post-MdeExport"
     $advancedHuntingExport = $null
     $mdeHeaders = $null
@@ -2429,8 +2476,7 @@ try {
         generatedOnUtc = $generatedOnUtc
         vulnerabilitySnapshotDate = $vulnerabilitySnapshotDate
         collection = if ($UseExistingExportsOnly) { 'saved-exports' } else { 'fresh-mde' }
-        advancedHuntingRefresh = $advancedHuntingRefresh
-    }
+    } + $Script:PipelineHuntingHealth
     $dataQualityMetaScript = '<script id="dataQualityMeta" type="application/json">' + ($dataQualityMeta | ConvertTo-Json -Compress) + '</script>'
     Write-MemoryUsage -Label "Post-Compress"
     Invoke-PhaseTransitionGarbageCollection -MemoryLabel 'Pre-Assembly'

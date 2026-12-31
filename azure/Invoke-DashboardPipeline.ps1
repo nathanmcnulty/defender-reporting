@@ -195,6 +195,7 @@ $Script:PipelineCurrentStage = 'Initializing'
 $Script:PipelineCurrentStageMessage = 'Initializing pipeline.'
 $Script:PipelineCurrentStageEnteredOnUtc = $Script:PipelineStartedOnUtc
 $Script:PipelineNormalizedPayloadCacheHit = $null
+$Script:PipelineHuntingHealth = @{}
 $Script:PipelineExecutionHostDescriptor = Resolve-PipelineExecutionHostDescriptor
 $Script:PipelineExecutionHost = [string]$Script:PipelineExecutionHostDescriptor.Name
 $Script:PipelineFunctionRuntimeSha256 = if ($Script:PipelineExecutionHost -eq 'FunctionApp' -and $PSCommandPath) {
@@ -10043,9 +10044,12 @@ function Invoke-MdeAdvancedHuntingStoreRefresh {
 		[string]$OutputPath,
 
 		[Parameter(Mandatory = $true)]
-		[string]$QueryUrl
+		[string]$QueryUrl,
+
+		[switch]$AllowGraphAuthorizationFailure
 	)
 
+	$queryState = @{ DeniedStatus = $null; AllowDenial = $AllowGraphAuthorizationFailure }
 	function Invoke-MdeAdvancedHuntingQuery {
 		[CmdletBinding()]
 		[OutputType([object[]])]
@@ -10063,9 +10067,23 @@ function Invoke-MdeAdvancedHuntingStoreRefresh {
 			[string]$Label
 		)
 
+		if ($queryState.DeniedStatus) { return }
 		Write-Information ("  Running Advanced Hunting query: {0}" -f $Label) -InformationAction Continue
 		$body = @{ query = $Query } | ConvertTo-Json
-		$response = Invoke-RestMethodWithRetry -Uri $RequestUrl -Headers (Resolve-MdeHeaderCollection -Headers $RequestHeaders) -Method Post -Body $body
+		# Authentication and header refresh failures must still abort the run.
+		$resolvedHeaders = Resolve-MdeHeaderCollection -Headers $RequestHeaders
+		try {
+			$response = Invoke-RestMethodWithRetry -Uri $RequestUrl -Headers $resolvedHeaders -Method Post -Body $body
+		}
+		catch [Microsoft.PowerShell.Commands.HttpResponseException] {
+			$httpResponse = $_.Exception.Response
+			if (-not $queryState.AllowDenial -or
+				$RequestUrl -cne 'https://graph.microsoft.com/v1.0/security/runHuntingQuery' -or
+				($httpResponse.RequestMessage -and $httpResponse.RequestMessage.RequestUri.AbsoluteUri -cne $RequestUrl) -or
+				[int]$httpResponse.StatusCode -notin 401, 403) { throw }
+			$queryState.DeniedStatus = [int]$httpResponse.StatusCode
+			return
+		}
 		if ($null -eq $response -or $null -eq $response.Results) {
 			return @()
 		}
@@ -10157,6 +10175,11 @@ RelevantSoftware
 	$cveResults = @(Invoke-MdeAdvancedHuntingQuery -RequestHeaders $Headers -RequestUrl $QueryUrl -Query $cveQuery -Label 'cve-enrichment')
 	$deviceUserResults = @(Invoke-MdeAdvancedHuntingQuery -RequestHeaders $Headers -RequestUrl $QueryUrl -Query $deviceUsersQuery -Label 'device-users')
 	$inventoryResults = @(Invoke-MdeAdvancedHuntingQuery -RequestHeaders $Headers -RequestUrl $QueryUrl -Query $inventoryQuery -Label 'software-inventory')
+
+	# Discard any earlier responses before touching the store.
+	if ($queryState.DeniedStatus) {
+		return [pscustomobject]@{ Success = $false; GraphAuthorizationStatus = $queryState.DeniedStatus }
+	}
 
 	Set-AdvancedHuntingResultRecordType -Records $cveResults -RecordType 'Cve'
 	Set-AdvancedHuntingResultRecordType -Records $deviceUserResults -RecordType 'DeviceUsers'
@@ -22551,7 +22574,7 @@ function ConvertTo-NormalizedData {
 		PayloadPath = $writerCloseResult.PayloadPath
 	}
 }
-# ArtifactFingerprint: 24f90a309fa6588b7c5a3ce14e9d5bc594b71b8cb54fde1a60aa48274062ff2c
+# ArtifactFingerprint: b1d42a7921ff0719d3800e49e6555137251614cbf3a4f6e509475eca2f8f9977
 
 
 
@@ -22836,6 +22859,9 @@ function Write-PipelineExecutionStatus {
 			$statusDocument.completedOnUtc = ([datetime]::UtcNow).ToString('o')
 		}
 
+		foreach ($key in $Script:PipelineHuntingHealth.Keys) {
+			$statusDocument[$key] = $Script:PipelineHuntingHealth[$key]
+		}
 		foreach ($key in $AdditionalProperties.Keys) {
 			$statusDocument[$key] = $AdditionalProperties[$key]
 		}
@@ -23207,6 +23233,40 @@ function Get-BlobContent {
 		$request.RetryTransientTransportFailures = $true
 	}
 	Invoke-WebRequestWithRetry @request | Out-Null
+}
+
+function Restore-PipelineHuntingCache {
+	[CmdletBinding()]
+	param([string]$AccountName, [string]$StorageToken, [string]$ExportsPath, [string[]]$BlobNames)
+
+	$current = Get-AdvancedHuntingCurrentPath -BasePath $ExportsPath
+	if (Test-Path -LiteralPath $current -PathType Leaf) { return $true }
+
+	# Only pre-generation roots are eligible. Convert into the private run
+	# directory so normalization and the next immutable generation agree.
+	$legacy = @($BlobNames | Where-Object { $_ -cmatch '\AAdvancedHunting_Current\.json\z' })
+	if (-not $legacy.Count) {
+		$legacy = @($BlobNames | Where-Object { $_ -cmatch '\AAdvancedHunting_[0-9]+_[0-9]{4}-[0-9]{2}-[0-9]{2}\.json(\.gz)?\z' } | Sort-Object)
+	}
+	$records = @{}
+	$dates = @{}
+	foreach ($name in $legacy) {
+		$path = Join-Path (Split-Path $ExportsPath -Parent) $name
+		Get-BlobContent -AccountName $AccountName -Container $Script:BlobContainers.Exports -BlobName $name -DestinationPath $path -StorageToken $StorageToken
+		$date = [regex]::Match($name, '\d{4}-\d{2}-\d{2}').Value
+		foreach ($record in Read-AdvancedHuntingRecordsFromFile -Path $path) {
+			$key = Get-AdvancedHuntingStoreKey -Record $record
+			if (-not $key) { continue }
+			$modified = Get-AdvancedHuntingLastModifiedKey -LastModifiedTime $record.PSObject.Properties['LastModifiedTime']?.Value -FallbackDate $date
+			if (-not $records.ContainsKey($key) -or [string]::CompareOrdinal($modified, $dates[$key]) -gt 0) {
+				$records[$key] = $record
+				$dates[$key] = $modified
+			}
+		}
+	}
+	if (-not $records.Count) { return $false }
+	Write-NdjsonRecordsFile -Path $current -Records $records.Values
+	return $true
 }
 
 function Get-BlobTextContent {
@@ -24294,8 +24354,16 @@ try {
 			Write-Output 'Exporting Advanced Hunting data...'
 			$huntingTokenContext = New-AzResourceTokenContext -ResourceUrl 'https://graph.microsoft.com'
 			$huntingHeaders = Get-MdeHeaderCollection -TokenContext $huntingTokenContext
-			$advancedHuntingExport = Invoke-MdeAdvancedHuntingStoreRefresh -Headers $huntingHeaders -OutputPath $tempExports -QueryUrl $Script:AdvancedHuntingUrl
-			if (-not $advancedHuntingExport.Success) {
+			$advancedHuntingExport = Invoke-MdeAdvancedHuntingStoreRefresh -Headers $huntingHeaders -OutputPath $tempExports -QueryUrl $Script:AdvancedHuntingUrl -AllowGraphAuthorizationFailure
+			if ($advancedHuntingExport.PSObject.Properties['GraphAuthorizationStatus']) {
+				$code = $advancedHuntingExport.GraphAuthorizationStatus
+				$Script:PipelineHuntingHealth.advancedHuntingHttpStatus = $code
+				Write-Warning "Advanced Hunting degraded (Microsoft Graph HTTP $code). Ask a Privileged Role Administrator to verify or grant the Microsoft Graph ThreatHunting.Read.All application role to this publisher's managed identity. Continuing with fresh MDE data."
+				$legacyRoots = if ($null -eq $exportSnapshot.Manifest) { $existingBlobs }
+				$retained = Restore-PipelineHuntingCache -AccountName $StorageAccountName -StorageToken $storageToken -ExportsPath $tempExports -BlobNames $legacyRoots
+				$advancedHuntingRefresh = if ($retained) { 'degraded-retained' } else { 'degraded-unavailable' }
+			}
+			elseif (-not $advancedHuntingExport.Success) {
 				if (Test-Path -LiteralPath (Get-AdvancedHuntingCurrentPath -BasePath $tempExports) -PathType Leaf) {
 					$advancedHuntingRefresh = 'retained'
 				}
@@ -24319,6 +24387,7 @@ try {
 		}
 	}
 
+	$Script:PipelineHuntingHealth.advancedHuntingRefresh = $advancedHuntingRefresh
 	Write-MemoryUsage -Label "Post-MdeExport"
 	$advancedHuntingExport = $null
 	$mdeHeaders = $null
@@ -24746,8 +24815,7 @@ try {
 		generatedOnUtc = $generatedOnUtc
 		vulnerabilitySnapshotDate = $vulnerabilitySnapshotDate
 		collection = if ($UseExistingExportsOnly) { 'saved-exports' } else { 'fresh-mde' }
-		advancedHuntingRefresh = $advancedHuntingRefresh
-	}
+	} + $Script:PipelineHuntingHealth
 	$dataQualityMetaScript = '<script id="dataQualityMeta" type="application/json">' + ($dataQualityMeta | ConvertTo-Json -Compress) + '</script>'
 	Write-MemoryUsage -Label "Post-Compress"
 	Invoke-PhaseTransitionGarbageCollection -MemoryLabel 'Pre-Assembly'

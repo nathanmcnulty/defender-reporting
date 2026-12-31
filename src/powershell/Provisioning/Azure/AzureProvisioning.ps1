@@ -614,6 +614,10 @@ function Invoke-ArmApi {
         $params.Payload = $Payload
     }
 
+    $settingsRead = $Method -eq 'POST' -and $Path -match '/Microsoft\.Web/sites/[^/]+/config/appsettings/list\?api-version=[0-9-]+$'
+    $sensitive = $settingsRead -or ($Method -eq 'PUT' -and $Path -match '/Microsoft\.Web/sites/[^/]+\?')
+    if ($settingsRead) { $params.WhatIf = $false; $params.Confirm = $false }
+    if ($sensitive) { $params.Verbose = $false; $params.Debug = $false }
     $response = $null
     $shouldFallbackToExplicitToken = $false
     $fallbackReason = $null
@@ -621,9 +625,9 @@ function Invoke-ArmApi {
         $response = Invoke-AzRestMethod @params
     }
     catch {
-        Write-Verbose ("Invoke-AzRestMethod could not complete '{0}': {1}" -f $Description, $_.Exception.Message)
+        $fallbackReason = if ($sensitive) { 'Function settings request failed.' } else { $_.Exception.Message }
+        Write-Verbose ("Invoke-AzRestMethod could not complete '{0}': {1}" -f $Description, $fallbackReason)
         $shouldFallbackToExplicitToken = $true
-        $fallbackReason = $_.Exception.Message
     }
 
     if ($null -eq $response) {
@@ -658,9 +662,26 @@ function Invoke-ArmApi {
             $fallbackParams.Body = $Payload
         }
 
-        $response = Invoke-WebRequest @fallbackParams
+        if ($sensitive) {
+            $fallbackParams.Verbose = $false
+            $fallbackParams.Debug = $false
+            $fallbackParams.MaximumRedirection = 0
+        }
+        try { $response = Invoke-WebRequest @fallbackParams }
+        catch {
+            if ($sensitive) { throw "$Description failed." }
+            throw
+        }
     }
 
+    if ($sensitive) {
+        if ($response.StatusCode -lt 200 -or $response.StatusCode -ge 300) { throw "$Description failed (HTTP $($response.StatusCode))." }
+        if ($settingsRead) {
+            try { return $response.Content | ConvertFrom-Json -DateKind String }
+            catch { throw "$Description returned invalid JSON." }
+        }
+        return
+    }
     if ($response.StatusCode -ge 200 -and $response.StatusCode -lt 300) {
         if ($response.Content) {
             return $response.Content | ConvertFrom-Json

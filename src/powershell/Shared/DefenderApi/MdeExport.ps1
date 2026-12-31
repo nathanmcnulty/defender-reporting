@@ -731,9 +731,12 @@ function Invoke-MdeAdvancedHuntingStoreRefresh {
         [string]$OutputPath,
 
         [Parameter(Mandatory = $true)]
-        [string]$QueryUrl
+        [string]$QueryUrl,
+
+        [switch]$AllowGraphAuthorizationFailure
     )
 
+    $queryState = @{ DeniedStatus = $null; AllowDenial = $AllowGraphAuthorizationFailure }
     function Invoke-MdeAdvancedHuntingQuery {
         [CmdletBinding()]
         [OutputType([object[]])]
@@ -751,9 +754,23 @@ function Invoke-MdeAdvancedHuntingStoreRefresh {
             [string]$Label
         )
 
+        if ($queryState.DeniedStatus) { return }
         Write-Information ("  Running Advanced Hunting query: {0}" -f $Label) -InformationAction Continue
         $body = @{ query = $Query } | ConvertTo-Json
-        $response = Invoke-RestMethodWithRetry -Uri $RequestUrl -Headers (Resolve-MdeHeaderCollection -Headers $RequestHeaders) -Method Post -Body $body
+        # Authentication and header refresh failures must still abort the run.
+        $resolvedHeaders = Resolve-MdeHeaderCollection -Headers $RequestHeaders
+        try {
+            $response = Invoke-RestMethodWithRetry -Uri $RequestUrl -Headers $resolvedHeaders -Method Post -Body $body
+        }
+        catch [Microsoft.PowerShell.Commands.HttpResponseException] {
+            $httpResponse = $_.Exception.Response
+            if (-not $queryState.AllowDenial -or
+                $RequestUrl -cne 'https://graph.microsoft.com/v1.0/security/runHuntingQuery' -or
+                ($httpResponse.RequestMessage -and $httpResponse.RequestMessage.RequestUri.AbsoluteUri -cne $RequestUrl) -or
+                [int]$httpResponse.StatusCode -notin 401, 403) { throw }
+            $queryState.DeniedStatus = [int]$httpResponse.StatusCode
+            return
+        }
         if ($null -eq $response -or $null -eq $response.Results) {
             return @()
         }
@@ -845,6 +862,11 @@ RelevantSoftware
     $cveResults = @(Invoke-MdeAdvancedHuntingQuery -RequestHeaders $Headers -RequestUrl $QueryUrl -Query $cveQuery -Label 'cve-enrichment')
     $deviceUserResults = @(Invoke-MdeAdvancedHuntingQuery -RequestHeaders $Headers -RequestUrl $QueryUrl -Query $deviceUsersQuery -Label 'device-users')
     $inventoryResults = @(Invoke-MdeAdvancedHuntingQuery -RequestHeaders $Headers -RequestUrl $QueryUrl -Query $inventoryQuery -Label 'software-inventory')
+
+    # Discard any earlier responses before touching the store.
+    if ($queryState.DeniedStatus) {
+        return [pscustomobject]@{ Success = $false; GraphAuthorizationStatus = $queryState.DeniedStatus }
+    }
 
     Set-AdvancedHuntingResultRecordType -Records $cveResults -RecordType 'Cve'
     Set-AdvancedHuntingResultRecordType -Records $deviceUserResults -RecordType 'DeviceUsers'

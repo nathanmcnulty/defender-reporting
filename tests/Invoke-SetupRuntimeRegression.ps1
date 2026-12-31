@@ -10,6 +10,8 @@ $entrypoints = @(
     'azure/Invoke-DashboardPipeline.ps1'
     'azure/Upload-Templates.ps1'
     'azure/PublisherOperations.ps1'
+    'azure/FunctionMonitoring.ps1'
+    'tests/Invoke-AzureHuntingRegression.ps1'
     'build/azure/Build-FunctionApp.ps1'
     'build/azure/Build-Runbook.ps1'
     'build/azure/Build-TemplatePublisher.ps1'

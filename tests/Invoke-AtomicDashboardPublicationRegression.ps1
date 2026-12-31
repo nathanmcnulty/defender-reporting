@@ -533,6 +533,7 @@ try {
             param($Root, [bool]$ExplicitRoot = $true, [bool]$UseBoundedPublicationMetadataReader = $true, [string]$RunId, [datetime]$StartedOnUtc)
             $rootParameter = @{}
             if ($RunId) {
+                $rootParameter.PublicationSourceHealth = @{ collection = 'fresh-mde'; advancedHuntingRefresh = 'degraded-retained'; advancedHuntingHttpStatus = 403 }
                 $rootParameter.PublicationRunId = $RunId
                 $rootParameter.PublicationStartedOnUtc = $StartedOnUtc
             }
@@ -732,6 +733,7 @@ try {
         $recordName = '_publication/dashboard.receipts.json'
         $record = [Text.Encoding]::UTF8.GetString($script:Blobs[$recordName]) | ConvertFrom-Json
         Assert-True ($record.receipts.Count -eq 1 -and $record.receipts[0].runId -ceq ('3' * 32)) 'Successful run did not get a durable receipt.'
+        Assert-True ($record.receipts[0].sourceHealth.advancedHuntingRefresh -eq 'degraded-retained' -and $record.receipts[0].sourceHealth.advancedHuntingHttpStatus -eq 403) 'Receipt lost degraded hunting status.'
         $expectedRoot = Get-BlobHash $script:Blobs[$rootName]
         foreach ($name in $record.receipts[0].rootSha256.PSObject.Properties.Name) {
             Assert-True ($record.receipts[0].rootSha256.$name -eq (Get-BlobHash $script:Blobs[$name])) "Receipt does not identify the verified root: $name"
@@ -773,12 +775,14 @@ try {
         $script:Export = 'BlobStorage'
         $script:DashboardDeliveryMode = $mode
         $script:IncludeAdvancedHunting = $true
-        $script:UseExistingExportsOnly = $true
+        $script:UseExistingExportsOnly = $false
+        $Script:PipelineHuntingHealth = @{ advancedHuntingRefresh = 'degraded-retained'; advancedHuntingHttpStatus = 403 }
         foreach ($state in 'succeeded','failed') {
             if ($state -eq 'failed') { $Script:DashboardPublicationOutcome = 'DashboardPublishedStatusFailed' }
             $written = Write-PipelineExecutionStatus -AccountName fixture -StorageToken fixture -Status $state
             Assert-True $written 'Could not publish mocked terminal status.'
             $status = [Text.Encoding]::UTF8.GetString($script:Blobs['_diagnostics/ExportAndGenerate.status.json']) | ConvertFrom-Json
+            Assert-True ($status.advancedHuntingRefresh -eq 'degraded-retained' -and $status.advancedHuntingHttpStatus -eq 403) 'Diagnostic lost degraded hunting status.'
             Assert-True ($status.version -eq 2 -and $status.runId -ceq $Script:PipelineRunId -and $status.automationJobId -ceq 'runtime-id') 'Latest status identity changed.'
             Assert-True ($status.exportGeneration -ceq ('a' * 32) -and $status.publicationOutcome -ceq $Script:DashboardPublicationOutcome) 'Terminal status lost a committed generation or dashboard outcome.'
         }
