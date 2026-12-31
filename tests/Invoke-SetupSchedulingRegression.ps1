@@ -91,7 +91,7 @@ Assert-True $failureDetected 'Enabled schedule readback must fail closed when di
 Assert-True (-not ($script:Requests | Where-Object { $_.Path -match '/jobSchedules/' })) 'Failed schedule verification must not link the runbook.'
 
 $functionAssignment = $setupAst.Find({ param($node) $node -is [System.Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -eq '$functionAppPath' }, $true)
-$functionConditional = $setupAst.Find({ param($node) $node -is [System.Management.Automation.Language.IfStatementAst] -and $node.Clauses[0].Item1.Extent.Text -eq '$PSCmdlet.ShouldProcess($FunctionAppName, "Create/update Function App")' }, $true)
+$functionConditional = $setupAst.Find({ param($node) $node -is [System.Management.Automation.Language.IfStatementAst] -and $node.Clauses[0].Item1.Extent.Text -eq '$PSCmdlet.ShouldProcess($FunctionAppName, $action)' }, $true)
 if (-not $functionAssignment -or -not $functionConditional) { throw 'Function App setup block not found.' }
 $functionStatements = $functionAssignment.Parent.Statements | Where-Object { $_.Extent.StartOffset -ge $functionAssignment.Extent.StartOffset -and $_.Extent.EndOffset -le $functionConditional.Extent.EndOffset }
 $functionBlock = [scriptblock]::Create(($functionStatements.Extent.Text -join "`n"))
@@ -100,14 +100,78 @@ $payloadHelper = $setupAst.Find({ param($node) $node -is [System.Management.Auto
 function Get-OptionalArmResource {
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', '', Justification = 'Mock accepts the production resource lookup signature.')]
     param($Path, $Description)
-    return @{ Exists = $script:FunctionExists }
+    return @{ Exists = $script:FunctionExists; Resource = @{ location = 'centralus' } }
 }
+
+$provisioningPath = Join-Path $repoRoot 'src/powershell/Provisioning/Azure/AzureProvisioning.ps1'
+if (-not (Test-Path -LiteralPath $provisioningPath)) {
+    $provisioningPath = Join-Path $repoRoot 'azure/AzureProvisioning.ps1'
+}
+$provisioningAst = [System.Management.Automation.Language.Parser]::ParseFile($provisioningPath, [ref]$null, [ref]$parseErrors)
+if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
+$tokenDefinition = $provisioningAst.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Get-ArmToken' }, $true)
+. ([scriptblock]::Create($tokenDefinition.Extent.Text))
+. (Join-Path $repoRoot 'azure/FunctionMonitoring.ps1')
 
 function Invoke-FunctionScenario {
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseDeclaredVarsMoreThanAssignments', '', Justification = 'Variables are consumed by the extracted production Setup script block in child scope.')]
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSShouldProcess', '', Justification = 'The extracted production Setup block invokes this command context ShouldProcess.')]
     [CmdletBinding(SupportsShouldProcess)]
-    param([bool]$SkipMdePermissions, [bool]$Exists, [bool]$IgnoreFunctionDisable = $false, [bool]$FailSettingsRead = $false)
+    param([bool]$SkipMdePermissions, [bool]$Exists, [bool]$IgnoreFunctionDisable = $false, [bool]$FailSettingsRead = $false, [switch]$SkipFunctionMonitoring, [switch]$Unmonitored)
+    $monitoringChanges = [Collections.Generic.List[object]]::new()
+    $monitor = @{ Resources = @{}; Reads = 0; Writes = 0; TokenAttempts = 0; Cli = 0 }
+    function Get-AzAccessToken {
+        $monitor.TokenAttempts++
+        throw 'Synthetic process context cannot refresh.'
+    }
+    function Find-MockCommand {
+        param($Name, $CommandType)
+        if ($Name -eq 'az' -and $CommandType -eq 'Application') { return 'az' }
+        throw 'Unexpected discovery.'
+    }
+    Set-Alias Get-Command Find-MockCommand -Scope Local -WhatIf:$false
+    function az {
+        if ($args[3] -ne 'https://management.azure.com/') { throw 'Unexpected resource.' }
+        $monitor.Cli++
+        $global:LASTEXITCODE = 0
+        'synthetic'
+    }
+    function Write-ProvisioningLogLine { }
+    function Invoke-MonitoringRequest {
+        param($Uri, $Method, $Token, $Body, $Headers)
+        if ($Token -isnot [securestring] -or [Net.NetworkCredential]::new('', $Token).Password -cne 'synthetic') { throw 'Wrong token.' }
+        $id = ([uri]$Uri).AbsolutePath
+        if ($Method -eq 'GET') {
+            $monitor.Reads++
+            if (-not $monitor.Resources[$id]) { return @{ StatusCode = 404 } }
+            return @{ StatusCode = 200; Content = $monitor.Resources[$id] | ConvertTo-Json -Depth 6 }
+        }
+        if ($Method -eq 'POST' -and $id.EndsWith('/appsettings/list')) {
+            return @{ StatusCode = 200; Content = @{ properties = $script:FunctionSettings } | ConvertTo-Json }
+        }
+        if ($Method -ne 'PUT') { throw 'Unexpected method.' }
+        $monitor.Writes++
+        $data = $Body | ConvertFrom-Json -AsHashtable -DateKind String
+        if ($id.EndsWith('/appsettings')) { $script:FunctionSettings = $data.properties }
+        else {
+            if ($monitor.Resources[$id]) { throw 'Unexpected resource overwrite.' }
+            if ($id -like '*/Microsoft.OperationalInsights/workspaces/*') {
+                if ($Headers['If-None-Match'] -ne '*') { throw 'Missing workspace create precondition.' }
+                if ($data.properties.sku.name -ne 'PerGB2018') { throw 'Unexpected workspace.' }
+                $data.properties.provisioningState = 'Succeeded'
+            }
+            elseif ($id -like '*/Microsoft.Insights/components/*') {
+                if ($Headers -and $Headers.Contains('If-None-Match')) { throw 'Unsupported component precondition.' }
+                if (-not $monitor.Resources[$data.properties.WorkspaceResourceId] -or $data.kind -ne 'web') { throw 'Missing workspace link.' }
+                $data.properties.ConnectionString = 'synthetic-connection'
+            }
+            else { throw 'Unexpected monitoring provider.' }
+            $data.id = $id
+            $monitor.Resources[$id] = $data
+        }
+        return @{ StatusCode = 201 }
+    }
+    Set-Alias Invoke-WebRequest Invoke-MonitoringRequest -Scope Local -WhatIf:$false
     $script:Requests = [System.Collections.Generic.List[object]]::new()
     $script:FunctionExists = $Exists
     $script:IgnoreFunctionDisable = $IgnoreFunctionDisable
@@ -115,6 +179,7 @@ function Invoke-FunctionScenario {
     $script:FunctionSettings = @{}
     if ($Exists) {
         $script:FunctionSettings = @{
+            CUSTOM_VALUE = 'synthetic-private-setting'
             CUSTOM_SECRET = '@Microsoft.KeyVault(SecretUri=https://example.vault.azure.net/secrets/test)'
             APPLICATIONINSIGHTS_CONNECTION_STRING = 'InstrumentationKey=mock-secret'
             'AzureWebJobs.OtherFunction.Disabled' = 'true'
@@ -122,6 +187,7 @@ function Invoke-FunctionScenario {
             STORAGE_ACCOUNT_NAME = 'oldstorage'
             DASHBOARD_DELIVERY_MODE = 'Hosted'
         }
+        if ($Unmonitored) { $script:FunctionSettings.Remove('APPLICATIONINSIGHTS_CONNECTION_STRING') }
     }
     $script:ArmApiVersions = @{ WebApp = '2024-04-01' }
     $script:ProvisioningTags = @{ workload = 'defender-reporting' }
@@ -133,18 +199,80 @@ function Invoke-FunctionScenario {
     $StorageAccountName = 'mockstorage'
     $effectiveDashboardDeliveryMode = 'Dual'
     $Location = 'westus'
-    $planName = 'mockplan'
-    & $functionBlock
+    $expectedLocation = if ($Exists) { 'centralus' } else { $Location }
+    if ($WhatIfPreference) {
+        # Exercise the complete preview so even an eager token request before
+        # the Function plan or a write after it will fail the test.
+        function Invoke-MockModuleImport { }
+        Set-Alias Import-Module Invoke-MockModuleImport -Scope Local -WhatIf:$false
+        function Get-AzContext { @{ Account = @{ Id = 'operator' }; Subscription = @{ Id = 'mock' } } }
+        $monitor.Settings = $script:FunctionSettings
+        function Invoke-AzRestMethod {
+            [CmdletBinding(SupportsShouldProcess)]
+            param($Uri, $Method)
+            if ($Method -eq 'GET') {
+                if ($Uri -like '*/sites/*') {
+                    if (-not $Exists) { return @{ StatusCode = 404; Content = '' } }
+                    return @{ StatusCode = 200; Content = '{"location":"centralus"}' }
+                }
+                return @{ StatusCode = 200; Content = '{"location":"westus"}' }
+            }
+            if ($Method -eq 'POST' -and $Uri -like '*/config/appsettings/list?*' -and $PSCmdlet.ShouldProcess($Uri, 'List settings')) {
+                return @{ StatusCode = 200; Content = @{ properties = $monitor.Settings } | ConvertTo-Json }
+            }
+            $monitor.Writes++
+            throw 'Unexpected Setup request.'
+        }
+        $global:LASTEXITCODE = 0
+        $output = (& (Join-Path $repoRoot 'Setup-AzureResources.ps1') -ComputeType FunctionApp -ResourceGroupName $ResourceGroupName `
+            -FunctionAppName $FunctionAppName -StorageAccountName $StorageAccountName -SkipMdePermissions -SkipValidation `
+            -SkipFunctionMonitoring:$SkipFunctionMonitoring -WhatIf *>&1) -join "`n"
+        Assert-True ($output.Contains('Flex preview ends') -and $LASTEXITCODE -eq 0) 'Setup did not complete the preview.'
+        if ($Unmonitored -and -not $SkipFunctionMonitoring) {
+            Assert-True ($output.Contains('monitoring (centralus)')) 'Preview missed the existing site region.'
+        }
+    }
+    else { $output = (& $functionBlock *>&1) -join "`n" }
+    $expectedTokens = [int]((-not $Exists -or $Unmonitored) -and -not $SkipFunctionMonitoring)
+    Assert-True ($monitor.TokenAttempts -eq $expectedTokens -and $monitor.Cli -eq $expectedTokens) 'Expected lazy Setup ARM token fallback.'
+    Assert-True ($output -notmatch 'synthetic-connection|mock-secret|synthetic-private-setting|example.vault') 'Preview or setup exposed settings.'
+    if ($WhatIfPreference) {
+        Assert-True ($monitor.Reads -eq 2 * $expectedTokens -and -not $monitor.Writes -and -not ($script:Requests | Where-Object Method -eq PUT)) 'Unexpected preview mutation or resource lookup.'
+        return
+    }
+    if ($expectedTokens) {
+        Assert-True ($monitor.Writes -eq 3 -and $script:FunctionSettings.APPLICATIONINSIGHTS_CONNECTION_STRING -ceq 'synthetic-connection') 'Expected workspace, component and app setting.'
+        foreach ($resource in $monitor.Resources.Values) {
+            Assert-True ($resource.location -eq $expectedLocation) 'Monitoring resource used the wrong region.'
+        }
+        $script:FunctionSettings['CUSTOM'] = 'preserve'
+        $token = [Net.NetworkCredential]::new('', 'synthetic').SecurePassword
+        Undo-FlexMonitoring -Changes $monitoringChanges -Token $token 3>$null
+        Assert-True (-not $script:FunctionSettings.Contains('APPLICATIONINSIGHTS_CONNECTION_STRING') -and $script:FunctionSettings.CUSTOM -eq 'preserve') 'Rollback lost unrelated edits.'
+        $script:FunctionSettings['APPLICATIONINSIGHTS_CONNECTION_STRING'] = 'operator-change'
+        Undo-FlexMonitoring -Changes $monitoringChanges -Token $token 3>$null
+        Assert-True ($script:FunctionSettings.APPLICATIONINSIGHTS_CONNECTION_STRING -eq 'operator-change') 'Rollback overwrote an operator edit.'
+    }
+    else { Assert-True (-not $monitor.Reads -and -not $monitor.Writes) 'Unexpected monitoring calls.' }
     Assert-True ($script:FunctionSettings['AzureWebJobs.ExportAndGenerate.Disabled'] -ceq $SkipMdePermissions.ToString().ToLowerInvariant()) 'Timer setting did not match requested state.'
     Assert-True ($script:FunctionSettings.STORAGE_ACCOUNT_NAME -eq 'mockstorage') 'Setup-owned storage setting was not updated.'
     Assert-True ($script:FunctionSettings.DASHBOARD_DELIVERY_MODE -eq 'Dual') 'Setup-owned delivery setting was not updated.'
     if ($Exists) {
         Assert-True ($script:FunctionSettings.CUSTOM_SECRET -ceq '@Microsoft.KeyVault(SecretUri=https://example.vault.azure.net/secrets/test)') 'Existing Key Vault secret setting was lost.'
-        Assert-True ($script:FunctionSettings.APPLICATIONINSIGHTS_CONNECTION_STRING -ceq 'InstrumentationKey=mock-secret') 'Existing secret setting was lost.'
+        Assert-True ($script:FunctionSettings.CUSTOM_VALUE -ceq 'synthetic-private-setting') 'Existing custom setting was lost.'
+        if (-not $Unmonitored) {
+            Assert-True ($script:FunctionSettings.APPLICATIONINSIGHTS_CONNECTION_STRING -ceq 'InstrumentationKey=mock-secret') 'Existing secret setting was lost.'
+        }
+        elseif ($SkipFunctionMonitoring) {
+            Assert-True (-not $script:FunctionSettings.Contains('APPLICATIONINSIGHTS_CONNECTION_STRING')) 'Opt-out added a monitoring setting.'
+        }
         Assert-True ($script:FunctionSettings['AzureWebJobs.OtherFunction.Disabled'] -ceq 'true') 'Unrelated function setting was changed.'
     }
     $writes = @($script:Requests | Where-Object Method -eq 'PUT')
-    Assert-True ($writes.Count -eq 1) 'Function setup must issue exactly one merged app write.'
+    Assert-True ($writes.Count -eq 2 -and $writes[0].Path -like '*/serverfarms/*' -and $writes[1].Path -like '*/sites/*') 'Expected one plan and one merged app write.'
+    foreach ($write in $writes) {
+        Assert-True (($write.Payload | ConvertFrom-Json).location -eq $expectedLocation) 'Plan or site used the wrong region.'
+    }
     $readCount = @($script:Requests | Where-Object Method -eq 'POST').Count
     Assert-True ($readCount -eq $(if ($Exists) { 2 } else { 1 })) 'Settings read/verify requests were not made as expected.'
 }
@@ -153,9 +281,48 @@ $bindingPath = Join-Path $repoRoot 'azure/function-app/ExportAndGenerate/functio
 $bindings = (Get-Content -LiteralPath $bindingPath -Raw | ConvertFrom-Json).bindings
 Assert-True (@($bindings | Where-Object type -eq 'timerTrigger').Count -eq 1) 'ExportAndGenerate must own the timer being disabled.'
 foreach ($exists in @($false, $true)) {
+    Invoke-FunctionScenario -SkipMdePermissions $true -Exists $exists -WhatIf
+    Invoke-FunctionScenario -SkipMdePermissions $true -Exists $exists -SkipFunctionMonitoring -WhatIf
+    Invoke-FunctionScenario -SkipMdePermissions $true -Exists $exists -SkipFunctionMonitoring
     Invoke-FunctionScenario -SkipMdePermissions $true -Exists $exists
     Invoke-FunctionScenario -SkipMdePermissions $false -Exists $exists
 }
+Invoke-FunctionScenario -SkipMdePermissions $true -Exists $true -Unmonitored -WhatIf
+Invoke-FunctionScenario -SkipMdePermissions $true -Exists $true -Unmonitored
+Invoke-FunctionScenario -SkipMdePermissions $true -Exists $true -Unmonitored -SkipFunctionMonitoring
+
+# Exercise the shared Setup/updater component writer at each failure boundary.
+& {
+    $path = '/subscriptions/mock/resourceGroups/mock/providers/Microsoft.Insights/components/mock-ai?api-version=2020-02-02'
+    $token = [Net.NetworkCredential]::new('', 'synthetic').SecurePassword
+    function Invoke-ComponentRequest {
+        param($Method)
+        $methods.Add($Method)
+        if ($Method -eq 'PUT') {
+            if ($scenario -eq 'rejected') { return @{ StatusCode = 501 } }
+            return @{ StatusCode = 201 }
+        }
+        if ($methods.Count -eq 1 -and $scenario -ne 'appeared') { return @{ StatusCode = 404 } }
+        return @{ StatusCode = 200; Content = '{"id":"unexpected","properties":{}}' }
+    }
+    Set-Alias Invoke-WebRequest Invoke-ComponentRequest -Scope Local
+    foreach ($scenario in 'appeared','rejected','mismatch') {
+        $methods = [Collections.Generic.List[string]]::new()
+        $failure = try {
+            Initialize-FlexMonitoringResource -Path $path -Token $token -Create $true -Body @{ kind = 'web' }
+        }
+        catch { $_.Exception.Message }
+        switch ($scenario) {
+            'appeared' { Assert-True ($failure -like 'Monitoring plan changed*' -and ($methods -join ',') -eq 'GET') 'Concurrent creation was overwritten.' }
+            'rejected' { Assert-True ($failure -like '*HTTP 501*' -and ($methods -join ',') -eq 'GET,PUT') 'Rejected component creation retried or lost its error.' }
+            'mismatch' { Assert-True ($failure -like 'Could not verify*' -and ($methods -join ',') -eq 'GET,PUT,GET') 'Component readback mismatch was accepted.' }
+        }
+    }
+}
+# Exercise the declined branch without a confirmation prompt.
+$decline = [scriptblock]::Create(($functionConditional.ElseClause.Statements.Extent.Text -join "`n"))
+$declined = try { & $decline; '' } catch { $_.Exception.Message }
+Assert-True ($declined -like 'Setup incomplete*declined*') 'A declined Function write reported success.'
 $failureDetected = $false
 try { Invoke-FunctionScenario -SkipMdePermissions $true -Exists $true -IgnoreFunctionDisable $true }
 catch {
@@ -170,15 +337,9 @@ catch {
     $failureDetected = $true
 }
 Assert-True $failureDetected 'Settings read failure must abort setup.'
-Assert-True (-not ($script:Requests | Where-Object Method -eq 'PUT')) 'Settings read failure must not overwrite app settings.'
+Assert-True (-not ($script:Requests | Where-Object { $_.Method -eq 'PUT' -and $_.Path -like '*/sites/*' })) 'Settings read failure must not overwrite app settings.'
 Write-Host 'Setup scheduling regression passed.'
 
-$provisioningPath = Join-Path $repoRoot 'src/powershell/Provisioning/Azure/AzureProvisioning.ps1'
-if (-not (Test-Path -LiteralPath $provisioningPath)) {
-    $provisioningPath = Join-Path $repoRoot 'azure/AzureProvisioning.ps1'
-}
-$provisioningAst = [System.Management.Automation.Language.Parser]::ParseFile($provisioningPath, [ref]$null, [ref]$parseErrors)
-if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
 foreach ($helperName in @('Get-JwtPayload', 'Get-GraphApiTenantId')) {
     $helper = $provisioningAst.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $helperName }, $true)
     Assert-True ($null -ne $helper) 'Required production Graph tenant helper is missing.'

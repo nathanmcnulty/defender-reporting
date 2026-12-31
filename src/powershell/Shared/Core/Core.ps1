@@ -3037,7 +3037,9 @@ function Write-VulnHistoryDocumentFromAppendFile {
 
         [Parameter(Mandatory = $false)]
         [AllowEmptyString()]
-        [string]$LatestDate
+        [string]$LatestDate,
+
+        [string]$MergeSnapshotDate
     )
 
     $periodInfo = Get-VulnHistoryPeriodInfo -PeriodKey $PeriodKey
@@ -3065,17 +3067,29 @@ function Write-VulnHistoryDocumentFromAppendFile {
                 }
 
                 $hasWrittenSnapshot = $false
+                $currentSnapshotDate = $null
+                $wroteClosedEntry = $false
                 foreach ($snapshot in $existingSnapshots) {
                     if ($null -eq $snapshot) { continue }
+                    if ($currentSnapshotDate) { throw 'Expected the reconciled history date to be last.' }
                     if ($hasWrittenSnapshot) { $writer.Write(',') }
+                    # Leave the latest group open so additional closures from
+                    # the same Azure snapshot share its single date entry.
+                    if ($MergeSnapshotDate -and (Get-VulnPropertyValue $snapshot 'date') -eq $MergeSnapshotDate) {
+                        $currentSnapshotDate = $MergeSnapshotDate
+                        $writer.Write('{"date":"' + $MergeSnapshotDate + '","closed":[')
+                        foreach ($entry in (Get-VulnPropertyValue $snapshot 'closed')) {
+                            if ($wroteClosedEntry) { $writer.Write(',') }
+                            $writer.Write((Convert-VulnObjectToCompactJson -InputObject $entry -Depth 100))
+                            $wroteClosedEntry = $true
+                        }
+                        continue
+                    }
                     $writer.Write((Convert-VulnObjectToCompactJson -InputObject $snapshot -Depth 100))
                     $hasWrittenSnapshot = $true
                 }
 
                 if (-not [string]::IsNullOrWhiteSpace($AppendPath) -and (Test-Path -LiteralPath $AppendPath -PathType Leaf)) {
-                    $currentSnapshotDate = $null
-                    $wroteClosedEntry = $false
-
                     foreach ($appendLine in Read-VulnNdjsonLinesFromPath -Path $AppendPath) {
                         $tabIndex = $appendLine.IndexOf("`t")
                         if ($tabIndex -lt 10) {
@@ -3103,11 +3117,8 @@ function Write-VulnHistoryDocumentFromAppendFile {
                         $writer.Write($entryJson)
                         $wroteClosedEntry = $true
                     }
-
-                    if (-not [string]::IsNullOrWhiteSpace($currentSnapshotDate)) {
-                        $writer.Write(']}')
-                    }
                 }
+                if ($currentSnapshotDate) { $writer.Write(']}') }
 
                 $writer.Write(']}')
             }
@@ -3152,7 +3163,7 @@ function Write-VulnHistoryRowsFileFromAppendFile {
                             if ($null -eq $entry) { continue }
                             $row = Get-VulnPropertyValue -InputObject $entry -Name 'row'
                             if ($null -eq $row) { continue }
-                            $writer.WriteLine(($row | ConvertTo-Json -Compress -Depth 20))
+                            $writer.WriteLine((Convert-VulnObjectToCompactJson -InputObject $row -Depth 20))
                         }
                     }
                 }
@@ -3249,7 +3260,9 @@ function Read-VulnHistoryDocumentIfPresent {
         return $null
     }
 
-    return (Read-VulnHistoryDocument -Path $historyPath)
+    # Preserve the reader's non-enumerated JObject. Returning a parenthesized
+    # result emits individual properties and loses prior snapshots on append.
+    Read-VulnHistoryDocument -Path $historyPath
 }
 
 function Repair-VulnHistoryLayout {

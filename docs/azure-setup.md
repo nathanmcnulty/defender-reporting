@@ -37,6 +37,7 @@ For an existing deployment, use the [Azure updater](azure-update.md) from the re
 - A storage account with `exports`, `templates`, `dashboards`, and `app-package` containers
 - RBAC for the Function App managed identity (Blob Data Owner, Queue/Table Data Contributor)
 - Timer-triggered function running daily at 2:00 AM UTC
+- Workspace-based Application Insights and Log Analytics unless monitoring is already configured or you specify `-SkipFunctionMonitoring`
 - An optional Azure Container App protected by Entra ID Easy Auth
 
 Automation cloud jobs cannot access Storage secured only through a private
@@ -88,6 +89,22 @@ validation need approval of the concrete deployment plan before execution.
     -FunctionAppName "func-defender-reporting" `
     -StorageAccountName "stdefenderreporting"
 ```
+
+## Flex monitoring
+
+Run the Function App command with `-WhatIf` first. Setup previews compute and monitoring through the Function App step and stops before identity polling, role assignment, storage and deployment. The [updater](azure-update.md) shows the monitoring plan for each selected Flex app before confirmation. Both scripts support `-SkipFunctionMonitoring` to leave monitoring alone. Automation continues to use job logs.
+
+For an unconfigured app, expect a Log Analytics workspace named `<app>-la` and an Application Insights component named `<app>-ai` in the app resource group. For existing apps, Setup uses the site region returned by ARM for the Flex plan, site and new monitoring resources, even when you supply all names. For new apps it uses the requested region. The workspace uses pay-as-you-go billing (`PerGB2018`). Check ownership, access and retention before approving reuse of those names. A conflicting workspace link or a component that disables local authentication stops automatic configuration. Use an administrator-managed connection and opt out for custom destinations or identity-based ingestion.
+
+Reserve the planned component name for one deployment at a time. Setup and the updater recheck that the component is absent immediately before creation and verify it afterward. The Application Insights API rejects the workspace's `If-None-Match: *` safeguard, so a concurrent creation between the check and the write could be overwritten. If creation fails, inspect the resources and rerun the preview before retrying.
+
+The scripts add `APPLICATIONINSIGHTS_CONNECTION_STRING` and verify it without printing it. Existing connection strings, Key Vault references, legacy `APPINSIGHTS_INSTRUMENTATIONKEY` and `APPLICATIONINSIGHTS_AUTHENTICATION_STRING` settings are preserved. An empty setting also prevents automatic configuration. Correct or remove it manually if needed. A settings change restarts the host. Keep other configuration writers idle because [App Service replaces the entire settings map](https://learn.microsoft.com/en-us/rest/api/appservice/web-apps/update-application-settings). After a run, check the Function invocation and traces in Application Insights. If no telemetry arrives, check ingestion access, sampling and the workspace link. Keep setting values out of logs and support tickets.
+
+Register `Microsoft.Insights` and `Microsoft.OperationalInsights` in advance. The deploying identity needs read access to the component and workspace, write access for resources it creates, and permission to list and write Function settings. A resource group Contributor can ordinarily perform these operations. Limit access to logs, which can include operational details. Ingestion and extended retention can add charges to compute costs. Review [Azure Monitor pricing](https://azure.microsoft.com/pricing/details/monitor/) and set a budget before enabling collection. See [Microsoft's Function monitoring configuration](https://learn.microsoft.com/en-us/azure/azure-functions/functions-infrastructure-as-code#create-application-insights) and [rollback steps](azure-update.md#monitoring-rollback).
+
+The shipped Function `host.json` excludes `Request` and `Exception` from [Application Insights host sampling](https://learn.microsoft.com/en-us/azure/azure-functions/functions-host-json#applicationinsightssamplingsettings). This keeps daily invocation and exception records eligible for delivery even during bursts of logging. Traces remain subject to sampling. Keeping more records can increase ingestion and retention costs, particularly during repeated failures.
+
+If traces arrive without an invocation record, allow for ingestion delay and check the query time range, host logging overrides and telemetry destination. Missing requests alone do not establish that sampling caused the gap. Check the matching pipeline status and publication receipt to verify whether the dashboard was published.
 
 ## Verify the first usable report
 
@@ -208,6 +225,7 @@ For local validation of the hosted split-assets build, use a local HTTP server i
 | `-StorageAccountName` | First run only | Storage account name (auto-detected on re-runs) |
 | `-Location` | No | Azure region, default `westus2` |
 | `-SkipMdePermissions` | No | Skip automatic reporting API app role assignment |
+| `-SkipFunctionMonitoring` | No | Leave Flex monitoring unchanged and skip monitoring resource discovery and provisioning |
 | `-ValidationDatasetPath` | No | Local dataset to seed Automation validation with `-SkipMdePermissions` |
 | `-ValidationExpectedTotalRows` | Seeded Automation validation unless authoritative metadata exists | Expected onboarded normalized dashboard rows, not raw source observations |
 | `-SkipValidation` | No | Skip the post-provisioning validation run |
@@ -267,7 +285,11 @@ publisher. For Automation, use `-ComputeType AutomationAccount` and
 
 Use the command's failure signal for a monitor. It flags missing or aged
 publication evidence, stale vulnerability observations, and divergence between
-the latest status, receipt, roots and export generation. Use
+the latest status, receipt, roots and export generation. A published dashboard
+can also be unhealthy when Graph hunting returns HTTP 401 or 403. Check
+`AdvancedHuntingRefresh` and `AdvancedHuntingHttpStatus` alongside
+`LatestStatus` and `LatestOutcome`. Disabled hunting, ordinary empty results
+and saved exports do not trigger this permission alert. Use
 `-MaximumRefreshAgeHours` and `-MaximumSourceAgeHours` to match your schedule.
 Add `-ServedDashboardPath` with a freshly downloaded, authenticated copy of the
 served root to include the serving check. Use `-VerifyDashboardOnly` separately
@@ -293,6 +315,16 @@ previous report before removing a group.
 ## Reporting API permissions
 
 Grant `Vulnerability.Read.All` and `Machine.Read.All` application permissions on **WindowsDefenderATP**. Advanced Hunting also requires `ThreatHunting.Read.All` application permission on **Microsoft Graph**. Grant it to the identity that actually collects data, such as the Automation or Function managed identity or the GitHub Actions service principal. A Privileged Role Administrator can grant the Graph application role. Older `AdvancedQuery.Read.All` grants do not authorize Graph hunting. [Microsoft migration guidance](https://learn.microsoft.com/en-us/graph/api/resources/security-api-overview?view=graph-rest-1.0#migrate-from-the-older-apis)
+
+### Troubleshoot degraded Advanced Hunting
+
+A fresh Automation or Function run can succeed with a warning when a Graph hunting query returns HTTP 401 or 403. The coverage line shows Graph access denied. Check `advancedHuntingRefresh` and `advancedHuntingHttpStatus` in `dashboards/_diagnostics/ExportAndGenerate.status.json` and in the matching run's `sourceHealth` in `dashboards/_publication/dashboard.receipts.json`.
+
+- `degraded-retained` means the fresh Defender findings use cached enrichment. CVE details, user and inventory data may be stale. Before the first export generation, an uncompressed current file or dated JSON or gzip snapshots can supply the cache. A committed generation always takes precedence.
+- `degraded-unavailable` means the dashboard has fresh Defender findings without a hunting cache. For HTTP 401, check the managed identity, Graph token audience and application role. For HTTP 403, ask a Privileged Role Administrator to verify or grant `ThreatHunting.Read.All`. These checks also apply when cached data is retained.
+- `partial` indicates some queries returned rows. All-empty results keep the usual `retained` or `unavailable` state. Disabled and saved-export runs make no hunting request. Token acquisition failures, MDE failures, throttling after retries and other errors still fail the run.
+
+After a grant, allow time for replication and managed identity token renewal. Verify the next fresh run has no authorization warning and check enrichment coverage separately from publication success. The local exporter still surfaces authorization errors.
 
 An administrator can add the Graph permission to an existing publisher using its service principal object ID. Keep the WindowsDefenderATP assignments used for vulnerability and machine collection.
 

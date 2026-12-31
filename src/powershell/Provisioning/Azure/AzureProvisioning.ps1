@@ -191,6 +191,23 @@ function Get-AzureDashboardRefreshHealth {
     elseif ($null -ne $latest -and $status.runId -cne $latest.runId) {
         $issues.Add('Latest execution status did not confirm the most recent dashboard receipt.')
     }
+    # Prefer the verified publication's own evidence. Older receipts can
+    # borrow hunting details only from their matching execution.
+    $sourceHealth = if ($latest) { $latest['sourceHealth'] }
+    $huntingHealth = $sourceHealth
+    $matchingStatus = $latest -and $latest['runId'] -and $status -and $status['runId'] -ceq $latest['runId'] -and
+        (-not $status['exportGeneration'] -or $status['exportGeneration'] -ceq $latest['exportGeneration'])
+    $needsHuntingStatus = -not $sourceHealth -or (-not $sourceHealth['advancedHuntingRefresh'] -and $sourceHealth['collection'] -ne 'saved-exports')
+    if ($matchingStatus -and $needsHuntingStatus -and
+        -not $status['useExistingExportsOnly'] -and $status['includeAdvancedHunting'] -ne $false) {
+        $huntingHealth = $status
+    }
+    $huntingRefresh = if ($huntingHealth) { $huntingHealth['advancedHuntingRefresh'] }
+    $huntingHttpStatus = if ($huntingHealth) { $huntingHealth['advancedHuntingHttpStatus'] }
+    if ($huntingHealth -and $huntingHealth['collection'] -ne 'saved-exports' -and
+        $huntingRefresh -in 'degraded-retained','degraded-unavailable' -and $huntingHttpStatus -in 401,403) {
+        $issues.Add("Advanced Hunting $huntingRefresh (Graph HTTP $huntingHttpStatus). Check the publisher identity, Graph token audience and ThreatHunting.Read.All application role.")
+    }
     if ($ExpectedExecutionHost -and $status -and $status.executionHost -ne $ExpectedExecutionHost) {
         $issues.Add('Latest execution used a different publisher than expected.')
     }
@@ -218,6 +235,8 @@ function Get-AzureDashboardRefreshHealth {
         ExportGeneration = if ($export) { $export.Generation }
         DashboardExportGeneration = if ($latest) { $latest.exportGeneration }
         VulnerabilitySnapshotDate = $sourceDate
+        AdvancedHuntingRefresh = $huntingRefresh
+        AdvancedHuntingHttpStatus = $huntingHttpStatus
         RootSha256 = $rootHashes
         Schedule = $Schedule
         Serving = $serving
@@ -614,6 +633,10 @@ function Invoke-ArmApi {
         $params.Payload = $Payload
     }
 
+    $settingsRead = $Method -eq 'POST' -and $Path -match '/Microsoft\.Web/sites/[^/]+/config/appsettings/list\?api-version=[0-9-]+$'
+    $sensitive = $settingsRead -or ($Method -eq 'PUT' -and $Path -match '/Microsoft\.Web/sites/[^/]+\?')
+    if ($settingsRead) { $params.WhatIf = $false; $params.Confirm = $false }
+    if ($sensitive) { $params.Verbose = $false; $params.Debug = $false }
     $response = $null
     $shouldFallbackToExplicitToken = $false
     $fallbackReason = $null
@@ -621,9 +644,9 @@ function Invoke-ArmApi {
         $response = Invoke-AzRestMethod @params
     }
     catch {
-        Write-Verbose ("Invoke-AzRestMethod could not complete '{0}': {1}" -f $Description, $_.Exception.Message)
+        $fallbackReason = if ($sensitive) { 'Function settings request failed.' } else { $_.Exception.Message }
+        Write-Verbose ("Invoke-AzRestMethod could not complete '{0}': {1}" -f $Description, $fallbackReason)
         $shouldFallbackToExplicitToken = $true
-        $fallbackReason = $_.Exception.Message
     }
 
     if ($null -eq $response) {
@@ -658,9 +681,26 @@ function Invoke-ArmApi {
             $fallbackParams.Body = $Payload
         }
 
-        $response = Invoke-WebRequest @fallbackParams
+        if ($sensitive) {
+            $fallbackParams.Verbose = $false
+            $fallbackParams.Debug = $false
+            $fallbackParams.MaximumRedirection = 0
+        }
+        try { $response = Invoke-WebRequest @fallbackParams }
+        catch {
+            if ($sensitive) { throw "$Description failed." }
+            throw
+        }
     }
 
+    if ($sensitive) {
+        if ($response.StatusCode -lt 200 -or $response.StatusCode -ge 300) { throw "$Description failed (HTTP $($response.StatusCode))." }
+        if ($settingsRead) {
+            try { return $response.Content | ConvertFrom-Json -DateKind String }
+            catch { throw "$Description returned invalid JSON." }
+        }
+        return
+    }
     if ($response.StatusCode -ge 200 -and $response.StatusCode -lt 300) {
         if ($response.Content) {
             return $response.Content | ConvertFrom-Json

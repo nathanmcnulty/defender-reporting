@@ -368,6 +368,41 @@ try {
         $health = Get-AzureDashboardRefreshHealth @parameters
         Assert-True ($health.Healthy -and $health.Serving -eq 'Matches published root') 'Healthy verification did not reconcile.'
         $status = $blobs['/dashboards/_diagnostics/ExportAndGenerate.status.json']
+        foreach ($state in 'degraded-retained','degraded-unavailable') {
+            foreach ($code in 401,403) {
+                $receipt.sourceHealth.advancedHuntingRefresh = $state
+                $receipt.sourceHealth.advancedHuntingHttpStatus = $code
+                $health = Get-AzureDashboardRefreshHealth @parameters
+                Assert-True (-not $health.Healthy -and $health.Issues.Count -eq 1 -and $health.Issues[0] -like "*HTTP $code*ThreatHunting.Read.All*") 'Missing hunting remediation.'
+                Assert-True ($health.AdvancedHuntingRefresh -eq $state -and $health.AdvancedHuntingHttpStatus -eq $code -and
+                    $health.LatestStatus -eq 'succeeded' -and $health.LatestOutcome -eq 'DashboardPublished') 'Degraded hunting obscured publication evidence.'
+            }
+        }
+        $receipt.sourceHealth.Remove('advancedHuntingHttpStatus')
+        foreach ($state in 'disabled','retained','unavailable','partial','current') {
+            $receipt.sourceHealth.advancedHuntingRefresh = $state
+            $health = Get-AzureDashboardRefreshHealth @parameters
+            Assert-True ($health.Healthy -and $health.AdvancedHuntingRefresh -eq $state -and $null -eq $health.AdvancedHuntingHttpStatus) "False hunting alert for $state."
+        }
+        $receipt.sourceHealth.Remove('advancedHuntingRefresh')
+        $status.advancedHuntingRefresh = 'degraded-retained'
+        $status.advancedHuntingHttpStatus = 403
+        $health = Get-AzureDashboardRefreshHealth @parameters
+        Assert-True (-not $health.Healthy -and $health.AdvancedHuntingHttpStatus -eq 403) 'Matching diagnostic evidence was ignored.'
+        $receipt.sourceHealth.collection = 'saved-exports'
+        Assert-True (Get-AzureDashboardRefreshHealth @parameters).Healthy 'Saved replay inherited a hunting alert.'
+        $receipt.sourceHealth.Remove('collection')
+        $status.includeAdvancedHunting = $false
+        Assert-True (Get-AzureDashboardRefreshHealth @parameters).Healthy 'Disabled hunting inherited an alert.'
+        $status.Remove('includeAdvancedHunting')
+        $status.runId = 'previous'
+        $health = Get-AzureDashboardRefreshHealth @parameters
+        Assert-True (-not $health.Healthy -and $health.Issues.Count -eq 1 -and $null -eq $health.AdvancedHuntingRefresh -and
+            $null -eq $health.AdvancedHuntingHttpStatus) 'Unmatched status supplied stale hunting evidence.'
+        $status.runId = $id
+        $status.Remove('advancedHuntingRefresh')
+        $status.Remove('advancedHuntingHttpStatus')
+        Write-Host 'Refresh health passed both degraded states at HTTP 401/403, ordinary states, matching diagnostics, saved, disabled and stale controls.'
         $status.status = 'failed'
         $status.publicationOutcome = 'DashboardPublishedStatusFailed'
         $health = Get-AzureDashboardRefreshHealth @parameters

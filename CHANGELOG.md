@@ -4,6 +4,9 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+- Fresh Azure publishers now warn and publish fresh Defender findings with cached or unavailable enrichment on Graph hunting HTTP 401 or 403. Dashboard coverage, diagnostics and publication receipts identify degraded runs.
+- Flex setup and updates offer workspace-based Application Insights by default with a preview, guarded rollback and `-SkipFunctionMonitoring`. Updates also check the Graph hunting application role without granting it.
+
 - Run the in-place Azure updater with Azure PowerShell, get tenant-specific Advanced Hunting grant commands, and back up reporting blobs before deployment.
 - Resolve legacy `kudu-state.json` to host-scoped `kudu-state-<sha256(defaultHostName)>.json` Flex Consumption deployment state transitions during in-place upgrades while continuing to reject shared deployment containers.
 

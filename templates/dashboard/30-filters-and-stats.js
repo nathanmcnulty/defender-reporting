@@ -563,6 +563,8 @@ function getDashboardCoverageText() {
     const huntingLabels = {
         current: 'refreshed',
         partial: 'partially refreshed',
+        'degraded-retained': 'degraded (Graph access denied, cached enrichment retained)',
+        'degraded-unavailable': 'degraded (Graph access denied, no cached enrichment)',
         retained: 'retained from an earlier refresh',
         unavailable: 'unavailable',
         disabled: 'collection disabled for this refresh'

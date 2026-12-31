@@ -49,7 +49,10 @@ function Invoke-UpdateAzureCli {
     $output = & az @Arguments --subscription $SubscriptionId --only-show-errors 2>&1
     if ($LASTEXITCODE -ne 0) { throw "$Operation failed (Azure CLI exit $LASTEXITCODE)." }
     if ($Raw) { return ($output -join "`n") }
-    if ($output) { return ($output -join "`n" | ConvertFrom-Json -AsHashtable -NoEnumerate) }
+    if ($output) {
+        try { return ($output -join "`n" | ConvertFrom-Json -AsHashtable -DateKind String -NoEnumerate) }
+        catch { throw "$Operation returned invalid JSON." }
+    }
 }
 
 function Get-UpdateArmResource {
@@ -74,13 +77,18 @@ function Invoke-UpdateAzArm {
     # App Service uses POST to read app settings. Az otherwise suppresses this read during -WhatIf.
     if ($Method -eq 'POST' -and $Path -match '^/subscriptions/[^/]+/resourceGroups/[^/]+/providers/Microsoft\.Web/sites/[^/]+/config/appsettings/list\?api-version=[0-9-]+$') {
         $parameters['WhatIf'] = $false
+        $parameters['Verbose'] = $false
+        $parameters['Debug'] = $false
     }
     try { $response = Invoke-AzRestMethod @parameters }
     catch { throw "$Operation failed. Check Azure sign-in and access to the resource." }
     if ([int]$response.StatusCode -notin 200, 201, 202, 204) {
         throw "$Operation failed (HTTP $($response.StatusCode))."
     }
-    if ($response.Content) { ConvertFrom-Json -InputObject $response.Content -AsHashtable -DateKind String -NoEnumerate }
+    if ($response.Content) {
+        try { ConvertFrom-Json -InputObject $response.Content -AsHashtable -DateKind String -NoEnumerate }
+        catch { throw "$Operation returned invalid JSON." }
+    }
 }
 
 function Get-UpdateToken {
@@ -91,6 +99,19 @@ function Get-UpdateToken {
     $plainText = Invoke-UpdateAzureCli -Arguments @('account','get-access-token','--resource',$ResourceUrl,
         '--query','accessToken','--output','tsv') -Operation 'Get Azure access token' -Raw
     [Net.NetworkCredential]::new('', $plainText).SecurePassword
+}
+
+function Get-UpdateMonitoringToken {
+    # Keep the updater's selected account. A different CLI session is not a
+    # verified substitute for the Az context that discovered these resources.
+    try {
+        $access = Get-UpdateToken 'https://management.azure.com/'
+        if ($access -isnot [securestring] -or -not $access.Length) { throw 'Missing token.' }
+        return $access
+    }
+    catch {
+        throw 'Cannot acquire an ARM token for Flex monitoring. Sign in again with an account that can obtain ARM tokens for this subscription, or rerun with -SkipFunctionMonitoring to leave monitoring unchanged.'
+    }
 }
 
 function Get-UpdateBlobInventory {
@@ -171,7 +192,7 @@ function Get-UpdateTimerBinding {
 }
 
 function Get-ReportingPublisher {
-    param([System.Collections.IDictionary]$Resource, [switch]$AllowLegacyFlexPackageDiscovery, [switch]$DiscoverGraphIdentity)
+    param([System.Collections.IDictionary]$Resource, [switch]$AllowLegacyFlexPackageDiscovery, [switch]$DiscoverGraphIdentity, [switch]$DiscoverMonitoring)
     $id = $Resource['id']
     $name = $Resource['name']
     $version = $null
@@ -183,6 +204,8 @@ function Get-ReportingPublisher {
     $scheduleEnabled = $false
     $timerConfiguredDisabled = $null
     $functionState = $null
+    $functionLocation = $null
+    $monitoringConfigured = $false
     $hostStorage = $null
     $timerTimeZone = $null
     $principalId = $null
@@ -264,8 +287,11 @@ function Get-ReportingPublisher {
             else { "$scheduleName ($state)" }
         }
         if ($DiscoverGraphIdentity) {
-            $account = Get-UpdateArmResource "${id}?${automationApi}" "Read managed identity in $name"
-            if ($account['identity']) { $principalId = $account['identity']['principalId'] }
+            try {
+                $account = Get-UpdateArmResource "${id}?${automationApi}" "Read managed identity in $name"
+                if ($account['identity']) { $principalId = $account['identity']['principalId'] }
+            }
+            catch { $principalId = $null }
         }
         $schedule = if ($scheduleNames) { $scheduleNames -join ', ' } else { 'No linked schedule' }
     }
@@ -354,6 +380,8 @@ function Get-ReportingPublisher {
             }
         }
         $functionState = $site['properties']['state']
+        $functionLocation = $site['location']
+        if ($DiscoverMonitoring) { $monitoringConfigured = Test-FlexMonitoringConfigured $settings }
         $timerConfiguredDisabled = $settings['AzureWebJobs.ExportAndGenerate.Disabled'] -in 'true', '1'
         $hostStorage = $settings['AzureWebJobsStorage__accountName']
         if (-not $hostStorage -and $settings['AzureWebJobsStorage'] -match '(?:^|;)AccountName=(?<account>[a-z0-9]{3,24})(?:;|$)') {
@@ -407,6 +435,8 @@ function Get-ReportingPublisher {
         ScheduleEnabled = $scheduleEnabled
         TimerConfiguredDisabled = $timerConfiguredDisabled
         FunctionState = $functionState
+        FunctionLocation = $functionLocation
+        MonitoringConfigured = $monitoringConfigured
         FunctionCount = $functionCount
         HostStorage = $hostStorage
         TimerTimeZone = $timerTimeZone
@@ -795,23 +825,79 @@ function Get-UpdateRunbookContent {
     return [string]$result.Content
 }
 
+function Get-UpdateHuntingRole {
+    $request = @{
+        Authentication = 'Bearer'
+        Token = Get-UpdateToken 'https://graph.microsoft.com/'
+        Method = 'GET'
+        MaximumRedirection = 0
+        ConnectionTimeoutSeconds = 10
+        OperationTimeoutSeconds = 15
+        ErrorAction = 'Stop'
+    }
+    $uri = "https://graph.microsoft.com/v1.0/servicePrincipals(appId='00000003-0000-0000-c000-000000000000')?`$select=id,appRoles"
+    $graph = Invoke-RestMethod -Uri $uri @request
+    $role = @($graph.appRoles | Where-Object {
+        $_.value -ceq 'ThreatHunting.Read.All' -and $_.isEnabled -eq $true -and $_.allowedMemberTypes -contains 'Application'
+    })
+    if ($role.Count -ne 1 -or [guid]$graph.id -eq [guid]::Empty -or [guid]$role[0].id -eq [guid]::Empty) {
+        throw 'Cannot resolve the Graph application role.'
+    }
+    @{ Request = $request; ResourceId = [guid]$graph.id; RoleId = [guid]$role[0].id }
+}
+
+function Get-UpdateHuntingGrant {
+    param([hashtable]$Role, [guid]$PrincipalId)
+    if (-not $Role) { return 'Unverifiable' }
+    $request = $Role.Request
+    $next = "https://graph.microsoft.com/v1.0/servicePrincipals/$PrincipalId/appRoleAssignments"
+    $seen = [Collections.Generic.HashSet[string]]::new()
+    try {
+        while ($next) {
+            if ($next -notmatch '\Ahttps://graph\.microsoft\.com/v1\.0/' -or -not $seen.Add($next)) { return 'Unverifiable' }
+            $page = Invoke-RestMethod -Uri $next @request
+            if ($page.value -isnot [array]) { return 'Unverifiable' }
+            foreach ($grant in $page.value) {
+                if ([guid]$grant.principalId -ne $PrincipalId) { return 'Unverifiable' }
+                if ([guid]$grant.resourceId -eq $Role.ResourceId -and [guid]$grant.appRoleId -eq $Role.RoleId) {
+                    return 'Verified'
+                }
+            }
+            $next = $page.PSObject.Properties['@odata.nextLink']?.Value
+        }
+        return 'Missing'
+    }
+    catch { return 'Unverifiable' }
+}
+
 function Write-UpdateGraphPermissionGuidance {
     param([object[]]$Publisher, [string]$TenantId)
 
     $tenantGuid = [guid]::Empty
     if (-not [guid]::TryParse($TenantId, [ref]$tenantGuid) -or $tenantGuid -eq [guid]::Empty) {
-        Write-Warning 'Could not identify the deployment tenant. An Entra administrator must verify ThreatHunting.Read.All before you continue.'
+        foreach ($item in $Publisher) {
+            Write-Warning "$($item.Name) Graph ThreatHunting.Read.All: Unverifiable. Ask an Entra administrator to check the deployment tenant and application role."
+        }
         return
     }
 
+    try { $huntingRole = Get-UpdateHuntingRole }
+    catch {
+        $huntingRole = $null
+        Write-Warning 'Graph application role discovery is unavailable. Retry with an Entra directory reader with Microsoft Graph Application.Read.All or equivalent access.'
+    }
     $principalIds = @(foreach ($item in $Publisher) {
         $principalGuid = [guid]::Empty
         if ([guid]::TryParse($item.PrincipalId, [ref]$principalGuid) -and $principalGuid -ne [guid]::Empty) {
             Write-Host "Advanced Hunting identity for $($item.Name): $principalGuid"
+            $state = Get-UpdateHuntingGrant -Role $huntingRole -PrincipalId $principalGuid
+            $message = "$($item.Name) Graph ThreatHunting.Read.All: $state"
+            if ($state -eq 'Verified') { Write-Host $message }
+            else { Write-Warning "$message. Have an administrator check the assignment if hunting is enabled." }
             $principalGuid.ToString()
         }
         else {
-            Write-Warning "Could not identify the Advanced Hunting identity for $($item.Name). Ask your Entra administrator to verify its managed identity and Graph permission before updating."
+            Write-Warning "$($item.Name) Graph ThreatHunting.Read.All: Unverifiable. Could not identify the Advanced Hunting identity for $($item.Name). Ask your Entra administrator to verify its managed identity and Graph permission before updating."
         }
     })
     if (-not $principalIds.Count) { return }

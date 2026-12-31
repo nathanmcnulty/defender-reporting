@@ -4,6 +4,7 @@
         "applicationInsights": {
             "samplingSettings": {
                 "isEnabled": true,
+                "excludedTypes": "Request;Exception",
                 "maxTelemetryItemsPerSecond": 20
             }
         }

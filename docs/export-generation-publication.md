@@ -13,8 +13,15 @@ An invalid pointer, missing member or mismatched hash stops the run; it never
 combines generation files with the older root layout. A reader already holding
 the previous pointer can finish while a newer generation is being published.
 
-When the complete stored inventory matches the input generation by exact
-name, length and SHA-256, the publisher verifies the existing remote members
+Fresh Azure runs record the latest complete incoming vulnerability snapshot date
+in the optional version-1 pointer field `VulnerabilitySnapshotDate` (`yyyy-MM-dd`).
+This date can advance even when every row is unchanged or current is empty.
+Older pointers without the field use the latest available store evidence.
+Invalid dates and dates behind canonical observations stop publication. Saved
+runs preserve known coverage and report `saved-exports` in source health.
+
+When the coverage field (including its presence) and the complete stored inventory
+match by date, exact name, length and SHA-256, the publisher verifies the remote members
 again and rereads the pointer. An unchanged ETag and generation allow reuse
 without member or pointer writes. A stale pointer or failed verification stops
 publication. The dashboard transaction still runs on a successful replay.
@@ -50,6 +57,15 @@ internally consistent; it cannot establish whether an older failed upload alread
 mixed its dictionary and refs. Check or rebuild a suspect legacy store from a
 trusted complete source before migration.
 
+Fresh collection imports outstanding intermediate snapshot dates and uses the
+complete download for any matching date. If restored parts are newer than the
+download, retry with an up-to-date complete export. For a same-day correction,
+the store can close a continuing identity only when its prior observation is
+known. For example, a first observation on Jan 1 and a last observation on Jan 3
+cannot establish whether it was seen on Jan 2. If removal would require guessing,
+the run stops before changing the pointer. Keep the previous generation and
+rebuild from verified complete snapshots before retrying that correction.
+
 Pause older pipeline versions during cutover and update every scheduled or manual
 publisher together. Older versions do not understand the pointer. Legacy root
 files are deliberately left untouched after migration so an older reader does not
@@ -69,8 +85,9 @@ live Azure fault injection are not established by offline regression checks.
 ## Regression coverage
 
 Run `pwsh -NoProfile -File tests/Invoke-AtomicExportPublicationRegression.ps1`.
-The test uses the real local store publisher and dictionary/ref reader with an
-in-memory Azure boundary. It covers every file and pointer upload interruption,
+The test runs both generated publishers' restore, collection and export publication
+paths against filesystem fixtures. It uses an in-memory storage mock for fault
+injection. It covers every file and pointer upload interruption,
 successful retry, committed response loss with and without readback, incorrect
 upload bytes, concurrent stale writers, readers holding prior snapshots,
 create-only legacy migration, frozen legacy roots and fail-closed manifest/file

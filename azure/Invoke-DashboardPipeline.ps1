@@ -195,6 +195,7 @@ $Script:PipelineCurrentStage = 'Initializing'
 $Script:PipelineCurrentStageMessage = 'Initializing pipeline.'
 $Script:PipelineCurrentStageEnteredOnUtc = $Script:PipelineStartedOnUtc
 $Script:PipelineNormalizedPayloadCacheHit = $null
+$Script:PipelineHuntingHealth = @{}
 $Script:PipelineExecutionHostDescriptor = Resolve-PipelineExecutionHostDescriptor
 $Script:PipelineExecutionHost = [string]$Script:PipelineExecutionHostDescriptor.Name
 $Script:PipelineFunctionRuntimeSha256 = if ($Script:PipelineExecutionHost -eq 'FunctionApp' -and $PSCommandPath) {
@@ -4430,7 +4431,9 @@ function Write-VulnHistoryDocumentFromAppendFile {
 
 		[Parameter(Mandatory = $false)]
 		[AllowEmptyString()]
-		[string]$LatestDate
+		[string]$LatestDate,
+
+		[string]$MergeSnapshotDate
 	)
 
 	$periodInfo = Get-VulnHistoryPeriodInfo -PeriodKey $PeriodKey
@@ -4458,17 +4461,29 @@ function Write-VulnHistoryDocumentFromAppendFile {
 				}
 
 				$hasWrittenSnapshot = $false
+				$currentSnapshotDate = $null
+				$wroteClosedEntry = $false
 				foreach ($snapshot in $existingSnapshots) {
 					if ($null -eq $snapshot) { continue }
+					if ($currentSnapshotDate) { throw 'Expected the reconciled history date to be last.' }
 					if ($hasWrittenSnapshot) { $writer.Write(',') }
+					# Leave the latest group open so additional closures from
+					# the same Azure snapshot share its single date entry.
+					if ($MergeSnapshotDate -and (Get-VulnPropertyValue $snapshot 'date') -eq $MergeSnapshotDate) {
+						$currentSnapshotDate = $MergeSnapshotDate
+						$writer.Write('{"date":"' + $MergeSnapshotDate + '","closed":[')
+						foreach ($entry in (Get-VulnPropertyValue $snapshot 'closed')) {
+							if ($wroteClosedEntry) { $writer.Write(',') }
+							$writer.Write((Convert-VulnObjectToCompactJson -InputObject $entry -Depth 100))
+							$wroteClosedEntry = $true
+						}
+						continue
+					}
 					$writer.Write((Convert-VulnObjectToCompactJson -InputObject $snapshot -Depth 100))
 					$hasWrittenSnapshot = $true
 				}
 
 				if (-not [string]::IsNullOrWhiteSpace($AppendPath) -and (Test-Path -LiteralPath $AppendPath -PathType Leaf)) {
-					$currentSnapshotDate = $null
-					$wroteClosedEntry = $false
-
 					foreach ($appendLine in Read-VulnNdjsonLinesFromPath -Path $AppendPath) {
 						$tabIndex = $appendLine.IndexOf("`t")
 						if ($tabIndex -lt 10) {
@@ -4496,11 +4511,8 @@ function Write-VulnHistoryDocumentFromAppendFile {
 						$writer.Write($entryJson)
 						$wroteClosedEntry = $true
 					}
-
-					if (-not [string]::IsNullOrWhiteSpace($currentSnapshotDate)) {
-						$writer.Write(']}')
-					}
 				}
+				if ($currentSnapshotDate) { $writer.Write(']}') }
 
 				$writer.Write(']}')
 			}
@@ -4545,7 +4557,7 @@ function Write-VulnHistoryRowsFileFromAppendFile {
 							if ($null -eq $entry) { continue }
 							$row = Get-VulnPropertyValue -InputObject $entry -Name 'row'
 							if ($null -eq $row) { continue }
-							$writer.WriteLine(($row | ConvertTo-Json -Compress -Depth 20))
+							$writer.WriteLine((Convert-VulnObjectToCompactJson -InputObject $row -Depth 20))
 						}
 					}
 				}
@@ -4642,7 +4654,9 @@ function Read-VulnHistoryDocumentIfPresent {
 		return $null
 	}
 
-	return (Read-VulnHistoryDocument -Path $historyPath)
+	# Preserve the reader's non-enumerated JObject. Returning a parenthesized
+	# result emits individual properties and loses prior snapshots on append.
+	Read-VulnHistoryDocument -Path $historyPath
 }
 
 function Repair-VulnHistoryLayout {
@@ -7033,6 +7047,16 @@ function Complete-VulnSnapshotCleanup {
 	return $true
 }
 
+function Assert-VulnSnapshotDate {
+	param($Value)
+
+	$parsed = [datetime]::MinValue
+	if ($Value -isnot [string] -or $Value -cnotmatch '\A[0-9]{4}-[0-9]{2}-[0-9]{2}\z' -or
+		-not [datetime]::TryParseExact($Value, 'yyyy-MM-dd', [cultureinfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$parsed)) {
+		throw 'Invalid vulnerability snapshot date. Expected a calendar date in yyyy-MM-dd format.'
+	}
+}
+
 function Publish-VulnStoreFromBulkSnapshot {
 	[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingWriteHost', '')]
 	[CmdletBinding()]
@@ -7043,6 +7067,13 @@ function Publish-VulnStoreFromBulkSnapshot {
 		[Parameter(Mandatory = $false)]
 		[string[]]$SnapshotFilePaths,
 
+		# Only complete, newly downloaded Azure sets may replace today's rows.
+		[Parameter(Mandatory = $false)]
+		[string[]]$FreshAzureSnapshotDates,
+
+		[Parameter(Mandatory = $false)]
+		$PreviousAzureSnapshotDate,
+
 		[Parameter(Mandatory = $false)]
 		[switch]$RemoveSnapshotFiles
 	)
@@ -7052,6 +7083,10 @@ function Publish-VulnStoreFromBulkSnapshot {
 		throw 'An explicit snapshot selection must contain at least one file path.'
 	}
 	$snapshotFiles = @(Get-VulnLegacySnapshotFile -BasePath $BasePath -LegacyFilePaths $SnapshotFilePaths)
+	if (($PSBoundParameters.ContainsKey('FreshAzureSnapshotDates') -or $null -ne $PreviousAzureSnapshotDate) -and
+		(-not $FreshAzureSnapshotDates -or $RemoveSnapshotFiles -or -not $SnapshotFilePaths -or $snapshotFiles.Count -ne $SnapshotFilePaths.Count)) {
+		throw 'Fresh Azure reconciliation requires a complete explicit set of snapshot files.'
+	}
 
 	$publishOutput = @(Invoke-WithStoreLock -BasePath $BasePath -StoreName 'vuln' -ScriptBlock {
 		Restore-StoreTransaction -BasePath $BasePath -StoreName 'vuln'
@@ -7062,6 +7097,14 @@ function Publish-VulnStoreFromBulkSnapshot {
 		}
 		$partitionCount = $Script:VulnDiskPartitionCount
 		$latestKnownSnapshot = if ($storeExists) { Get-VulnStoreLatestSnapshotDate -BasePath $BasePath } else { $null }
+		if ($null -ne $PreviousAzureSnapshotDate) {
+			Assert-VulnSnapshotDate $PreviousAzureSnapshotDate
+			if (-not (Test-Path -LiteralPath (Get-VulnCurrentPath $BasePath) -PathType Leaf) -or $latestKnownSnapshot -gt $PreviousAzureSnapshotDate) {
+				throw 'Committed vulnerability snapshot date conflicts with the canonical store.'
+			}
+			# Coverage can advance without a new last-seen observation.
+			$latestKnownSnapshot = $PreviousAzureSnapshotDate
+		}
 		$receiptPath = Join-Path $BasePath '.vuln-snapshot-cleanup.json'
 		$cleanup = @{}
 		$pending = @{}
@@ -7082,10 +7125,33 @@ function Publish-VulnStoreFromBulkSnapshot {
 			$remaining.Add($file)
 		}
 		$snapshotDates = @($remaining | ForEach-Object { Get-VulnSnapshotDateFromName -Name $_.Name } | Sort-Object -Unique)
+		if ($FreshAzureSnapshotDates) {
+			foreach ($date in $snapshotDates) { Assert-VulnSnapshotDate $date }
+			foreach ($date in $FreshAzureSnapshotDates) {
+				Assert-VulnSnapshotDate $date
+				if ($date -cnotin $snapshotDates) { throw 'Missing fresh Azure vulnerability snapshot files.' }
+			}
+			$newestIncoming = @($FreshAzureSnapshotDates | Sort-Object)[-1]
+		}
 
+		$reconcileLatest = $latestKnownSnapshot -and $latestKnownSnapshot -in $FreshAzureSnapshotDates
 		if (-not [string]::IsNullOrWhiteSpace($latestKnownSnapshot)) {
+			# Root blobs and early immutable generations can contain both
+			# canonical data and unconsumed raw parts. Only restored inputs
+			# can be filtered by coverage. Fresh backfills must still fail.
+			if ($FreshAzureSnapshotDates) {
+				$covered = @($snapshotDates | Where-Object { $_ -notin $FreshAzureSnapshotDates -and $_ -le $latestKnownSnapshot })
+				if ($covered.Count) {
+					$current = Get-VulnCurrentPath -BasePath $BasePath
+					if (Test-Path -LiteralPath $current -PathType Leaf) { [void](Test-VulnCurrentFile -Path $current) }
+					foreach ($history in Get-ChildItem -LiteralPath $BasePath -Filter 'VulnHistory_*.json.gz' -File) {
+						[void](Test-VulnHistoryFile -Path $history.FullName)
+					}
+					$snapshotDates = @($snapshotDates | Where-Object { $_ -notin $covered })
+				}
+			}
 			$duplicateLatestDates = @($snapshotDates | Where-Object { ([datetime]$_) -eq ([datetime]$latestKnownSnapshot) })
-			if ($duplicateLatestDates.Count -gt 0) {
+			if ($duplicateLatestDates.Count -gt 0 -and -not $reconcileLatest) {
 				Write-Verbose "Skipping snapshot dates already represented by the current store latest snapshot date. StoreLatest=$latestKnownSnapshot Incoming=$($duplicateLatestDates -join ', ')"
 				$snapshotDates = @($snapshotDates | Where-Object { ([datetime]$_) -ne ([datetime]$latestKnownSnapshot) })
 			}
@@ -7094,6 +7160,10 @@ function Publish-VulnStoreFromBulkSnapshot {
 			if ($backfillDates.Count -gt 0) {
 				throw ("Snapshot date(s) {0} are older than the current store latest snapshot date {1}. Rebuild the vulnerability store from the full snapshot set before importing backfilled history." -f ($backfillDates -join ', '), $latestKnownSnapshot)
 			}
+		}
+
+		if ($FreshAzureSnapshotDates -and $snapshotDates[-1] -cne $newestIncoming) {
+			throw 'An outstanding restored snapshot is newer than the fresh vulnerability export. Retry with a complete up-to-date export.'
 		}
 
 		if ($snapshotDates.Count -eq 0 -and $storeExists) {
@@ -7121,7 +7191,8 @@ function Publish-VulnStoreFromBulkSnapshot {
 
 		$syntheticManifestPath = Join-Path $BasePath 'synthetic-manifest.json'
 		$proceduralInitialImport = $false
-		if ((-not $storeExists) -and $snapshotDates.Count -eq 1 -and (Test-Path -LiteralPath $syntheticManifestPath -PathType Leaf)) {
+		# A restored synthetic marker cannot exempt a fresh download from observation checks.
+		if (-not $FreshAzureSnapshotDates -and (-not $storeExists) -and $snapshotDates.Count -eq 1 -and (Test-Path -LiteralPath $syntheticManifestPath -PathType Leaf)) {
 			try {
 				$syntheticManifest = Get-Content -LiteralPath $syntheticManifestPath -Raw | ConvertFrom-Json -Depth 30
 				$proceduralInitialImport = ([string]$syntheticManifest.modelVersion -eq 'procedural-v1')
@@ -7185,6 +7256,7 @@ function Publish-VulnStoreFromBulkSnapshot {
 			Write-Output ("  Canonicalizing {0} new snapshot date(s) across {1} file(s) using {2} disk partition(s)..." -f $snapshotDates.Count, $snapshotFiles.Count, $partitionCount)
 			foreach ($snapshotDate in $snapshotDates) {
 				$closedOn = Get-VulnPreviousDay -Date $snapshotDate
+				$replaceToday = $reconcileLatest -and $snapshotDate -eq $latestKnownSnapshot
 				$snapshotPartitionRoot = Join-Path $stageRoot ('snapshot-' + $snapshotDate)
 				[void](New-Item -Path $snapshotPartitionRoot -ItemType Directory -Force)
 				$snapshotFilesForDate = @($filesByDate[$snapshotDate] ?? @())
@@ -7215,8 +7287,23 @@ function Publish-VulnStoreFromBulkSnapshot {
 
 						foreach ($id in @($currentMap.Keys)) {
 							if ($snapshotRows.ContainsKey($id)) { continue }
+							# A row first seen today has no prior-day interval
+							# to close when a later complete set omits it.
+							if ($replaceToday -and $currentMap[$id].VersionStartDate -eq $snapshotDate) { continue }
 
-							$closedEntry = New-ClosedVulnEntry -Record ($currentMap[$id].Json | ConvertFrom-Json -Depth 20) -Reason 'removed' -ClosedOn $closedOn
+							$priorRecord = $currentMap[$id].Json | ConvertFrom-Json -Depth 20
+							if ($FreshAzureSnapshotDates) {
+								$priorStart = $currentMap[$id].VersionStartDate
+								$priorLast = Convert-VulnToYmdDate (Get-VulnPropertyValue $priorRecord 'LastSeenTimestamp')
+								# The stored endpoints prove yesterday only if one of them
+								# actually falls on it. A longer span can hide a gap.
+								$knownPreviousDay = $replaceToday -and $priorStart -eq $closedOn -and $priorLast -eq $snapshotDate
+								if (-not $priorStart -or -not $priorLast -or $priorStart -gt $priorLast -or
+									($priorLast -gt $closedOn -and -not $knownPreviousDay)) {
+									throw 'Cannot establish the prior observation window for a removed vulnerability. Rebuild from complete snapshots before retrying this correction.'
+								}
+							}
+							$closedEntry = New-ClosedVulnEntry -Record $priorRecord -Reason 'removed' -ClosedOn $closedOn
 							Add-VulnHistoryEntryToAppendStore -AppendStateByPeriod $historyAppendState -ScratchRoot $stageRoot -SnapshotDate $snapshotDate -ClosedOn $closedOn -Entry $closedEntry
 						}
 
@@ -7238,6 +7325,27 @@ function Publish-VulnStoreFromBulkSnapshot {
 							}
 
 							$openRecord = New-OpenVulnRecord -Record $incomingRecord -VersionStartDate $versionStartDate
+							if ($FreshAzureSnapshotDates -and $openRecord.LastSeenTimestamp -gt $snapshotDate) {
+								throw 'Vulnerability observation is later than its snapshot date.'
+							}
+							if ($FreshAzureSnapshotDates -and $versionStartDate -lt $snapshotDate) {
+								# Persist continuity on the first transition as well as retries.
+								# A reopened identity has no current entry and starts today.
+								$openRecord.FirstSeenTimestamp = $versionStartDate
+								# Yesterday is the latest possible pre-snapshot observation.
+								# Only a narrower window needs evidence from the prior row.
+								if ($openRecord.LastSeenTimestamp -lt $closedOn) {
+									$priorRecord = $existing.Json | ConvertFrom-Json -Depth 20
+									$priorLast = Convert-VulnToYmdDate (Get-VulnPropertyValue $priorRecord 'LastSeenTimestamp')
+									if ($priorLast -ge $snapshotDate -or ($replaceToday -and -not $priorLast)) {
+										# Today's endpoint can hide an intervening observation.
+										throw 'Cannot establish the prior observation window for a narrowed vulnerability. Rebuild from complete snapshots before retrying this correction.'
+									}
+									if ($priorLast -gt $openRecord.LastSeenTimestamp) {
+										$openRecord.LastSeenTimestamp = $priorLast
+									}
+								}
+							}
 							$snapshotRows[$id] = [PSCustomObject]@{
 								Json = $openRecord | ConvertTo-Json -Compress -Depth 20
 								Signature = [string]$incomingVersion.Signature
@@ -7285,11 +7393,13 @@ function Publish-VulnStoreFromBulkSnapshot {
 					-Primary $existingLatestDate `
 					-Secondary ([string]$appendState.LatestDate)
 				$historyStagePath = Get-VulnHistoryPath -BasePath $stageRoot -PeriodKey $periodKey
+				$mergeDate = if ($reconcileLatest -and $existingLatestDate -eq $latestKnownSnapshot) { $latestKnownSnapshot }
 				Write-VulnHistoryDocumentFromAppendFile `
 					-Path $historyStagePath `
 					-PeriodKey $periodKey `
 					-ExistingDocument $existingDocument `
 					-AppendPath ([string]$appendState.AppendPath) `
+					-MergeSnapshotDate $mergeDate `
 					-LatestDate $finalLatestDate
 				[void](Test-VulnHistoryFileLightweight -Path $historyStagePath)
 				$historyRowsStagePath = Get-VulnHistoryRowsPath -BasePath $stageRoot -PeriodKey $periodKey
@@ -10043,9 +10153,12 @@ function Invoke-MdeAdvancedHuntingStoreRefresh {
 		[string]$OutputPath,
 
 		[Parameter(Mandatory = $true)]
-		[string]$QueryUrl
+		[string]$QueryUrl,
+
+		[switch]$AllowGraphAuthorizationFailure
 	)
 
+	$queryState = @{ DeniedStatus = $null; AllowDenial = $AllowGraphAuthorizationFailure }
 	function Invoke-MdeAdvancedHuntingQuery {
 		[CmdletBinding()]
 		[OutputType([object[]])]
@@ -10063,9 +10176,23 @@ function Invoke-MdeAdvancedHuntingStoreRefresh {
 			[string]$Label
 		)
 
+		if ($queryState.DeniedStatus) { return }
 		Write-Information ("  Running Advanced Hunting query: {0}" -f $Label) -InformationAction Continue
 		$body = @{ query = $Query } | ConvertTo-Json
-		$response = Invoke-RestMethodWithRetry -Uri $RequestUrl -Headers (Resolve-MdeHeaderCollection -Headers $RequestHeaders) -Method Post -Body $body
+		# Authentication and header refresh failures must still abort the run.
+		$resolvedHeaders = Resolve-MdeHeaderCollection -Headers $RequestHeaders
+		try {
+			$response = Invoke-RestMethodWithRetry -Uri $RequestUrl -Headers $resolvedHeaders -Method Post -Body $body
+		}
+		catch [Microsoft.PowerShell.Commands.HttpResponseException] {
+			$httpResponse = $_.Exception.Response
+			if (-not $queryState.AllowDenial -or
+				$RequestUrl -cne 'https://graph.microsoft.com/v1.0/security/runHuntingQuery' -or
+				($httpResponse.RequestMessage -and $httpResponse.RequestMessage.RequestUri.AbsoluteUri -cne $RequestUrl) -or
+				[int]$httpResponse.StatusCode -notin 401, 403) { throw }
+			$queryState.DeniedStatus = [int]$httpResponse.StatusCode
+			return
+		}
 		if ($null -eq $response -or $null -eq $response.Results) {
 			return @()
 		}
@@ -10157,6 +10284,11 @@ RelevantSoftware
 	$cveResults = @(Invoke-MdeAdvancedHuntingQuery -RequestHeaders $Headers -RequestUrl $QueryUrl -Query $cveQuery -Label 'cve-enrichment')
 	$deviceUserResults = @(Invoke-MdeAdvancedHuntingQuery -RequestHeaders $Headers -RequestUrl $QueryUrl -Query $deviceUsersQuery -Label 'device-users')
 	$inventoryResults = @(Invoke-MdeAdvancedHuntingQuery -RequestHeaders $Headers -RequestUrl $QueryUrl -Query $inventoryQuery -Label 'software-inventory')
+
+	# Discard any earlier responses before touching the store.
+	if ($queryState.DeniedStatus) {
+		return [pscustomobject]@{ Success = $false; GraphAuthorizationStatus = $queryState.DeniedStatus }
+	}
 
 	Set-AdvancedHuntingResultRecordType -Records $cveResults -RecordType 'Cve'
 	Set-AdvancedHuntingResultRecordType -Records $deviceUserResults -RecordType 'DeviceUsers'
@@ -22551,7 +22683,7 @@ function ConvertTo-NormalizedData {
 		PayloadPath = $writerCloseResult.PayloadPath
 	}
 }
-# ArtifactFingerprint: 24f90a309fa6588b7c5a3ce14e9d5bc594b71b8cb54fde1a60aa48274062ff2c
+# ArtifactFingerprint: c60921dfc6ec55437ddf7fc8ae03c45cea5e653bfaf809d58e85e8d65806b2bb
 
 
 
@@ -22836,6 +22968,9 @@ function Write-PipelineExecutionStatus {
 			$statusDocument.completedOnUtc = ([datetime]::UtcNow).ToString('o')
 		}
 
+		foreach ($key in $Script:PipelineHuntingHealth.Keys) {
+			$statusDocument[$key] = $Script:PipelineHuntingHealth[$key]
+		}
 		foreach ($key in $AdditionalProperties.Keys) {
 			$statusDocument[$key] = $AdditionalProperties[$key]
 		}
@@ -23209,6 +23344,69 @@ function Get-BlobContent {
 	Invoke-WebRequestWithRetry @request | Out-Null
 }
 
+function Restore-PipelineHuntingCache {
+	[CmdletBinding()]
+	param([string]$AccountName, [string]$StorageToken, [string]$ExportsPath, [string[]]$BlobNames)
+
+	function Get-UsableHuntingKey($Record) {
+		$key = Get-AdvancedHuntingStoreKey -Record $Record
+		if (-not $key) { return }
+		$fields = $Record.PSObject.Properties
+		if ($key -like 'DeviceUsers|*') {
+			if (@(ConvertTo-AdvancedHuntingBundleLoggedOnUserList -Value $fields['LoggedOnUsers']?.Value).Count) { return $key }
+		}
+		elseif ($key -like 'Inventory|*') {
+			if (-not [string]::IsNullOrWhiteSpace($fields['ProductCodeCpe']?.Value) -or
+				-not [string]::IsNullOrWhiteSpace($fields['EndOfSupportStatus']?.Value) -or
+				(Convert-ToYmdDate -DateValue $fields['EndOfSupportDate']?.Value)) { return $key }
+		}
+		elseif ($key -like 'Cve|*') {
+			if (-not [string]::IsNullOrWhiteSpace($fields['EpssScore']?.Value) -or
+				-not [string]::IsNullOrWhiteSpace((ConvertTo-AdvancedHuntingBundleDescriptionValue -Value $fields['VulnerabilityDescription']?.Value)) -or
+				(Convert-ToYmdDate -DateValue $fields['PublishedDate']?.Value) -or
+				(ConvertTo-AdvancedHuntingBundleStringArray -Value $fields['AffectedSoftware']?.Value).Count -or
+				$null -ne (ConvertTo-AdvancedHuntingBundleNullableBoolean -Value $fields['IsExploitAvailable']?.Value)) { return $key }
+		}
+	}
+
+	$current = Get-AdvancedHuntingCurrentPath -BasePath $ExportsPath
+	if (Test-Path -LiteralPath $current -PathType Leaf) {
+		$usable = Read-AdvancedHuntingRecordsFromFile -Path $current | Where-Object { Get-UsableHuntingKey $_ } | Select-Object -First 1
+		if ($null -ne $usable) { return $true }
+	}
+
+	# Only pre-generation roots are eligible. Convert into the private run
+	# directory so normalization and the next immutable generation agree.
+	$legacy = @($BlobNames | Where-Object { $_ -cmatch '\AAdvancedHunting_Current\.json\z' })
+	$legacy += @($BlobNames | Where-Object { $_ -cmatch '\AAdvancedHunting_[0-9]+_[0-9]{4}-[0-9]{2}-[0-9]{2}\.json(\.gz)?\z' } | Sort-Object)
+	$records = @{}
+	$dates = @{}
+	foreach ($name in $legacy) {
+		# Use one scratch file at a time. An older snapshot can contain
+		# the only copy of a CVE, device or software record.
+		$path = Join-Path (Split-Path $ExportsPath -Parent) $name
+		try {
+			Get-BlobContent -AccountName $AccountName -Container $Script:BlobContainers.Exports -BlobName $name -DestinationPath $path -StorageToken $StorageToken
+			$date = [regex]::Match($name, '\d{4}-\d{2}-\d{2}').Value
+			Read-AdvancedHuntingRecordsFromFile -Path $path | ForEach-Object {
+				$key = Get-UsableHuntingKey $_
+				if ($key) {
+					$modified = Get-AdvancedHuntingLastModifiedKey -LastModifiedTime $_.PSObject.Properties['LastModifiedTime']?.Value -FallbackDate $date
+					if (-not $records.ContainsKey($key) -or [string]::CompareOrdinal($modified, $dates[$key]) -gt 0) {
+						$records[$key] = $_
+						$dates[$key] = $modified
+					}
+				}
+			}
+		}
+		finally { [IO.File]::Delete($path) }
+		if ($name -ceq 'AdvancedHunting_Current.json' -and $records.Count) { break }
+	}
+	if (-not $records.Count) { return $false }
+	Write-NdjsonRecordsFile -Path $current -Records $records.Values
+	return $true
+}
+
 function Get-BlobTextContent {
 	[CmdletBinding()]
 	[OutputType([string])]
@@ -23529,6 +23727,12 @@ function Assert-ExportGenerationManifest {
 			throw 'Invalid export generation file entry.'
 		}
 	}
+	if ($null -ne $Manifest.PSObject.Properties['VulnerabilitySnapshotDate']) {
+		Assert-VulnSnapshotDate $Manifest.VulnerabilitySnapshotDate
+		if (-not $names.Contains($Script:VulnCurrentFileName)) {
+			throw 'Vulnerability snapshot coverage requires a canonical current store.'
+		}
+	}
 }
 
 function Get-ExportPublicationSnapshot {
@@ -23545,7 +23749,7 @@ function Get-ExportPublicationSnapshot {
 	}
 	$etag = [string]@($response.Headers.ETag)[0]
 	if ([string]::IsNullOrWhiteSpace($etag)) { throw 'Export generation pointer has no ETag.' }
-	$manifest = $response.Content | ConvertFrom-Json -Depth 12 -ErrorAction Stop
+	$manifest = $response.Content | ConvertFrom-Json -Depth 12 -DateKind String -ErrorAction Stop
 	Assert-ExportGenerationManifest -Manifest $manifest
 	return [pscustomobject]@{ ETag = $etag; Manifest = $manifest }
 }
@@ -23567,7 +23771,7 @@ function Receive-ExportGeneration {
 
 function Publish-ExportGeneration {
 	[CmdletBinding()]
-	param([string]$AccountName, [string]$StorageToken, [string]$ExportsPath, [Parameter(Mandatory)]$Snapshot, [bool]$UseGzip = $true)
+	param([string]$AccountName, [string]$StorageToken, [string]$ExportsPath, [Parameter(Mandatory)]$Snapshot, [bool]$UseGzip = $true, $VulnerabilitySnapshotDate)
 
 	$generation = [guid]::NewGuid().ToString('N')
 	$scratch = Join-Path ([System.IO.Path]::GetTempPath()) ("export-publication-$generation")
@@ -23577,11 +23781,18 @@ function Publish-ExportGeneration {
 		$names = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
 		$sources = @{}
 		$previous = [System.Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+		$previousDate = $null
 		if ($null -ne $Snapshot.Manifest) {
 			Assert-ExportGenerationManifest -Manifest $Snapshot.Manifest
+			$previousDate = $Snapshot.Manifest.PSObject.Properties['VulnerabilitySnapshotDate']?.Value
 			foreach ($member in $Snapshot.Manifest.Files) { $previous.Add($member.Name, $member) }
 		}
-		$identical = $previous.Count -gt 0
+		if ($null -eq $VulnerabilitySnapshotDate) { $VulnerabilitySnapshotDate = $previousDate }
+		if ($null -ne $VulnerabilitySnapshotDate) {
+			Assert-VulnSnapshotDate $VulnerabilitySnapshotDate
+			if ($previousDate -gt $VulnerabilitySnapshotDate) { throw 'Cannot regress vulnerability snapshot coverage.' }
+		}
+		$identical = $previous.Count -gt 0 -and $previousDate -ceq $VulnerabilitySnapshotDate
 		foreach ($name in @(Get-ExportTransferArtifactNames -BasePath $ExportsPath)) {
 			$sourcePath = Join-Path $ExportsPath $name
 			$storedName = $name
@@ -23607,6 +23818,11 @@ function Publish-ExportGeneration {
 			}
 		}
 		if ($files.Count -eq 0) { throw 'Cannot publish an empty export generation.' }
+		$manifest = [pscustomobject]@{ Version = 1; Generation = $generation; Files = $files.ToArray() }
+		if ($null -ne $VulnerabilitySnapshotDate) {
+			$manifest | Add-Member -NotePropertyName VulnerabilitySnapshotDate -NotePropertyValue $VulnerabilitySnapshotDate
+		}
+		Assert-ExportGenerationManifest -Manifest $manifest
 		if ($identical -and $files.Count -eq $previous.Count) {
 			# Verify stored bytes one member at a time. The final pointer read
 			# is the no-write equivalent of the changed generation's CAS.
@@ -23614,7 +23830,8 @@ function Publish-ExportGeneration {
 			Receive-ExportGeneration -AccountName $AccountName -StorageToken $StorageToken -Snapshot $Snapshot -DestinationPath $scratch -VerifyOnly
 			Write-Host '  [publication] Checking the unchanged export pointer.'
 			$current = Get-ExportPublicationSnapshot -AccountName $AccountName -StorageToken $StorageToken
-			if ($null -eq $current.Manifest -or $current.ETag -cne $Snapshot.ETag -or $current.Manifest.Generation -cne $Snapshot.Manifest.Generation) {
+			if ($null -eq $current.Manifest -or $current.ETag -cne $Snapshot.ETag -or
+				($current.Manifest | ConvertTo-Json -Depth 12 -Compress) -cne ($Snapshot.Manifest | ConvertTo-Json -Depth 12 -Compress)) {
 				throw 'Export generation changed during replay.'
 			}
 			return $Snapshot.Manifest.Generation
@@ -23642,8 +23859,6 @@ function Publish-ExportGeneration {
 			if ((Get-Item -LiteralPath $check).Length -ne $file.Length -or (Get-FileSha256Hex -Path $check) -cne $file.Sha256) { throw 'Export upload verification failed.' }
 			Remove-Item -LiteralPath $check -Force
 		}
-		$manifest = [pscustomobject]@{ Version = 1; Generation = $generation; Files = $files.ToArray() }
-		Assert-ExportGenerationManifest -Manifest $manifest
 		$manifestPath = Join-Path $scratch 'manifest.json'
 		$manifest | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $manifestPath -Encoding utf8
 		$conditions = if ($null -eq $Snapshot.Manifest) { @{ 'If-None-Match' = '*' } } else { @{ 'If-Match' = $Snapshot.ETag } }
@@ -23773,11 +23988,12 @@ function Export-ToBlobStorage {
 
 	# The export store has its own transaction, independent of HTML publication.
 	# Preserve the old call shape for dashboard-only publication tests/tools.
+	$coverage = if ($PublicationSourceHealth) { $PublicationSourceHealth['vulnerabilitySnapshotDate'] }
 	if (@(Get-ExportTransferArtifactNames -BasePath $ExportsPath).Count -gt 0) {
 		if ($null -eq $ExportSnapshot) {
 			throw 'Export publication requires the snapshot captured before reading export inputs.'
 		}
-		$Script:CommittedExportGeneration = Publish-ExportGeneration -AccountName $AccountName -StorageToken $StorageToken -ExportsPath $ExportsPath -Snapshot $ExportSnapshot -UseGzip $UseGzip
+		$Script:CommittedExportGeneration = Publish-ExportGeneration -AccountName $AccountName -StorageToken $StorageToken -ExportsPath $ExportsPath -Snapshot $ExportSnapshot -UseGzip $UseGzip -VulnerabilitySnapshotDate $coverage
 	}
 
 	# Upload dashboard output bundle
@@ -23880,6 +24096,7 @@ function Export-ToBlobStorage {
 			if ($PublicationRunId) {
 				$export = Get-ExportPublicationSnapshot -AccountName $AccountName -StorageToken $StorageToken
 				if (-not $Script:CommittedExportGeneration -or $null -eq $export.Manifest -or $export.Manifest.Generation -cne $Script:CommittedExportGeneration -or
+					$export.Manifest.PSObject.Properties['VulnerabilitySnapshotDate']?.Value -cne $coverage -or
 					-not (Register-DashboardPublicationAttempt -Lock $publicationLock -ExistingNames $existingNames -WorkPath $backupRoot -RunId $PublicationRunId -StartedOnUtc $PublicationStartedOnUtc)) {
 					$Script:DashboardPublicationOutcome = 'DashboardPublicationSuperseded'
 					throw 'Dashboard publication was superseded by a newer export generation or pipeline invocation.'
@@ -24147,10 +24364,9 @@ try {
 	$downloadableBlobs = @($existingBlobs | Where-Object { Test-IsExportTransferArtifactName -Name $_ })
 	$legacyMachineBlobs = @($existingBlobs | Where-Object { $_ -match '^Machines_\d{4}-\d{2}-\d{2}\.json(\.gz)?$' })
 	$legacyAdvancedHuntingBlobs = @($existingBlobs | Where-Object { $_ -match '^AdvancedHunting_\d+_\d{4}-\d{2}-\d{2}\.json(\.gz)?$' })
-	$legacyVulnerabilityBlobs = @($existingBlobs | Where-Object { $_ -match '^VulnExport_\d+_\d{4}-\d{2}-\d{2}\.json(\.gz)?$' })
+	$legacyVulnerabilityBlobs = @($existingBlobs | Where-Object { Test-IsLegacyVulnSnapshotFileName -Name $_ })
 	$hasMachineCurrentBlob = $downloadableBlobs -contains $Script:MachineCurrentFileName
 	$hasAdvancedHuntingCurrentBlob = $downloadableBlobs -contains $Script:AdvancedHuntingCurrentFileName
-	$hasCanonicalVulnStore = ($downloadableBlobs -contains $Script:VulnCurrentFileName) -or (@($downloadableBlobs | Where-Object { Test-IsVulnHistoryFileName -Name $_ }).Count -gt 0)
 	Write-Output "  Found $($existingBlobs.Count) existing blob(s)"
 
 	foreach ($blobName in $existingBlobs) {
@@ -24164,9 +24380,6 @@ try {
 			$shouldDownload = $false
 		}
 		elseif (($blobName -in $legacyAdvancedHuntingBlobs) -and ($IncludeAdvancedHunting -or $hasAdvancedHuntingCurrentBlob)) {
-			$shouldDownload = $false
-		}
-		elseif (($blobName -in $legacyVulnerabilityBlobs) -and $hasCanonicalVulnStore -and -not $UseExistingExportsOnly) {
 			$shouldDownload = $false
 		}
 		elseif ((Test-IsMachineHistorySegmentFileName -Name $blobName) -and $hasMachineCurrentBlob) {
@@ -24187,6 +24400,10 @@ try {
 		if ($null -eq $exportSnapshot.Manifest) {
 			Get-BlobContent -AccountName $StorageAccountName -Container $Script:BlobContainers.Exports -BlobName $blobName -DestinationPath $localFile -StorageToken $storageToken
 		}
+
+		# Fresh collection reads raw parts in their original compression.
+		# Expanding a restored gzip here can overwrite a plain snapshot.
+		if (-not $UseExistingExportsOnly -and $blobName -in $legacyVulnerabilityBlobs) { continue }
 
 		# Decompress .gz files
 		if (($blobName -like '.dashboard-cache/*') -or (Test-IsNativeCompressedStoreFileName -Name $blobName)) {
@@ -24225,6 +24442,9 @@ try {
 	Write-Output "`n--- Stage C: Export fresh MDE data ---"
 
 	$vulnerabilitySnapshotDate = $null
+	if ($null -ne $exportSnapshot.Manifest) {
+		$vulnerabilitySnapshotDate = $exportSnapshot.Manifest.PSObject.Properties['VulnerabilitySnapshotDate']?.Value
+	}
 	$advancedHuntingRefresh = if ($IncludeAdvancedHunting) { 'unavailable' } else { 'disabled' }
 	if ($UseExistingExportsOnly) {
 		Write-Output 'Skipping fresh MDE export and reusing downloaded exports.'
@@ -24243,6 +24463,9 @@ try {
 			Write-MemoryUsage -Label "Post-VulnStorePublish"
 		}
 
+		if ($vulnerabilitySnapshotDate -and (Get-VulnStoreLatestSnapshotDate -BasePath $tempExports) -gt $vulnerabilitySnapshotDate) {
+			throw 'Saved vulnerability store conflicts with committed snapshot coverage.'
+		}
 		$machineCurrentPath = Get-MachineCurrentPath -BasePath $tempExports
 		if (-not (Test-Path -LiteralPath $machineCurrentPath -PathType Leaf)) {
 			throw "UseExistingExportsOnly was specified, but '$($Script:MachineCurrentFileName)' was not found in '$tempExports'."
@@ -24261,14 +24484,35 @@ try {
 	else {
 		# Bulk vulnerability export
 		Write-Output 'Requesting bulk vulnerability export...'
-		$bulkExport = Invoke-MdeBulkVulnerabilitySnapshotDownload -Headers $mdeHeaders -OutputPath $tempExports -ExportUrl $Script:MdeBulkExportUrl
+		# The store deliberately leaves unconsumed same-day inputs intact.
+		# Keep downloads outside the directory published as the next generation.
+		$bulkPath = Join-Path $tempRoot 'bulk'
+		[void][IO.Directory]::CreateDirectory($bulkPath)
+		$bulkExport = Invoke-MdeBulkVulnerabilitySnapshotDownload -Headers $mdeHeaders -OutputPath $bulkPath -ExportUrl $Script:MdeBulkExportUrl
 		Write-Output "  Downloading $($bulkExport.ExportFileCount) export file(s)..."
+		$freshDates = @{}
 		foreach ($downloadedFile in $bulkExport.DownloadedFiles) {
-			Write-Output "  Downloading $(Split-Path -Leaf $downloadedFile)..."
+			$fileName = [IO.Path]::GetFileName($downloadedFile)
+			if (-not (Test-IsLegacyVulnSnapshotFileName -Name $fileName)) {
+				throw 'Unrecognized bulk vulnerability snapshot filename. Cannot safely select the complete export.'
+			}
+			$freshDates[(Get-VulnSnapshotDateFromName -Name $fileName)] = $true
+			Write-Output "  Downloading $fileName..."
 		}
 
 		Write-Output "Updating vulnerability current/history store..."
-		$vulnStore = Publish-VulnStoreFromBulkSnapshot -BasePath $tempExports -RemoveSnapshotFiles
+		# A complete new export supersedes the entire restored set for its
+		# date, even when bucket or part counts changed. Let the locked store
+		# distinguish covered dates from outstanding restored observations.
+		$restoredParts = @(Get-VulnLegacySnapshotFile -BasePath $tempExports)
+		$snapshotInputs = @($bulkExport.DownloadedFiles) + @(foreach ($part in $restoredParts) {
+			if (-not $freshDates.ContainsKey((Get-VulnSnapshotDateFromName -Name $part.Name))) { $part.FullName }
+		})
+		$vulnStore = Publish-VulnStoreFromBulkSnapshot -BasePath $tempExports -SnapshotFilePaths $snapshotInputs -FreshAzureSnapshotDates @($freshDates.Keys) -PreviousAzureSnapshotDate $vulnerabilitySnapshotDate
+		# Only remove private job copies after successful canonicalization.
+		# The verified previous generation and legacy root blobs stay intact.
+		foreach ($part in $restoredParts) { Remove-Item -LiteralPath $part.FullName -Force -ErrorAction Stop }
+		Remove-Item -LiteralPath $bulkPath -Recurse -Force -ErrorAction Stop
 		$vulnerabilitySnapshotDate = $vulnStore.LatestSnapshotDate
 		Write-Output "  Saved vulnerability current/history store with $($vulnStore.CurrentRows) current row(s) across $($vulnStore.HistoryYears) history period file(s)"
 		$bulkExport = $null
@@ -24294,8 +24538,22 @@ try {
 			Write-Output 'Exporting Advanced Hunting data...'
 			$huntingTokenContext = New-AzResourceTokenContext -ResourceUrl 'https://graph.microsoft.com'
 			$huntingHeaders = Get-MdeHeaderCollection -TokenContext $huntingTokenContext
-			$advancedHuntingExport = Invoke-MdeAdvancedHuntingStoreRefresh -Headers $huntingHeaders -OutputPath $tempExports -QueryUrl $Script:AdvancedHuntingUrl
-			if (-not $advancedHuntingExport.Success) {
+			$advancedHuntingExport = Invoke-MdeAdvancedHuntingStoreRefresh -Headers $huntingHeaders -OutputPath $tempExports -QueryUrl $Script:AdvancedHuntingUrl -AllowGraphAuthorizationFailure
+			if ($advancedHuntingExport.PSObject.Properties['GraphAuthorizationStatus']) {
+				$code = $advancedHuntingExport.GraphAuthorizationStatus
+				$Script:PipelineHuntingHealth.advancedHuntingHttpStatus = $code
+				$guidance = if ($code -eq 401) {
+					'Check the managed identity and token audience for Microsoft Graph. Verify its ThreatHunting.Read.All application role.'
+				}
+				else {
+					'Ask a Privileged Role Administrator to verify or grant the Microsoft Graph ThreatHunting.Read.All application role to this publisher''s managed identity.'
+				}
+				Write-Warning "Advanced Hunting degraded (Microsoft Graph HTTP $code). $guidance Continuing with fresh MDE data."
+				$legacyRoots = if ($null -eq $exportSnapshot.Manifest) { $existingBlobs }
+				$retained = Restore-PipelineHuntingCache -AccountName $StorageAccountName -StorageToken $storageToken -ExportsPath $tempExports -BlobNames $legacyRoots
+				$advancedHuntingRefresh = if ($retained) { 'degraded-retained' } else { 'degraded-unavailable' }
+			}
+			elseif (-not $advancedHuntingExport.Success) {
 				if (Test-Path -LiteralPath (Get-AdvancedHuntingCurrentPath -BasePath $tempExports) -PathType Leaf) {
 					$advancedHuntingRefresh = 'retained'
 				}
@@ -24319,6 +24577,7 @@ try {
 		}
 	}
 
+	$Script:PipelineHuntingHealth.advancedHuntingRefresh = $advancedHuntingRefresh
 	Write-MemoryUsage -Label "Post-MdeExport"
 	$advancedHuntingExport = $null
 	$mdeHeaders = $null
@@ -24746,8 +25005,7 @@ try {
 		generatedOnUtc = $generatedOnUtc
 		vulnerabilitySnapshotDate = $vulnerabilitySnapshotDate
 		collection = if ($UseExistingExportsOnly) { 'saved-exports' } else { 'fresh-mde' }
-		advancedHuntingRefresh = $advancedHuntingRefresh
-	}
+	} + $Script:PipelineHuntingHealth
 	$dataQualityMetaScript = '<script id="dataQualityMeta" type="application/json">' + ($dataQualityMeta | ConvertTo-Json -Compress) + '</script>'
 	Write-MemoryUsage -Label "Post-Compress"
 	Invoke-PhaseTransitionGarbageCollection -MemoryLabel 'Pre-Assembly'
@@ -24890,6 +25148,8 @@ try {
 		$publishedArtifactSha256[$publishedName] = Get-FileSha256Hex -Path $publishedFile.FullName
 	}
 	$finalStatusUploaded = Write-PipelineExecutionStatus -AccountName $StorageAccountName -StorageToken $storageToken -Status 'succeeded' -AdditionalProperties @{
+			vulnerabilitySnapshotDate = $vulnerabilitySnapshotDate
+			collection = $dataQualityMeta.collection
 			vulnerabilities = [int]$vulnCount
 			devices = [int]$deviceCount
 			cves = [int]$cveCount

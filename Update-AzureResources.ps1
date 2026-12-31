@@ -5,6 +5,8 @@
 .PARAMETER UpgradePowerShellRuntime
     Include eligible Automation (PowerShell 5.1 or 7.4) and Flex (PowerShell 7.4) runtime upgrades in the update plan.
     Enabled by default. Set -UpgradePowerShellRuntime:$false to disallow runtime changes.
+.PARAMETER SkipFunctionMonitoring
+    Leave Flex monitoring unchanged. By default, connect unmonitored apps to workspace-based Application Insights.
 .PARAMETER SkipDataBackup
     Skip the local copy of exports and dashboards if a verified recovery copy already exists.
     Compute and template backups still run.
@@ -18,6 +20,7 @@ param(
     [string[]]$PublisherName,
     [switch]$UpgradePowerShellRuntime,
     [switch]$SkipDataBackup,
+    [switch]$SkipFunctionMonitoring,
     [string]$BackupDirectory = (Join-Path $PWD 'defender-reporting-backups')
 )
 
@@ -26,6 +29,7 @@ $ErrorActionPreference = 'Stop'
 $includeRuntimeUpgrades = -not $PSBoundParameters.ContainsKey('UpgradePowerShellRuntime') -or $UpgradePowerShellRuntime.IsPresent
 
 . (Join-Path $PSScriptRoot 'azure/PublisherOperations.ps1')
+. (Join-Path $PSScriptRoot 'azure/FunctionMonitoring.ps1')
 
 if (Get-Command Get-AzContext -ErrorAction SilentlyContinue) {
     $context = Get-AzContext
@@ -49,7 +53,7 @@ else {
 }
 $publishers = @(foreach ($resource in $resources) {
     if ($resource['id'] -notlike "$scope/providers/*") { throw 'Azure returned a resource outside the requested group.' }
-    Get-ReportingPublisher -Resource $resource -AllowLegacyFlexPackageDiscovery:$includeRuntimeUpgrades -DiscoverGraphIdentity
+    Get-ReportingPublisher -Resource $resource -AllowLegacyFlexPackageDiscovery:$includeRuntimeUpgrades -DiscoverGraphIdentity -DiscoverMonitoring
 })
 $reportingApps = @($publishers | Where-Object Package)
 foreach ($app in $reportingApps) {
@@ -122,16 +126,27 @@ if ($usesFunction -and -not (Test-Path -LiteralPath $functionBuilder -PathType L
 
 Write-Host "Subscription $SubscriptionId, resource group $ResourceGroupName"
 Write-Host "Release $localVersion"
-Write-Host "Replace dashboard templates in $($stores -join ', '). Existing schedules, identities and app settings stay in place."
+Write-Host "Replace dashboard templates in $($stores -join ', '). Existing schedules, identities and setting values stay in place."
 if ($usesFunction) { Write-Host 'Function deployment can restart the selected app.' }
 if ($includeRuntimeUpgrades -and ($selected | Where-Object { $_.Kind -eq 'Automation' -and $_.RuntimeUpgradeAvailable })) {
     Write-Host "Prepare PowerShell 7.6 and Az.Accounts $reportingAutomationAzAccountsVersion. Keep each former runtime available for rollback."
 }
-$tenantId = if ($updateAzContext) { $updateAzContext.Tenant.Id }
-else {
-    Invoke-UpdateAzureCli -Arguments @('account','show','--query','tenantId','--output','tsv') -Operation 'Read deployment tenant' -Raw
+try {
+    $tenantId = if ($updateAzContext) { $updateAzContext.Tenant.Id }
+    else {
+        Invoke-UpdateAzureCli -Arguments @('account','show','--query','tenantId','--output','tsv') -Operation 'Read deployment tenant' -Raw
+    }
 }
+catch { $tenantId = $null }
 Write-UpdateGraphPermissionGuidance -Publisher $selected -TenantId $tenantId
+
+$monitoringPlans = @{}
+$monitoringChanges = [Collections.Generic.List[object]]::new()
+foreach ($app in ($selected | Where-Object Kind -EQ Function)) {
+    $monitorToken = if (-not $SkipFunctionMonitoring -and -not $app.MonitoringConfigured) { Get-UpdateMonitoringToken }
+    $plan = Get-FlexMonitoringPlan -SiteId $app.Id -Location $app.FunctionLocation -Token $monitorToken -Configured $app.MonitoringConfigured -Skip:$SkipFunctionMonitoring
+    if ($plan) { $monitoringPlans[$app.Id] = $plan }
+}
 
 Write-Host "Create rollback files under $BackupDirectory before deploying."
 if ($SkipDataBackup) {
@@ -146,6 +161,7 @@ $updateAction = "Back up and update Defender Reporting to $localVersion"
 if ($includeRuntimeUpgrades -and ($selected | Where-Object RuntimeUpgradeAvailable)) {
     $updateAction += ', including the planned PowerShell 7.6 upgrades'
 }
+if ($monitoringPlans.Count) { $updateAction += ', including the planned monitoring changes' }
 if (-not $PSCmdlet.ShouldProcess("$ResourceGroupName ($($selected.Name -join ', '))", $updateAction)) { return }
 
 $backupRoot = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($BackupDirectory)
@@ -200,6 +216,7 @@ foreach ($publisher in $selected) {
     }
     $backupEntry = [ordered]@{ id = $publisher.Id; path = $path; sha256 = (Get-FileHash -LiteralPath $path).Hash; runtime = $publisher.Runtime }
     if ($publisher.Kind -eq 'Automation') { $backupEntry['runtimeEnvironment'] = $publisher.RuntimeEnvironment }
+    if ($monitoringPlans[$publisher.Id]) { $backupEntry['monitoringPlan'] = $monitoringPlans[$publisher.Id] }
     $previous.Add($backupEntry)
 }
 
@@ -341,6 +358,10 @@ try {
                 }
                 if ($updatedConfig['runtime']['version'] -cne '7.6') { throw "Flex runtime could not be verified for $($publisher.Name)." }
             }
+            if ($monitoringPlans[$publisher.Id]) {
+                $monitorToken = Get-UpdateMonitoringToken
+                Enable-FlexMonitoring -Plan $monitoringPlans[$publisher.Id] -Token $monitorToken -Changes $monitoringChanges
+            }
             if ($updateAzContext) {
                 Publish-UpdateFlexPackage -Publisher $publisher -Path $candidate.Path
             }
@@ -367,6 +388,11 @@ try {
             }
             if (-not $verified) { throw "The reporting timer did not register with its intended schedule in $($publisher.Name). $registrationError" }
             $settings = (Get-UpdateArmResource "$($publisher.Id)/config/appsettings/list?${webApi}" "Verify timer settings in $($publisher.Name)" -Post)['properties']
+            foreach ($change in $monitoringChanges) {
+                if ($change.SiteId -eq $publisher.Id -and $settings[$change.Key] -cne $change.Value) {
+                    throw "Monitoring setting did not verify after deployment for $($publisher.Name)."
+                }
+            }
             if (($settings['AzureWebJobs.ExportAndGenerate.Disabled'] -in 'true', '1') -ne $publisher.TimerConfiguredDisabled) {
                 throw "The configured timer disabled flag changed in $($publisher.Name)."
             }
@@ -392,6 +418,7 @@ try {
     }
 }
 catch {
+    if ($monitoringChanges.Count) { Undo-FlexMonitoring -Changes $monitoringChanges -Token $monitorToken }
     throw "Update stopped. Completed operations: $($updates -join ', '). Verify the last attempted operation before retrying. Rollback files: $backup. $($_.Exception.Message)"
 }
 finally {

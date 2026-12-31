@@ -7,6 +7,7 @@ Set-StrictMode -Version Latest
 $updater = Join-Path $PSScriptRoot '../Update-AzureResources.ps1'
 $fixtureSubscription = '19fc8f94-ab46-4529-aac2-27f01539e1bc'
 $base = "/subscriptions/$fixtureSubscription/resourceGroups/reporting/providers"
+$monitorProviders = $base
 $fixtureAutomation = "$base/Microsoft.Automation/automationAccounts/report-auto"
 $fixtureSite = "$base/Microsoft.Web/sites/report-app"
 $fixtureSecondSite = "$base/Microsoft.Web/sites/report-app-second"
@@ -22,6 +23,13 @@ $fixtureLinkid = '47c9b380-3e66-4ef8-8134-3eef8045c253'
 $backup = Join-Path ([IO.Path]::GetTempPath()) ('update-mock-' + [guid]::NewGuid().ToString('N'))
 $mock = @{
     IncludeLegacy = $false
+    GraphReads = 0
+    DenyGraph = $false
+    MonitorReads = 0
+    MonitorWrites = 0
+    LoseSettingReply = $false
+    Connection = 'InstrumentationKey=synthetic'
+    SiteSettings = @{ STORAGE_ACCOUNT_NAME = 'reportstore'; REPORT_TIMER = '0 45 12 * * *'; CUSTOM = '2026-02-20T00:00:00Z' }
     PrivateSetting = 'test-secret-must-not-be-printed'
     MutationCount = 0
     DenyBackup = $false
@@ -210,13 +218,13 @@ function az {
                 runtime = @{ name = 'powershell'; version = $mock.FlexRuntimeVersion }
                 deployment = @{ storage = @{ value = 'https://reportstore.blob.core.windows.net/app-package' } }
             } } } }
-            $fixtureSecondSite { @{ kind = 'functionapp,linux'; properties = @{ state = 'Running'; defaultHostName = 'report-app-second.azurewebsites.net'; serverFarmId = $fixturePlan; functionAppConfig = @{
+            $fixtureSecondSite { @{ location = 'centralus'; kind = 'functionapp,linux'; properties = @{ state = 'Running'; defaultHostName = 'report-app-second.azurewebsites.net'; serverFarmId = $fixturePlan; functionAppConfig = @{
                 runtime = @{ name = 'powershell'; version = '7.6' }
                 deployment = @{ storage = @{ value = if ($mock.DuplicateDeploymentContainer) { 'https://reportstore.blob.core.windows.net/app-package' } else { 'https://reportstore.blob.core.windows.net/second-app-package' } } }
             } } } }
             $fixtureLegacy { @{ kind = 'functionapp'; properties = @{ state = 'Running'; serverFarmId = $fixtureLegacyPlan } } }
-            "$fixtureSite/config/appsettings/list" { @{ properties = @{ STORAGE_ACCOUNT_NAME = 'reportstore'; DASHBOARD_DELIVERY_MODE = 'Dual'; AZURE_CLIENT_ID = $fixtureUserClient; 'AzureWebJobs.ExportAndGenerate.Disabled' = 'true'; ClientSecret = $mock.PrivateSetting } } }
-            "$fixtureSecondSite/config/appsettings/list" { @{ properties = @{ STORAGE_ACCOUNT_NAME = 'reportstore'; REPORT_TIMER = $mock.ResolvedSecondSchedule } } }
+            "$fixtureSite/config/appsettings/list" { @{ properties = @{ STORAGE_ACCOUNT_NAME = 'reportstore'; DASHBOARD_DELIVERY_MODE = 'Dual'; AZURE_CLIENT_ID = $fixtureUserClient; 'AzureWebJobs.ExportAndGenerate.Disabled' = 'true'; APPINSIGHTS_INSTRUMENTATIONKEY = $mock.PrivateSetting; ClientSecret = $mock.PrivateSetting } } }
+            "$fixtureSecondSite/config/appsettings/list" { @{ properties = $mock.SiteSettings } }
             "$fixtureLegacy/config/appsettings/list" { @{ properties = @{ STORAGE_ACCOUNT_NAME = 'legacyreportstore' } } }
             $fixturePlan { @{ sku = @{ name = 'FC1' } } }
             $fixtureLegacyPlan { @{ sku = @{ name = 'Y1'; tier = 'Dynamic' } } }
@@ -233,6 +241,30 @@ function az {
 function Invoke-MockWebRequest {
     param($Uri, $Headers, $MaximumRedirection, $Method, $Authentication, $Token, $ConnectionTimeoutSeconds,
         $OperationTimeoutSeconds, [switch]$SkipHttpErrorCheck, $Body, $ContentType)
+    if ($Uri -like "https://management.azure.com$monitorProviders/Microsoft.*/*/report-app-second-*") {
+        if ($Method -ne 'GET' -or $Authentication -ne 'Bearer') { throw 'Unexpected monitoring change.' }
+        $mock.MonitorReads++
+        $id = ([uri]$Uri).AbsolutePath
+        $properties = @{ provisioningState = 'Succeeded' }
+        if ($id.EndsWith('-ai')) {
+            $properties.WorkspaceResourceId = "$monitorProviders/Microsoft.OperationalInsights/workspaces/report-app-second-la"
+            $properties.ConnectionString = $mock.Connection
+        }
+        return @{ StatusCode = 200; Content = @{ id = $id; properties = $properties } | ConvertTo-Json }
+    }
+    if ($Uri -like "https://management.azure.com$fixtureSecondSite/config/appsettings*") {
+        if ($Method -eq 'POST') {
+            return @{ StatusCode = 200; Content = @{ properties = $mock.SiteSettings } | ConvertTo-Json }
+        }
+        if ($Method -ne 'PUT' -or -not $mock.MaintenanceOwner -or -not $mock.TemplatesDownloaded) { throw 'Unsafe settings write.' }
+        $mock.MonitorWrites++
+        $mock.SiteSettings = ($Body | ConvertFrom-Json -AsHashtable -DateKind String).properties
+        if ($mock.LoseSettingReply) {
+            $mock.LoseSettingReply = $false
+            throw $mock.Connection
+        }
+        return @{ StatusCode = 200 }
+    }
     if ($Uri -eq 'https://reportstore.blob.core.windows.net/dashboards/_publication/legacy-flex-migration.lock') {
         if ($Authentication -ne 'Bearer' -or -not $Token -or $MaximumRedirection -ne 0 -or
             $ConnectionTimeoutSeconds -ne 10 -or $OperationTimeoutSeconds -ne 10 -or -not $SkipHttpErrorCheck) {
@@ -274,6 +306,28 @@ function Invoke-MockWebRequest {
 
 function Invoke-MockRestMethod {
     param($Uri, $Method, $Headers, $ContentType, $Body, $InFile)
+    if ($Uri -like 'https://graph.microsoft.com/v1.0/*') {
+        if ($Method -ne 'GET') { $mock.MutationCount++; throw 'Unexpected Graph write.' }
+        $mock.GraphReads++
+        if ($mock.DenyGraph) { throw $mock.PrivateSetting }
+        $graphId = '11111111-1111-1111-1111-111111111111'
+        $roleId = '22222222-2222-2222-2222-222222222222'
+        if ($Uri -like '*servicePrincipals(appId=*') {
+            return [pscustomobject]@{ id = $graphId; appRoles = @([pscustomobject]@{
+                id = $roleId; value = 'ThreatHunting.Read.All'; isEnabled = $true; allowedMemberTypes = @('Application')
+            }) }
+        }
+        if ($Uri -like "*/$fixtureAutomationPrincipal/appRoleAssignments") {
+            return [pscustomobject]@{ value = @(); '@odata.nextLink' = 'https://graph.microsoft.com/v1.0/next' }
+        }
+        if ($Uri -like '*/next') {
+            return [pscustomobject]@{ value = @(@{ principalId = $fixtureAutomationPrincipal; resourceId = $graphId; appRoleId = $roleId }) }
+        }
+        if ($Uri -like "*/$fixtureUserPrincipal/appRoleAssignments") {
+            return [pscustomobject]@{ value = @(@{ principalId = $fixtureUserPrincipal; resourceId = $fixtureUserPrincipal; appRoleId = $roleId }) }
+        }
+        throw 'Unexpected directory request.'
+    }
     if ($mock.DownloadedPackages.Count -ne 2 -or -not $mock.TemplatesDownloaded) { throw 'Runbook write preceded backups.' }
     if (-not $Headers.Authorization) { throw 'Unauthenticated mock write.' }
     $runtime = "https://management.azure.com$fixtureAutomation/runtimeEnvironments/$($mock.TargetRuntime)"
@@ -327,6 +381,18 @@ try {
     foreach ($expected in 'report-auto', 'report-app', 'daily (enabled)', 'Timer disabled', $mock.FirstSchedule, $mock.SecondSchedule, 'reportstore', $fixtureTenant, $fixtureAutomationPrincipal, $fixtureUserPrincipal, 'Invoke-MgGraphRequest -Method POST') {
         if (-not $fixturePlanText.Contains($expected)) { throw "Plan is missing $expected. $fixturePlanText" }
     }
+    foreach ($expected in 'report-auto Graph ThreatHunting.Read.All: Verified', 'report-app Graph ThreatHunting.Read.All: Missing',
+        'report-app-second Graph ThreatHunting.Read.All: Unverifiable', 'Reuse Log Analytics', 'Reuse Application Insights', 'Preserve existing settings') {
+        if (-not $fixturePlanText.Contains($expected)) { throw "Plan missing $expected." }
+    }
+    if ($mock.GraphReads -ne 4 -or $mock.MonitorReads -ne 2 -or $mock.MonitorWrites -or $fixturePlanText.Contains($mock.Connection)) { throw 'Unsafe preview.' }
+    $mock.DenyGraph = $true
+    $skipped = (& $updater -SubscriptionId $fixtureSubscription -ResourceGroupName reporting -SkipFunctionMonitoring -BackupDirectory $backup -WhatIf *>&1) -join "`n"
+    if ($mock.MonitorReads -ne 2 -or $mock.MonitorWrites -or $skipped.Contains($mock.PrivateSetting) -or
+        [regex]::Matches($skipped, 'Entra directory reader with Microsoft Graph Application\.Read\.All').Count -ne 1 -or
+        -not $skipped.Contains('report-auto Graph ThreatHunting.Read.All: Unverifiable') -or
+        -not $skipped.Contains('report-app Graph ThreatHunting.Read.All: Unverifiable')) { throw 'Graph denial or monitoring opt-out failed.' }
+    $mock.DenyGraph = $false
     if ($fixturePlanText.Contains($fixtureFunctionPrincipal) -or $fixturePlanText.Contains($mock.PrivateSetting) -or $fixturePlanText.Contains($mock.ResolvedSecondSchedule) -or (Test-Path -LiteralPath $backup)) { throw 'WhatIf wrote files or logged secret settings.' }
 
     & {
@@ -377,9 +443,14 @@ try {
         function Get-AzContext { $azContext }
         function Select-MockAzContext { throw 'Updater should reuse the already selected subscription.' }
         Set-Alias Set-AzContext Select-MockAzContext -Scope Local
+        $tokenProbe = @{ DenyArm = $false; Attempts = 0 }
         function Get-AzAccessToken {
             param($ResourceUrl, $DefaultProfile, [switch]$AsSecureString)
-            if (-not $AsSecureString -or $DefaultProfile -ne $azContext -or $ResourceUrl -notin 'https://storage.azure.com/', 'https://appservice.azure.com') {
+            if ($ResourceUrl -eq 'https://management.azure.com/' -and $tokenProbe.DenyArm) {
+                $tokenProbe.Attempts++
+                throw $mock.PrivateSetting
+            }
+            if (-not $AsSecureString -or $DefaultProfile -ne $azContext -or $ResourceUrl -notin 'https://storage.azure.com/', 'https://appservice.azure.com','https://graph.microsoft.com/','https://management.azure.com/') {
                 throw 'Incorrect Az token context.'
             }
             @{ Token = [Net.NetworkCredential]::new('', 'mock-token').SecurePassword }
@@ -411,6 +482,21 @@ try {
             throw 'Azure PowerShell WhatIf did not discover identities without writing files.'
         }
 
+        # Simulate an Az session that supports ARM discovery and Graph reads,
+        # but cannot issue a separate ARM bearer token for monitoring.
+        $tokenProbe.DenyArm = $true
+        $before = $mock.MonitorReads
+        $failure = try { & $updater -SubscriptionId $fixtureSubscription -ResourceGroupName reporting -BackupDirectory $backup -WhatIf 6>$null 3>$null; '' }
+        catch { $_.Exception.Message }
+        if ($failure -notlike '*ARM token for Flex monitoring*Sign in*-SkipFunctionMonitoring*' -or $failure.Contains($mock.PrivateSetting)) {
+            throw 'Missing or unsafe monitoring token guidance.'
+        }
+        $optOut = (& $updater -SubscriptionId $fixtureSubscription -ResourceGroupName reporting -BackupDirectory $backup -WhatIf -SkipFunctionMonitoring *>&1) -join "`n"
+        if ($tokenProbe.Attempts -ne 1 -or $mock.MonitorReads -ne $before -or $mock.MonitorWrites -or
+            -not $optOut.Contains('report-auto Graph ThreatHunting.Read.All: Verified') -or (Test-Path -LiteralPath $backup)) {
+            throw 'ARM token failure changed Graph discovery or bypassed monitoring opt-out.'
+        }
+        $tokenProbe.DenyArm = $false
         . (Join-Path $PSScriptRoot '../azure/PublisherOperations.ps1')
         $updateAzContext = $azContext
         if (-not $updateAzContext.Account) { throw 'Native transport fixture lacks an Azure account.' }
@@ -566,6 +652,7 @@ try {
     $secondJson = '{"bindings":[{"name":"OldTimer","type":"timerTrigger","direction":"in","schedule":"%REPORT_TIMER%"}]}'
     $mock.OldZips['app-package'] = Save-MockActiveZip $firstJson first.zip
     $mock.OldZips['second-app-package'] = Save-MockActiveZip $secondJson second.zip
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot '../azure/function-app/host.json') -Destination (Join-Path $fixture 'azure/function-app')
     Set-Content (Join-Path $fixture 'azure/function-app/ExportAndGenerate/run.ps1') '# New synthetic code'
     Set-Content (Join-Path $fixture 'azure/function-app/ExportAndGenerate/function.json') '{"bindings":[{"name":"Timer","type":"timerTrigger","direction":"in","schedule":"0 0 2 * * *","useMonitor":true}],"releaseProperty":"keep"}'
     Set-Content (Join-Path $fixture 'azure/Invoke-DashboardPipeline.ps1') '# Synthetic runbook'
@@ -580,6 +667,7 @@ if ($PSCmdlet.ShouldProcess($StorageAccountName, 'Mock upload')) {
 }
 '@
     Copy-Item -LiteralPath $updater -Destination $fixture
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot '../azure/FunctionMonitoring.ps1') -Destination (Join-Path $fixture 'azure')
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot '../azure/PublisherOperations.ps1') -Destination (Join-Path $fixture 'azure')
     $errorText = try {
         & (Join-Path $fixture 'Update-AzureResources.ps1') -SubscriptionId $fixtureSubscription -ResourceGroupName reporting -BackupDirectory (Join-Path $backup 'rollback') -Confirm:$false 6>$null
@@ -631,6 +719,15 @@ if ($PSCmdlet.ShouldProcess($StorageAccountName, 'Mock upload')) {
         }
     }
     $mock.OldZips['app-package'] = $goodPackage
+    $mock.LoseSettingReply = $true
+    $failure = try { & (Join-Path $fixture 'Update-AzureResources.ps1') @scopeArguments 6>$null; '' } catch { $_.Exception.Message }
+    if ($failure -notlike '*Flex ARM PUT failed*' -or $failure.Contains($mock.Connection) -or $mock.MonitorWrites -ne 2 -or
+        $mock.SiteSettings.Contains('APPLICATIONINSIGHTS_CONNECTION_STRING') -or $mock.SiteSettings.REPORT_TIMER -cne $mock.ResolvedSecondSchedule -or
+        $mock.MaintenanceOwner) { throw 'Updater did not safely recover from a lost setting response.' }
+    $mock.RunbookPublished = $false
+    $mock.RunbookUploaded = $false
+    $mock.MutationCount = 0
+    $mock.MonitorWrites = 0
     $mock.RuntimeVersion = '7.4'
     $mock.FlexRuntimeVersion = '7.4'
     $mock.DuplicateDeploymentContainer = $true
@@ -674,6 +771,12 @@ if ($PSCmdlet.ShouldProcess($StorageAccountName, 'Mock upload')) {
         -not (Test-Path -LiteralPath (Join-Path $result.BackupPath 'backup.json') -PathType Leaf)) {
         throw 'Confirmed dual update did not produce the expected receipt.'
     }
+    $backupText = Get-Content (Join-Path $result.BackupPath 'backup.json') -Raw
+    if ($mock.MonitorWrites -ne 1 -or $mock.SiteSettings.APPLICATIONINSIGHTS_CONNECTION_STRING -cne $mock.Connection -or
+        $mock.SiteSettings.REPORT_TIMER -cne $mock.ResolvedSecondSchedule -or $mock.SiteSettings.CUSTOM -cne '2026-02-20T00:00:00Z' -or
+        $backupText.Contains($mock.PrivateSetting) -or $backupText.Contains($mock.Connection) -or -not $backupText.Contains('monitoringPlan')) {
+        throw 'Settings merge or redacted rollback manifest failed.'
+    }
     $runbookBackup = Get-Content (Join-Path $result.BackupPath 'backup.json') -Raw | ConvertFrom-Json -AsHashtable | Where-Object { $_['id'] -eq $fixtureAutomation }
     $functionBackup = Get-Content (Join-Path $result.BackupPath 'backup.json') -Raw | ConvertFrom-Json -AsHashtable | Where-Object { $_['id'] -eq $fixtureSite }
     if ($runbookBackup.runtimeEnvironment -cne 'PowerShell-5.1' -or $runbookBackup.runtime -cne '5.1' -or $functionBackup.runtime -cne '7.4') { throw 'Rollback did not retain the original runtimes.' }
@@ -692,6 +795,17 @@ if ($PSCmdlet.ShouldProcess($StorageAccountName, 'Mock upload')) {
     foreach ($container in 'app-package','second-app-package') {
         $zip = [IO.Compression.ZipFile]::OpenRead($mock.DeployedZips[$container])
         try {
+            # Inspect the actual deployment ZIP after the updater customized its timer.
+            $hostEntries = @($zip.Entries | Where-Object FullName -CEQ 'host.json')
+            if ($hostEntries.Count -ne 1) { throw 'Expected one host.json at the Function ZIP root.' }
+            $reader = [IO.StreamReader]::new($hostEntries[0].Open())
+            try { $hostConfig = $reader.ReadToEnd() | ConvertFrom-Json -AsHashtable }
+            finally { $reader.Dispose() }
+            $sampling = $hostConfig.logging.applicationInsights.samplingSettings
+            if ($sampling.isEnabled -isnot [bool] -or -not $sampling.isEnabled -or
+                $sampling.excludedTypes -cne 'Request;Exception' -or $sampling.Contains('includedTypes')) {
+                throw 'Packaged host must exclude requests and exceptions from sampling and keep traces eligible.'
+            }
             $reader = [IO.StreamReader]::new($zip.GetEntry('ExportAndGenerate/function.json').Open())
             try { $definition = $reader.ReadToEnd() | ConvertFrom-Json -AsHashtable }
             finally { $reader.Dispose() }
@@ -710,7 +824,7 @@ if ($PSCmdlet.ShouldProcess($StorageAccountName, 'Mock upload')) {
             throw 'The second candidate lost the existing app-setting reference or timer defaults.'
         }
     }
-    Write-Output 'Azure updater discovery, WhatIf, per-app timer preservation, legacy plan and pre-write checks passed.'
+    Write-Output 'Azure updater discovery, WhatIf, per-app timer preservation, packaged host sampling, legacy plan and pre-write checks passed.'
 }
 finally {
     if (Test-Path -LiteralPath $backup) { Remove-Item -LiteralPath $backup -Recurse -Force }
