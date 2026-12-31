@@ -103,12 +103,15 @@ function Get-FlexMonitoringPlan {
 
 function Initialize-FlexMonitoringResource {
     param([string]$Path, [securestring]$Token, [bool]$Create, [hashtable]$Body)
+    $id = $Path.Split('?')[0]
+    # Components API 2020-02-02 rejects If-None-Match. Keep the last
+    # absence check adjacent to the single PUT and verify the result below.
+    $isComponent = $id -match '/providers/Microsoft\.Insights/components/[^/]+$'
     $resource = Invoke-FlexArm -Token $Token -Path $Path -AllowMissing
     if ($Create -ne ($null -eq $resource)) { throw "Monitoring plan changed for $Path. Rerun discovery." }
     if ($Create) {
-        Invoke-FlexArm -Token $Token -Path $Path -Method PUT -Payload ($Body | ConvertTo-Json -Depth 6) -CreateOnly
+        Invoke-FlexArm -Token $Token -Path $Path -Method PUT -Payload ($Body | ConvertTo-Json -Depth 6) -CreateOnly:(-not $isComponent)
     }
-    $id = $Path.Split('?')[0]
     for ($attempt = 0; $attempt -lt 60; $attempt++) {
         if ($Create) { $resource = Invoke-FlexArm -Token $Token -Path $Path -AllowMissing }
         if ($resource) {

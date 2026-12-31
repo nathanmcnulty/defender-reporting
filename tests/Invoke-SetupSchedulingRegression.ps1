@@ -154,15 +154,18 @@ function Invoke-FunctionScenario {
         $data = $Body | ConvertFrom-Json -AsHashtable -DateKind String
         if ($id.EndsWith('/appsettings')) { $script:FunctionSettings = $data.properties }
         else {
-            if ($Headers['If-None-Match'] -ne '*' -or $monitor.Resources[$id]) { throw 'Unsafe create.' }
-            if ($id.EndsWith('-la')) {
+            if ($monitor.Resources[$id]) { throw 'Unexpected resource overwrite.' }
+            if ($id -like '*/Microsoft.OperationalInsights/workspaces/*') {
+                if ($Headers['If-None-Match'] -ne '*') { throw 'Missing workspace create precondition.' }
                 if ($data.properties.sku.name -ne 'PerGB2018') { throw 'Unexpected workspace.' }
                 $data.properties.provisioningState = 'Succeeded'
             }
-            else {
+            elseif ($id -like '*/Microsoft.Insights/components/*') {
+                if ($Headers -and $Headers.Contains('If-None-Match')) { throw 'Unsupported component precondition.' }
                 if (-not $monitor.Resources[$data.properties.WorkspaceResourceId] -or $data.kind -ne 'web') { throw 'Missing workspace link.' }
                 $data.properties.ConnectionString = 'synthetic-connection'
             }
+            else { throw 'Unexpected monitoring provider.' }
             $data.id = $id
             $monitor.Resources[$id] = $data
         }
@@ -287,6 +290,35 @@ foreach ($exists in @($false, $true)) {
 Invoke-FunctionScenario -SkipMdePermissions $true -Exists $true -Unmonitored -WhatIf
 Invoke-FunctionScenario -SkipMdePermissions $true -Exists $true -Unmonitored
 Invoke-FunctionScenario -SkipMdePermissions $true -Exists $true -Unmonitored -SkipFunctionMonitoring
+
+# Exercise the shared Setup/updater component writer at each failure boundary.
+& {
+    $path = '/subscriptions/mock/resourceGroups/mock/providers/Microsoft.Insights/components/mock-ai?api-version=2020-02-02'
+    $token = [Net.NetworkCredential]::new('', 'synthetic').SecurePassword
+    function Invoke-ComponentRequest {
+        param($Method)
+        $methods.Add($Method)
+        if ($Method -eq 'PUT') {
+            if ($scenario -eq 'rejected') { return @{ StatusCode = 501 } }
+            return @{ StatusCode = 201 }
+        }
+        if ($methods.Count -eq 1 -and $scenario -ne 'appeared') { return @{ StatusCode = 404 } }
+        return @{ StatusCode = 200; Content = '{"id":"unexpected","properties":{}}' }
+    }
+    Set-Alias Invoke-WebRequest Invoke-ComponentRequest -Scope Local
+    foreach ($scenario in 'appeared','rejected','mismatch') {
+        $methods = [Collections.Generic.List[string]]::new()
+        $failure = try {
+            Initialize-FlexMonitoringResource -Path $path -Token $token -Create $true -Body @{ kind = 'web' }
+        }
+        catch { $_.Exception.Message }
+        switch ($scenario) {
+            'appeared' { Assert-True ($failure -like 'Monitoring plan changed*' -and ($methods -join ',') -eq 'GET') 'Concurrent creation was overwritten.' }
+            'rejected' { Assert-True ($failure -like '*HTTP 501*' -and ($methods -join ',') -eq 'GET,PUT') 'Rejected component creation retried or lost its error.' }
+            'mismatch' { Assert-True ($failure -like 'Could not verify*' -and ($methods -join ',') -eq 'GET,PUT,GET') 'Component readback mismatch was accepted.' }
+        }
+    }
+}
 # Exercise the declined branch without a confirmation prompt.
 $decline = [scriptblock]::Create(($functionConditional.ElseClause.Statements.Extent.Text -join "`n"))
 $declined = try { & $decline; '' } catch { $_.Exception.Message }
