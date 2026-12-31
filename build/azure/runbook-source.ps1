@@ -912,18 +912,24 @@ function Restore-PipelineHuntingCache {
     $records = @{}
     $dates = @{}
     foreach ($name in $legacy) {
+        # Use one scratch file at a time. An older snapshot can contain
+        # the only copy of a CVE, device or software record.
         $path = Join-Path (Split-Path $ExportsPath -Parent) $name
-        Get-BlobContent -AccountName $AccountName -Container $Script:BlobContainers.Exports -BlobName $name -DestinationPath $path -StorageToken $StorageToken
-        $date = [regex]::Match($name, '\d{4}-\d{2}-\d{2}').Value
-        foreach ($record in Read-AdvancedHuntingRecordsFromFile -Path $path) {
-            $key = Get-AdvancedHuntingStoreKey -Record $record
-            if (-not $key) { continue }
-            $modified = Get-AdvancedHuntingLastModifiedKey -LastModifiedTime $record.PSObject.Properties['LastModifiedTime']?.Value -FallbackDate $date
-            if (-not $records.ContainsKey($key) -or [string]::CompareOrdinal($modified, $dates[$key]) -gt 0) {
-                $records[$key] = $record
-                $dates[$key] = $modified
+        try {
+            Get-BlobContent -AccountName $AccountName -Container $Script:BlobContainers.Exports -BlobName $name -DestinationPath $path -StorageToken $StorageToken
+            $date = [regex]::Match($name, '\d{4}-\d{2}-\d{2}').Value
+            Read-AdvancedHuntingRecordsFromFile -Path $path | ForEach-Object {
+                $key = Get-AdvancedHuntingStoreKey -Record $_
+                if ($key) {
+                    $modified = Get-AdvancedHuntingLastModifiedKey -LastModifiedTime $_.PSObject.Properties['LastModifiedTime']?.Value -FallbackDate $date
+                    if (-not $records.ContainsKey($key) -or [string]::CompareOrdinal($modified, $dates[$key]) -gt 0) {
+                        $records[$key] = $_
+                        $dates[$key] = $modified
+                    }
+                }
             }
         }
+        finally { [IO.File]::Delete($path) }
     }
     if (-not $records.Count) { return $false }
     Write-NdjsonRecordsFile -Path $current -Records $records.Values
@@ -2019,7 +2025,13 @@ try {
             if ($advancedHuntingExport.PSObject.Properties['GraphAuthorizationStatus']) {
                 $code = $advancedHuntingExport.GraphAuthorizationStatus
                 $Script:PipelineHuntingHealth.advancedHuntingHttpStatus = $code
-                Write-Warning "Advanced Hunting degraded (Microsoft Graph HTTP $code). Ask a Privileged Role Administrator to verify or grant the Microsoft Graph ThreatHunting.Read.All application role to this publisher's managed identity. Continuing with fresh MDE data."
+                $guidance = if ($code -eq 401) {
+                    'Check the managed identity and token audience for Microsoft Graph. Verify its ThreatHunting.Read.All application role.'
+                }
+                else {
+                    'Ask a Privileged Role Administrator to verify or grant the Microsoft Graph ThreatHunting.Read.All application role to this publisher''s managed identity.'
+                }
+                Write-Warning "Advanced Hunting degraded (Microsoft Graph HTTP $code). $guidance Continuing with fresh MDE data."
                 $legacyRoots = if ($null -eq $exportSnapshot.Manifest) { $existingBlobs }
                 $retained = Restore-PipelineHuntingCache -AccountName $StorageAccountName -StorageToken $storageToken -ExportsPath $tempExports -BlobNames $legacyRoots
                 $advancedHuntingRefresh = if ($retained) { 'degraded-retained' } else { 'degraded-unavailable' }

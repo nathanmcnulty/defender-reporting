@@ -389,7 +389,9 @@ try {
     $mock.DenyGraph = $true
     $skipped = (& $updater -SubscriptionId $fixtureSubscription -ResourceGroupName reporting -SkipFunctionMonitoring -BackupDirectory $backup -WhatIf *>&1) -join "`n"
     if ($mock.MonitorReads -ne 2 -or $mock.MonitorWrites -or $skipped.Contains($mock.PrivateSetting) -or
-        -not $skipped.Contains('report-auto Graph ThreatHunting.Read.All: Unverifiable')) { throw 'Graph denial or monitoring opt-out failed.' }
+        [regex]::Matches($skipped, 'Entra directory reader with Microsoft Graph Application\.Read\.All').Count -ne 1 -or
+        -not $skipped.Contains('report-auto Graph ThreatHunting.Read.All: Unverifiable') -or
+        -not $skipped.Contains('report-app Graph ThreatHunting.Read.All: Unverifiable')) { throw 'Graph denial or monitoring opt-out failed.' }
     $mock.DenyGraph = $false
     if ($fixturePlanText.Contains($fixtureFunctionPrincipal) -or $fixturePlanText.Contains($mock.PrivateSetting) -or $fixturePlanText.Contains($mock.ResolvedSecondSchedule) -or (Test-Path -LiteralPath $backup)) { throw 'WhatIf wrote files or logged secret settings.' }
 
@@ -441,8 +443,13 @@ try {
         function Get-AzContext { $azContext }
         function Select-MockAzContext { throw 'Updater should reuse the already selected subscription.' }
         Set-Alias Set-AzContext Select-MockAzContext -Scope Local
+        $tokenProbe = @{ DenyArm = $false; Attempts = 0 }
         function Get-AzAccessToken {
             param($ResourceUrl, $DefaultProfile, [switch]$AsSecureString)
+            if ($ResourceUrl -eq 'https://management.azure.com/' -and $tokenProbe.DenyArm) {
+                $tokenProbe.Attempts++
+                throw $mock.PrivateSetting
+            }
             if (-not $AsSecureString -or $DefaultProfile -ne $azContext -or $ResourceUrl -notin 'https://storage.azure.com/', 'https://appservice.azure.com','https://graph.microsoft.com/','https://management.azure.com/') {
                 throw 'Incorrect Az token context.'
             }
@@ -475,6 +482,21 @@ try {
             throw 'Azure PowerShell WhatIf did not discover identities without writing files.'
         }
 
+        # Simulate an Az session that supports ARM discovery and Graph reads,
+        # but cannot issue a separate ARM bearer token for monitoring.
+        $tokenProbe.DenyArm = $true
+        $before = $mock.MonitorReads
+        $failure = try { & $updater -SubscriptionId $fixtureSubscription -ResourceGroupName reporting -BackupDirectory $backup -WhatIf 6>$null 3>$null; '' }
+        catch { $_.Exception.Message }
+        if ($failure -notlike '*ARM token for Flex monitoring*Sign in*-SkipFunctionMonitoring*' -or $failure.Contains($mock.PrivateSetting)) {
+            throw 'Missing or unsafe monitoring token guidance.'
+        }
+        $optOut = (& $updater -SubscriptionId $fixtureSubscription -ResourceGroupName reporting -BackupDirectory $backup -WhatIf -SkipFunctionMonitoring *>&1) -join "`n"
+        if ($tokenProbe.Attempts -ne 1 -or $mock.MonitorReads -ne $before -or $mock.MonitorWrites -or
+            -not $optOut.Contains('report-auto Graph ThreatHunting.Read.All: Verified') -or (Test-Path -LiteralPath $backup)) {
+            throw 'ARM token failure changed Graph discovery or bypassed monitoring opt-out.'
+        }
+        $tokenProbe.DenyArm = $false
         . (Join-Path $PSScriptRoot '../azure/PublisherOperations.ps1')
         $updateAzContext = $azContext
         if (-not $updateAzContext.Account) { throw 'Native transport fixture lacks an Azure account.' }

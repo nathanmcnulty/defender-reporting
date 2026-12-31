@@ -101,6 +101,19 @@ function Get-UpdateToken {
     [Net.NetworkCredential]::new('', $plainText).SecurePassword
 }
 
+function Get-UpdateMonitoringToken {
+    # Keep the updater's selected account. A different CLI session is not a
+    # verified substitute for the Az context that discovered these resources.
+    try {
+        $access = Get-UpdateToken 'https://management.azure.com/'
+        if ($access -isnot [securestring] -or -not $access.Length) { throw 'Missing token.' }
+        return $access
+    }
+    catch {
+        throw 'Cannot acquire an ARM token for Flex monitoring. Sign in again with an account that can obtain ARM tokens for this subscription, or rerun with -SkipFunctionMonitoring to leave monitoring unchanged.'
+    }
+}
+
 function Get-UpdateBlobInventory {
     param([string]$Account, [string]$Container, [string]$Operation)
     if (-not $updateAzContext) {
@@ -869,7 +882,10 @@ function Write-UpdateGraphPermissionGuidance {
     }
 
     try { $huntingRole = Get-UpdateHuntingRole }
-    catch { $huntingRole = $null }
+    catch {
+        $huntingRole = $null
+        Write-Warning 'Graph application role discovery is unavailable. Retry with an Entra directory reader with Microsoft Graph Application.Read.All or equivalent access.'
+    }
     $principalIds = @(foreach ($item in $Publisher) {
         $principalGuid = [guid]::Empty
         if ([guid]::TryParse($item.PrincipalId, [ref]$principalGuid) -and $principalGuid -ne [guid]::Empty) {

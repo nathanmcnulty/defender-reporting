@@ -57,11 +57,30 @@ function Get-BlobContent {
     if ($case -eq 'storage') { throw (Get-HttpFailure 403) }
     if ($BlobName -notin $existingBlobs -or $BlobName.Contains('/')) { throw 'Invalid fallback.' }
     $calls.Blob++
+    if ($case -eq 'dated-merge' -and $BlobName -like '*2025-12-01.json.gz') {
+        Write-NdjsonRecordsFile -Path $DestinationPath -Records @(
+            [pscustomobject]@{ CveId = $cached.CveId; VulnerabilityDescription = 'Outdated' }
+            [pscustomobject]@{ CveId = 'CVE-2025-0003'; VulnerabilityDescription = 'Older only' }
+        )
+        return
+    }
     Write-NdjsonRecordsFile -Path $DestinationPath -Records @($cached)
+}
+# Capture Stage E's receipt inputs and the actual serialized terminal status.
+function Export-ToBlobStorage {
+    param($PublicationSourceHealth, $PublicationRunId)
+    $calls.Health = $PublicationSourceHealth
+    $calls.RunId = $PublicationRunId
+    $Script:DashboardPublicationOutcome = 'DashboardPublished'
+}
+function Get-PipelineStatusSnapshot { @{ ETag = $null } }
+function Set-BlobContent {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'In-memory capture only.')]
+    param($SourcePath)
+    $calls.Status = Get-Content -LiteralPath $SourcePath -Raw | ConvertFrom-Json
 }
 $Script:AdvancedHuntingUrl = 'https://graph.microsoft.com/v1.0/security/runHuntingQuery'
 $Script:MdeBulkExportUrl = $Script:MdeApiUrl = 'https://example.invalid/'
-$Script:BlobContainers = @{ Exports = 'exports' }
 $StorageAccountName = $storageToken = 'synthetic'
 $mdeHeaders = @{}
 $generatedOnUtc = '2026-01-01T00:00:00Z'
@@ -69,9 +88,22 @@ $normalizedQuality = $null
 $cached = [pscustomobject]@{ CveId = 'CVE-2026-0001'; VulnerabilityDescription = 'Synthetic cache' }
 $tempRoot = Join-Path ([IO.Path]::GetTempPath()) ('hunting-' + [guid]::NewGuid().ToString('N'))
 try {
+    $Export = 'BlobStorage'
+    $DashboardDeliveryMode = 'SelfContained'
+    $dashboardStatusBlobName = 'dashboard.html'
+    $useDualDashboard = $false
+    $useGzip = $UseBoundedPublicationMetadataReader = $true
+    $legacyMachineBlobs = $legacyAdvancedHuntingBlobs = $legacyVulnerabilityBlobs = @()
+    $vulnCount = $deviceCount = $cveCount = $finalSize = 1
+    $tempDashboards = Join-Path $tempRoot dashboards
+    [void][IO.Directory]::CreateDirectory($tempDashboards)
+    $dashboardStatusOutputPath = Join-Path $tempDashboards $dashboardStatusBlobName
+    [IO.File]::WriteAllText($dashboardStatusOutputPath, 'synthetic')
     foreach ($publisher in 'azure/Invoke-DashboardPipeline.ps1', 'azure/function-app/ExportAndGenerate/run.ps1') {
         $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $root $publisher), [ref]$null, [ref]$null)
-        foreach ($name in 'Invoke-MdeAdvancedHuntingStoreRefresh','Restore-PipelineHuntingCache') {
+        foreach ($name in 'Invoke-MdeAdvancedHuntingStoreRefresh','Restore-PipelineHuntingCache','Assert-ExportGenerationManifest',
+            'Resolve-PipelineExecutionHostDescriptor','Set-PipelineExecutionStage','Write-PipelineExecutionStatus',
+            'Get-PipelineMemorySnapshot','Add-PipelineMemorySample','Get-PipelineMemorySummary') {
             $definition = $ast.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $true)
             . ([scriptblock]::Create($definition.Extent.Text))
         }
@@ -79,25 +111,44 @@ try {
         $end = $ast.Find({ param($node) $node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -eq '$Script:PipelineHuntingHealth.advancedHuntingRefresh' }, $true)
         $meta = $ast.Find({ param($node) $node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -eq '$dataQualityMeta' }, $true)
         $stage = [scriptblock]::Create($ast.Extent.Text.Substring($start.Extent.StartOffset, $end.Extent.EndOffset - $start.Extent.StartOffset) + "`n" + $meta.Extent.Text)
-        foreach ($case in 'current-cache','plain','dated','dated-gzip','absent','generation','empty','empty-no-cache','partial','complete','disabled','saved',
+        $init = $ast.Find({ param($node) $node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -eq '$Script:BlobContainers' }, $true)
+        $ready = $ast.Find({ param($node) $node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -eq '$Script:PipelineCompiledMemoryTelemetry' }, $true)
+        $initialize = [scriptblock]::Create($ast.Extent.Text.Substring($init.Extent.StartOffset, $ready.Extent.EndOffset - $init.Extent.StartOffset))
+        $first = $ast.Find({ param($node) $node -is [Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq 'Export-ToBlobStorage' }, $true)
+        $last = $ast.Find({ param($node) $node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -eq '$finalStatusUploaded' }, $true)
+        $publish = [scriptblock]::Create($ast.Extent.Text.Substring($first.Extent.StartOffset, $last.Extent.EndOffset - $first.Extent.StartOffset))
+        foreach ($case in 'current-cache','generation-cache','plain','dated','dated-gzip','dated-merge','absent','generation','empty','empty-no-cache','partial','complete','disabled','saved',
             'bad-request','throttled','server','text','mde','token','header','storage','local') {
             $tempExports = Join-Path $tempRoot ([guid]::NewGuid().ToString('N'))
             [void][IO.Directory]::CreateDirectory($tempExports)
             $IncludeAdvancedHunting = $case -ne 'disabled'
             $UseExistingExportsOnly = $case -eq 'saved'
-            $Script:PipelineHuntingHealth = @{}
+            . $initialize
             $calls = @{ Query = 0; Blob = 0 }
             $current = Get-AdvancedHuntingCurrentPath -BasePath $tempExports
             $exportSnapshot = @{ Manifest = if ($case -eq 'generation') { @{ Files = @() } } }
             $existingBlobs = @('../AdvancedHunting_Current.json')
-            if ($case -in 'current-cache','empty','saved') {
+            if ($case -in 'current-cache','generation-cache','empty','saved') {
                 Write-NdjsonRecordsFile -Path $current -Records @($cached)
                 $prior = (Get-FileHash $current).Hash
+                if ($case -eq 'generation-cache') {
+                    $generation = 'a' * 32
+                    $member = [pscustomobject]@{
+                        Name = $Script:AdvancedHuntingCurrentFileName
+                        BlobName = "_generations/$generation/$Script:AdvancedHuntingCurrentFileName"
+                        Length = (Get-Item $current).Length
+                        Sha256 = $prior.ToLowerInvariant()
+                    }
+                    $exportSnapshot.Manifest = [pscustomobject]@{ Version = 1; Generation = $generation; Files = @($member) }
+                    Assert-ExportGenerationManifest -Manifest $exportSnapshot.Manifest
+                    $existingBlobs = @($member.Name)
+                }
                 if ($UseExistingExportsOnly) { [IO.File]::WriteAllText((Get-MachineCurrentPath $tempExports), '') }
             }
             if ($case -in 'plain','storage','generation') { $existingBlobs += 'AdvancedHunting_Current.json' }
             if ($case -eq 'dated') { $existingBlobs += 'AdvancedHunting_1_2026-01-01.json' }
             if ($case -eq 'dated-gzip') { $existingBlobs += 'AdvancedHunting_2_2026-01-01.json.gz' }
+            if ($case -eq 'dated-merge') { $existingBlobs += 'AdvancedHunting_2_2025-12-01.json.gz','AdvancedHunting_1_2026-01-01.json' }
             $denyAt = if ($case -eq 'current-cache') { 3 } elseif ($case -eq 'partial') { 0 } else { 1 }
             $httpCode = switch ($case) {
                 'bad-request' { 400 }
@@ -130,22 +181,36 @@ try {
             }
             if ($dataQualityMeta.advancedHuntingRefresh -ne $expected) { throw "Incorrect health for $case." }
             if ($case -in 'disabled','saved' -and $calls.Query) { throw 'Unexpected Graph request.' }
-            if ($case -in 'current-cache','empty','saved' -and (Get-FileHash $current).Hash -cne $prior) { throw 'Cache changed.' }
+            if ($case -in 'current-cache','generation-cache','empty','saved' -and ($calls.Blob -or (Get-FileHash $current).Hash -cne $prior)) { throw 'Cache changed or re-downloaded.' }
             if ($expected -like 'degraded-*') {
                 if ($dataQualityMeta.collection -ne 'fresh-mde' -or $dataQualityMeta.advancedHuntingHttpStatus -ne $httpCode -or
                     $calls.Query -ne $denyAt -or $output -notmatch 'ThreatHunting.Read.All' -or $output -match 'returned no results|synthetic response') {
                     throw "Wrong degraded path for $case."
                 }
+                $guidance = if ($httpCode -eq 401) { 'managed identity and token audience' } else { 'Privileged Role Administrator' }
+                if ($output -notmatch $guidance) { throw "Missing guidance for $httpCode." }
+                . $publish
+                if (-not $finalStatusUploaded -or $calls.Status.status -ne 'succeeded' -or $calls.Status.stage -ne 'Completed' -or
+                    -not $calls.RunId -or $calls.RunId -cne $calls.Status.runId -or $calls.Health.collection -ne 'fresh-mde' -or
+                    $calls.Health.advancedHuntingRefresh -ne $expected -or $calls.Health.advancedHuntingHttpStatus -ne $httpCode -or
+                    $calls.Status.advancedHuntingRefresh -ne $expected -or $calls.Status.advancedHuntingHttpStatus -ne $httpCode) {
+                    throw "Stage E lost degraded health for $case."
+                }
                 if ($expected -eq 'degraded-retained') {
                     $bundle = Read-AdvancedHuntingBundle -Path $tempExports
                     if (-not $bundle.AdvancedHuntingData.ContainsKey($cached.CveId) -or
                         $Script:AdvancedHuntingCurrentFileName -notin (Get-ExportTransferArtifactNames $tempExports)) { throw 'Cache was lost.' }
+                    if ($case -eq 'dated-merge' -and ($calls.Blob -ne 2 -or (Get-ChildItem $tempRoot -File -Filter 'AdvancedHunting_*') -or
+                        -not $bundle.AdvancedHuntingData.ContainsKey('CVE-2025-0003') -or
+                        $bundle.AdvancedHuntingData[$cached.CveId].VulnerabilityDescription -ne $cached.VulnerabilityDescription)) {
+                        throw 'Dated cache merge, download count or cleanup failed.'
+                    }
                 }
                 elseif ($calls.Blob -or (Test-Path $current)) { throw 'Invented cache or crossed generation boundary.' }
             }
             elseif ($output -match 'ThreatHunting.Read.All') { throw 'False authorization warning.' }
         }
-        Write-Output "$publisher passed 21 hunting cases."
+        Write-Output "$publisher passed 23 hunting cases."
     }
 }
 finally { if (Test-Path $tempRoot) { Remove-Item $tempRoot -Recurse -Force } }

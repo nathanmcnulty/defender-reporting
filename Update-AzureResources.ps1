@@ -143,7 +143,7 @@ Write-UpdateGraphPermissionGuidance -Publisher $selected -TenantId $tenantId
 $monitoringPlans = @{}
 $monitoringChanges = [Collections.Generic.List[object]]::new()
 foreach ($app in ($selected | Where-Object Kind -EQ Function)) {
-    $monitorToken = if (-not $SkipFunctionMonitoring -and -not $app.MonitoringConfigured) { Get-UpdateToken 'https://management.azure.com/' }
+    $monitorToken = if (-not $SkipFunctionMonitoring -and -not $app.MonitoringConfigured) { Get-UpdateMonitoringToken }
     $plan = Get-FlexMonitoringPlan -SiteId $app.Id -Location $app.FunctionLocation -Token $monitorToken -Configured $app.MonitoringConfigured -Skip:$SkipFunctionMonitoring
     if ($plan) { $monitoringPlans[$app.Id] = $plan }
 }
@@ -359,7 +359,7 @@ try {
                 if ($updatedConfig['runtime']['version'] -cne '7.6') { throw "Flex runtime could not be verified for $($publisher.Name)." }
             }
             if ($monitoringPlans[$publisher.Id]) {
-                $monitorToken = Get-UpdateToken 'https://management.azure.com/'
+                $monitorToken = Get-UpdateMonitoringToken
                 Enable-FlexMonitoring -Plan $monitoringPlans[$publisher.Id] -Token $monitorToken -Changes $monitoringChanges
             }
             if ($updateAzContext) {

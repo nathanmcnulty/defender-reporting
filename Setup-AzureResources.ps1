@@ -1091,13 +1091,22 @@ try {
     } elseif ($ComputeType -eq 'FunctionApp') {
         Write-Host "`nStep 3: Function App '$FunctionAppName' (Flex Consumption)..." -ForegroundColor Cyan
 
+        $functionAppPath = "$subPath/resourceGroups/$ResourceGroupName/providers/Microsoft.Web/sites/${FunctionAppName}?api-version=$($Script:ArmApiVersions.WebApp)"
+        $functionAppState = Get-OptionalArmResource -Path $functionAppPath -Description 'Check Function App'
+        # Explicit names bypass auto-discovery. Resolve the site's actual
+        # region before building the plan, site and monitoring requests.
+        $functionLocation = if ($functionAppState.Exists) { $functionAppState.Resource.location } else { $Location }
+        if ([string]::IsNullOrWhiteSpace($functionLocation)) {
+            throw 'Cannot determine the Function App region. Check the site before retrying setup.'
+        }
+
         # 3a: Create Flex Consumption App Service Plan
         $planName = "$FunctionAppName-plan"
         $planPath = "$subPath/resourceGroups/$ResourceGroupName/providers/Microsoft.Web/serverfarms/${planName}?api-version=$($Script:ArmApiVersions.WebApp)"
         $planState = Get-OptionalArmResource -Path $planPath -Description 'Check Flex Consumption plan'
 
         $planPayload = Get-CreateOnlyProvisioningPayload -Payload ([ordered]@{
-            location   = $Location
+            location   = $functionLocation
             kind       = "functionapp"
             sku        = @{
                 name = "FC1"
@@ -1119,8 +1128,6 @@ try {
         }
 
         # 3b: Create Function App with system-assigned Managed Identity
-        $functionAppPath = "$subPath/resourceGroups/$ResourceGroupName/providers/Microsoft.Web/sites/${FunctionAppName}?api-version=$($Script:ArmApiVersions.WebApp)"
-        $functionAppState = Get-OptionalArmResource -Path $functionAppPath -Description 'Check Function App'
         $functionAppSettingsPath = "$subPath/resourceGroups/$ResourceGroupName/providers/Microsoft.Web/sites/${FunctionAppName}/config/appsettings/list?api-version=$($Script:ArmApiVersions.WebApp)"
         $functionAppSettings = @{}
         if ($functionAppState.Exists) {
@@ -1136,7 +1143,7 @@ try {
             # Explicit-token Az contexts can require Setup's Azure CLI fallback.
             [Net.NetworkCredential]::new('', (Get-ArmToken -Verbose:$false -Debug:$false)).SecurePassword
         }
-        $monitoringPlan = Get-FlexMonitoringPlan -SiteId $functionAppPath.Split('?')[0] -Location $Location -Token $monitorToken `
+        $monitoringPlan = Get-FlexMonitoringPlan -SiteId $functionAppPath.Split('?')[0] -Location $functionLocation -Token $monitorToken `
             -Configured $configured -Skip:$SkipFunctionMonitoring
         $functionAppSettings['AzureWebJobsStorage__accountName'] = $StorageAccountName
         $functionAppSettings['FUNCTIONS_EXTENSION_VERSION'] = '~4'
@@ -1146,7 +1153,7 @@ try {
         $functionAppSettings['AzureWebJobs.ExportAndGenerate.Disabled'] = $SkipMdePermissions.ToString().ToLowerInvariant()
 
         $functionAppPayload = Get-CreateOnlyProvisioningPayload -Payload ([ordered]@{
-            location   = $Location
+            location   = $functionLocation
             kind       = "functionapp,linux"
             identity   = @{
                 type = "SystemAssigned"
@@ -1201,8 +1208,11 @@ try {
             }
         }
         else {
-            if ($WhatIfPreference) { Write-Host 'Flex preview ends before identity polling, role assignments, storage and deployment.' }
-            return
+            if ($WhatIfPreference) {
+                Write-Host 'Flex preview ends before identity polling, role assignments, storage and deployment.'
+                return
+            }
+            throw 'Setup incomplete. Function App creation or update was declined. Review earlier resource group and plan changes before retrying.'
         }
 
         # Step 4: Poll for Managed Identity principal ID (Function App)
