@@ -285,7 +285,11 @@ publisher. For Automation, use `-ComputeType AutomationAccount` and
 
 Use the command's failure signal for a monitor. It flags missing or aged
 publication evidence, stale vulnerability observations, and divergence between
-the latest status, receipt, roots and export generation. Use
+the latest status, receipt, roots and export generation. A published dashboard
+can also be unhealthy when Graph hunting returns HTTP 401 or 403. Check
+`AdvancedHuntingRefresh` and `AdvancedHuntingHttpStatus` alongside
+`LatestStatus` and `LatestOutcome`. Disabled hunting, ordinary empty results
+and saved exports do not trigger this permission alert. Use
 `-MaximumRefreshAgeHours` and `-MaximumSourceAgeHours` to match your schedule.
 Add `-ServedDashboardPath` with a freshly downloaded, authenticated copy of the
 served root to include the serving check. Use `-VerifyDashboardOnly` separately

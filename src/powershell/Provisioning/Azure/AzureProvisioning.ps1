@@ -191,6 +191,23 @@ function Get-AzureDashboardRefreshHealth {
     elseif ($null -ne $latest -and $status.runId -cne $latest.runId) {
         $issues.Add('Latest execution status did not confirm the most recent dashboard receipt.')
     }
+    # Prefer the verified publication's own evidence. Older receipts can
+    # borrow hunting details only from their matching execution.
+    $sourceHealth = if ($latest) { $latest['sourceHealth'] }
+    $huntingHealth = $sourceHealth
+    $matchingStatus = $latest -and $latest['runId'] -and $status -and $status['runId'] -ceq $latest['runId'] -and
+        (-not $status['exportGeneration'] -or $status['exportGeneration'] -ceq $latest['exportGeneration'])
+    $needsHuntingStatus = -not $sourceHealth -or (-not $sourceHealth['advancedHuntingRefresh'] -and $sourceHealth['collection'] -ne 'saved-exports')
+    if ($matchingStatus -and $needsHuntingStatus -and
+        -not $status['useExistingExportsOnly'] -and $status['includeAdvancedHunting'] -ne $false) {
+        $huntingHealth = $status
+    }
+    $huntingRefresh = if ($huntingHealth) { $huntingHealth['advancedHuntingRefresh'] }
+    $huntingHttpStatus = if ($huntingHealth) { $huntingHealth['advancedHuntingHttpStatus'] }
+    if ($huntingHealth -and $huntingHealth['collection'] -ne 'saved-exports' -and
+        $huntingRefresh -in 'degraded-retained','degraded-unavailable' -and $huntingHttpStatus -in 401,403) {
+        $issues.Add("Advanced Hunting $huntingRefresh (Graph HTTP $huntingHttpStatus). Check the publisher identity, Graph token audience and ThreatHunting.Read.All application role.")
+    }
     if ($ExpectedExecutionHost -and $status -and $status.executionHost -ne $ExpectedExecutionHost) {
         $issues.Add('Latest execution used a different publisher than expected.')
     }
@@ -218,6 +235,8 @@ function Get-AzureDashboardRefreshHealth {
         ExportGeneration = if ($export) { $export.Generation }
         DashboardExportGeneration = if ($latest) { $latest.exportGeneration }
         VulnerabilitySnapshotDate = $sourceDate
+        AdvancedHuntingRefresh = $huntingRefresh
+        AdvancedHuntingHttpStatus = $huntingHttpStatus
         RootSha256 = $rootHashes
         Schedule = $Schedule
         Serving = $serving

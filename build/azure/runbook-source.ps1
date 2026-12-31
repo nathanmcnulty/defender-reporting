@@ -900,15 +900,37 @@ function Restore-PipelineHuntingCache {
     [CmdletBinding()]
     param([string]$AccountName, [string]$StorageToken, [string]$ExportsPath, [string[]]$BlobNames)
 
+    function Get-UsableHuntingKey($Record) {
+        $key = Get-AdvancedHuntingStoreKey -Record $Record
+        if (-not $key) { return }
+        $fields = $Record.PSObject.Properties
+        if ($key -like 'DeviceUsers|*') {
+            if (@(ConvertTo-AdvancedHuntingBundleLoggedOnUserList -Value $fields['LoggedOnUsers']?.Value).Count) { return $key }
+        }
+        elseif ($key -like 'Inventory|*') {
+            if (-not [string]::IsNullOrWhiteSpace($fields['ProductCodeCpe']?.Value) -or
+                -not [string]::IsNullOrWhiteSpace($fields['EndOfSupportStatus']?.Value) -or
+                (Convert-ToYmdDate -DateValue $fields['EndOfSupportDate']?.Value)) { return $key }
+        }
+        elseif ($key -like 'Cve|*') {
+            if (-not [string]::IsNullOrWhiteSpace($fields['EpssScore']?.Value) -or
+                -not [string]::IsNullOrWhiteSpace((ConvertTo-AdvancedHuntingBundleDescriptionValue -Value $fields['VulnerabilityDescription']?.Value)) -or
+                (Convert-ToYmdDate -DateValue $fields['PublishedDate']?.Value) -or
+                (ConvertTo-AdvancedHuntingBundleStringArray -Value $fields['AffectedSoftware']?.Value).Count -or
+                $null -ne (ConvertTo-AdvancedHuntingBundleNullableBoolean -Value $fields['IsExploitAvailable']?.Value)) { return $key }
+        }
+    }
+
     $current = Get-AdvancedHuntingCurrentPath -BasePath $ExportsPath
-    if (Test-Path -LiteralPath $current -PathType Leaf) { return $true }
+    if (Test-Path -LiteralPath $current -PathType Leaf) {
+        $usable = Read-AdvancedHuntingRecordsFromFile -Path $current | Where-Object { Get-UsableHuntingKey $_ } | Select-Object -First 1
+        if ($null -ne $usable) { return $true }
+    }
 
     # Only pre-generation roots are eligible. Convert into the private run
     # directory so normalization and the next immutable generation agree.
     $legacy = @($BlobNames | Where-Object { $_ -cmatch '\AAdvancedHunting_Current\.json\z' })
-    if (-not $legacy.Count) {
-        $legacy = @($BlobNames | Where-Object { $_ -cmatch '\AAdvancedHunting_[0-9]+_[0-9]{4}-[0-9]{2}-[0-9]{2}\.json(\.gz)?\z' } | Sort-Object)
-    }
+    $legacy += @($BlobNames | Where-Object { $_ -cmatch '\AAdvancedHunting_[0-9]+_[0-9]{4}-[0-9]{2}-[0-9]{2}\.json(\.gz)?\z' } | Sort-Object)
     $records = @{}
     $dates = @{}
     foreach ($name in $legacy) {
@@ -919,7 +941,7 @@ function Restore-PipelineHuntingCache {
             Get-BlobContent -AccountName $AccountName -Container $Script:BlobContainers.Exports -BlobName $name -DestinationPath $path -StorageToken $StorageToken
             $date = [regex]::Match($name, '\d{4}-\d{2}-\d{2}').Value
             Read-AdvancedHuntingRecordsFromFile -Path $path | ForEach-Object {
-                $key = Get-AdvancedHuntingStoreKey -Record $_
+                $key = Get-UsableHuntingKey $_
                 if ($key) {
                     $modified = Get-AdvancedHuntingLastModifiedKey -LastModifiedTime $_.PSObject.Properties['LastModifiedTime']?.Value -FallbackDate $date
                     if (-not $records.ContainsKey($key) -or [string]::CompareOrdinal($modified, $dates[$key]) -gt 0) {
@@ -930,6 +952,7 @@ function Restore-PipelineHuntingCache {
             }
         }
         finally { [IO.File]::Delete($path) }
+        if ($name -ceq 'AdvancedHunting_Current.json' -and $records.Count) { break }
     }
     if (-not $records.Count) { return $false }
     Write-NdjsonRecordsFile -Path $current -Records $records.Values
@@ -1877,7 +1900,6 @@ try {
     $legacyVulnerabilityBlobs = @($existingBlobs | Where-Object { Test-IsLegacyVulnSnapshotFileName -Name $_ })
     $hasMachineCurrentBlob = $downloadableBlobs -contains $Script:MachineCurrentFileName
     $hasAdvancedHuntingCurrentBlob = $downloadableBlobs -contains $Script:AdvancedHuntingCurrentFileName
-    $hasCanonicalVulnStore = ($downloadableBlobs -contains $Script:VulnCurrentFileName) -or (@($downloadableBlobs | Where-Object { Test-IsVulnHistoryFileName -Name $_ }).Count -gt 0)
     Write-Output "  Found $($existingBlobs.Count) existing blob(s)"
 
     foreach ($blobName in $existingBlobs) {
@@ -1891,9 +1913,6 @@ try {
             $shouldDownload = $false
         }
         elseif (($blobName -in $legacyAdvancedHuntingBlobs) -and ($IncludeAdvancedHunting -or $hasAdvancedHuntingCurrentBlob)) {
-            $shouldDownload = $false
-        }
-        elseif ($null -eq $exportSnapshot.Manifest -and ($blobName -in $legacyVulnerabilityBlobs) -and $hasCanonicalVulnStore -and -not $UseExistingExportsOnly) {
             $shouldDownload = $false
         }
         elseif ((Test-IsMachineHistorySegmentFileName -Name $blobName) -and $hasMachineCurrentBlob) {
@@ -2010,13 +2029,13 @@ try {
 
         Write-Output "Updating vulnerability current/history store..."
         # A complete new export supersedes the entire restored set for its
-        # date, even when bucket or part counts changed. Import other dates
-        # together so a legacy-only store retains its history.
+        # date, even when bucket or part counts changed. Let the locked store
+        # distinguish covered dates from outstanding restored observations.
         $restoredParts = @(Get-VulnLegacySnapshotFile -BasePath $tempExports)
         $snapshotInputs = @($bulkExport.DownloadedFiles) + @(foreach ($part in $restoredParts) {
             if (-not $freshDates.ContainsKey((Get-VulnSnapshotDateFromName -Name $part.Name))) { $part.FullName }
         })
-        $vulnStore = Publish-VulnStoreFromBulkSnapshot -BasePath $tempExports -SnapshotFilePaths $snapshotInputs
+        $vulnStore = Publish-VulnStoreFromBulkSnapshot -BasePath $tempExports -SnapshotFilePaths $snapshotInputs -FreshAzureSnapshotDates @($freshDates.Keys)
         # Only remove private job copies after successful canonicalization.
         # The verified previous generation and legacy root blobs stay intact.
         foreach ($part in $restoredParts) { Remove-Item -LiteralPath $part.FullName -Force -ErrorAction Stop }

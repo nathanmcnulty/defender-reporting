@@ -121,6 +121,8 @@ function Test-SequentialExportRefresh {
     $Script:PipelineHuntingHealth = @{}
     $snapshotDate = '2026-01-01'
     $secondGroup = '2'
+    $replacementIds = @()
+    $payloadVersion = '1'
     function Get-BlobList { $script:Blobs.Keys }
     function Write-MemoryUsage {}
     function Invoke-FullGarbageCollection {}
@@ -131,6 +133,11 @@ function Test-SequentialExportRefresh {
     }
     function Invoke-RestMethodWithRetry {
         if ($UseExistingExportsOnly) { throw 'Saved replay requested fresh data.' }
+        if ($replacementIds.Count) {
+            return @{ exportFiles = @(foreach ($part in 1..$replacementIds.Count) {
+                "https://example.invalid/flat-va/$snapshotDate/set/json/_RbacGroupId=$secondGroup/$part"
+            }) }
+        }
         @{ exportFiles = @(
             "https://example.invalid/flat-va/$snapshotDate/set/json/_RbacGroupId=1/1"
             "https://example.invalid/flat-va/$snapshotDate/set/json/_RbacGroupId=1/2"
@@ -142,7 +149,10 @@ function Test-SequentialExportRefresh {
         param($Uri, $OutFile)
         if (-not $OutFile) { return & $pointerRequest -Uri $Uri }
         $part = ([uri]$Uri).Segments[-1]
-        $row = Get-TestVulnRow -Id "$snapshotDate-$part" -CveId "CVE-2026-000$part" -SnapshotDate $snapshotDate -Version '1'
+        $id = if ($replacementIds.Count) { $replacementIds[[int]$part-1] } else { "$snapshotDate-$part" }
+        $row = Get-TestVulnRow -Id $id -CveId "CVE-2026-000$part" -SnapshotDate $snapshotDate -Version $payloadVersion
+        # Later replacements report only today's window for a continuing ID.
+        if ($payloadVersion -eq '1' -and $id -match '^(\d{4}-\d{2}-\d{2})-') { $row.FirstSeenTimestamp = $Matches[1] }
         Write-GzipTextFile -Path $OutFile -Content ($row | ConvertTo-Json -Compress)
     }
 
@@ -177,7 +187,8 @@ function Test-SequentialExportRefresh {
         $ids = @(Read-VulnContentStoreRow -BasePath $readback | ForEach-Object Id | Sort-Object)
         Assert-True (($ids -join ',') -ceq ($ExpectedIds -join ',')) "Unexpected current/history identities: $ids"
         $current = @(Read-VulnNdjsonRecordsFromPath -Path (Get-VulnCurrentPath $readback) | ForEach-Object Id | Sort-Object)
-        Assert-True (($current -join ',') -ceq "$snapshotDate-1,$snapshotDate-2,$snapshotDate-3") 'Current rows lost a part or mixed in stale data.'
+        $expectedCurrent = if ($replacementIds.Count) { ($replacementIds | Sort-Object) -join ',' } else { "$snapshotDate-1,$snapshotDate-2,$snapshotDate-3" }
+        Assert-True (($current -join ',') -ceq $expectedCurrent) 'Current rows lost a part or mixed in stale data.'
         Write-Host "Verified $Publisher saved=$UseExistingExportsOnly date=$snapshotDate rows=$($ids.Count) raw=$($raw.Count)"
         return $readback
     }
@@ -187,6 +198,7 @@ function Test-SequentialExportRefresh {
         $published = Invoke-MultipartRefresh $publisher $firstIds
     }
     Assert-True ($script:Version -eq 1) 'Identical same-day refreshes should reuse the verified generation.'
+    $dayOne = Get-Snapshot
 
     # Recreate a generation written by an older publisher with unconsumed
     # multipart files. Replay it as saved data, then recover on a fresh run.
@@ -203,7 +215,88 @@ function Test-SequentialExportRefresh {
     Receive-ExportGeneration -AccountName fixture -StorageToken synthetic -Snapshot $prior -DestinationPath (Join-Path $script:Root prior)
     $snapshotDate = '2026-01-02'
     $bothDays = $firstIds + @('2026-01-02-1','2026-01-02-2','2026-01-02-3')
-    $null = Invoke-MultipartRefresh $automation $bothDays
+    $second = Invoke-MultipartRefresh $automation $bothDays
+    $dayTwo = Get-Snapshot
+
+    # A verified Jan 2 generation can still contain already-covered Jan 1
+    # parts. Ignore those copies only, never an actual incoming backfill.
+    foreach ($raw in Get-VulnLegacySnapshotFile $saved) { Copy-Item -LiteralPath $raw.FullName -Destination $second }
+    Publish-Store $second $dayTwo
+    $withLeftovers = Get-Snapshot
+    $snapshotDate = '2026-01-03'
+    $threeDays = $bothDays + @('2026-01-03-1','2026-01-03-2','2026-01-03-3')
+    $null = Invoke-MultipartRefresh $flex $threeDays
+    Receive-ExportGeneration -AccountName fixture -StorageToken synthetic -Snapshot $withLeftovers -DestinationPath (Join-Path $script:Root leftovers)
+    $snapshotDate = '2026-01-01'
+    $before = $script:UploadCount
+    $errorText = try { Invoke-MultipartRefresh $automation $firstIds } catch { $_.Exception.Message }
+    Assert-True ($errorText -like '*older than*' -and $script:UploadCount -eq $before) 'Fresh backfill bypassed the store guard.'
+
+    # A pre-generation root contains Jan 1 canonical data and outstanding
+    # Jan 2 multipart data. A stale Jan 3 part must yield to the fresh set.
+    $roots = @{}
+    foreach ($member in $dayOne.Manifest.Files) { $roots[$member.Name] = $script:Blobs[$member.BlobName] }
+    foreach ($index in 1..3) {
+        $row = Get-TestVulnRow -Id "2026-01-02-$index" -CveId "CVE-2026-000$index" -SnapshotDate '2026-01-02' -Version '1'
+        $roots["VulnExport_1_2026-01-02_part_$($index-1).json"] = [Text.Encoding]::UTF8.GetBytes(($row | ConvertTo-Json -Compress))
+    }
+    $roots['VulnExport_9_2026-01-03_part_0.json'] = [Text.Encoding]::UTF8.GetBytes('{"Id":"stale"}')
+    $script:Blobs = $roots.Clone()
+    $script:Version = 0
+    $snapshotDate = '2026-01-03'
+    $null = Invoke-MultipartRefresh $automation $threeDays
+    foreach ($name in $roots.Keys) {
+        Assert-True ([object]::ReferenceEquals($roots[$name], $script:Blobs[$name])) 'Migration changed a legacy root.'
+    }
+    Write-Host 'Covered immutable leftovers, incoming backfill rejection and outstanding multipart root migration passed.'
+
+    # Restore Jan 2, then replace Jan 3 repeatedly across both publishers.
+    # One earlier row closes on the first run, a second on the next run.
+    $script:Blobs = @{}
+    $script:Version = 0
+    foreach ($raw in Get-VulnLegacySnapshotFile $second) { Remove-Item -LiteralPath $raw.FullName }
+    Publish-Store $second (Get-Snapshot)
+    $replacementIds = @('2026-01-02-2','2026-01-02-3','temporary')
+    $null = Invoke-MultipartRefresh $automation ($bothDays + 'temporary')
+    $replacementIds = @('2026-01-02-2','added')
+    $secondGroup = '7'
+    $payloadVersion = '2'
+    $changed = Invoke-MultipartRefresh $flex ($bothDays + 'added')
+    $changedVersion = $script:Version
+    $null = Invoke-MultipartRefresh $automation ($bothDays + 'added')
+    Assert-True ($script:Version -eq $changedVersion) 'Identical replacement changed the generation.'
+    $rows = @(Read-VulnContentStoreRow -BasePath $changed)
+    $carry = $rows | Where-Object Id -eq '2026-01-02-2'
+    Assert-True ($carry.SoftwareVersion -eq '2' -and $carry.FirstSeenTimestamp -eq '2026-01-02' -and $carry.LastSeenTimestamp -eq '2026-01-03') 'Same-date change lost payload or continuity.'
+    foreach ($row in $rows) {
+        Assert-True ($row.FirstSeenTimestamp -le $row.LastSeenTimestamp) 'Inverted observation window.'
+        if ($row.Id -in $firstIds) { Assert-True ($row.LastSeenTimestamp -eq '2026-01-01') 'Prior history changed.' }
+        if ($row.Id -in '2026-01-02-1','2026-01-02-3') { Assert-True ($row.LastSeenTimestamp -eq '2026-01-02') 'Incorrect closure date.' }
+    }
+    Assert-True ((Test-VulnHistoryFile -Path (Get-VulnHistoryPath $changed '2026Q1')) -eq 2) 'Duplicate or missing history date.'
+    Assert-True ((Test-VulnHistoryRowSidecarMatch -HistoryPath (Get-VulnHistoryPath $changed '2026Q1') -RowsPath (Get-VulnHistoryRowsPath $changed '2026Q1')) -eq 5) 'History row sidecar lost a closure.'
+    $payloadVersion = '3'
+    $updated = Invoke-MultipartRefresh $automation ($bothDays + 'added')
+    Assert-True (@(Read-VulnContentStoreRow $updated | Where-Object SoftwareVersion -eq '3').Count -eq 2) 'A content-only replacement was skipped.'
+    # A previously closed identity can reappear today. Its two intervals
+    # must remain disjoint, including on a retry after a failed transaction.
+    $replacementIds = @('2026-01-02-1','2026-01-02-2')
+    $before = $script:UploadCount
+    $errorText = try {
+        & {
+            function Publish-StoreFilesTransactional { throw 'Synthetic transaction failure' }
+            Invoke-MultipartRefresh $flex $bothDays
+        }
+    }
+    catch { $_.Exception.Message }
+    Assert-True ($errorText -eq 'Synthetic transaction failure' -and $before -eq $script:UploadCount) 'Failed replacement published a generation.'
+    $reopened = Invoke-MultipartRefresh $flex (@($bothDays + '2026-01-02-1') | Sort-Object)
+    $intervals = @(Read-VulnContentStoreRow $reopened | Where-Object Id -eq '2026-01-02-1' | Sort-Object FirstSeenTimestamp)
+    Assert-True ($intervals.Count -eq 2 -and $intervals[0].LastSeenTimestamp -eq '2026-01-02' -and $intervals[1].FirstSeenTimestamp -eq '2026-01-03') 'Reopened intervals overlap.'
+    $replacementIds = @()
+    $payloadVersion = '1'
+    $snapshotDate = '2026-01-02'
+    Write-Host 'Same-date replacement, changed partitioning, removal, continuity, content-only update and identical replay passed.'
 
     # A raw-only generation must retain all older parts but no stale members
     # of the incoming date, including a bucket missing from the fresh export.

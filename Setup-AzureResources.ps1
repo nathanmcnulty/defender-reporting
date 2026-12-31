@@ -82,6 +82,8 @@
     Read-only refresh health check. Requires exact storage account, delivery mode,
     compute type, resource group and publisher name. An unhealthy result exits
     with an error so monitoring can alert on missed or degraded refreshes.
+    Graph hunting HTTP 401/403 degradation is unhealthy even when the
+    dashboard was successfully published.
 
 .PARAMETER InventoryRetentionOnly
     Reports generation and recovery blob counts and bytes without modifying storage.

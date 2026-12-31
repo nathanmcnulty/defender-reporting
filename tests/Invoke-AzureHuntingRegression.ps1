@@ -57,6 +57,10 @@ function Get-BlobContent {
     if ($case -eq 'storage') { throw (Get-HttpFailure 403) }
     if ($BlobName -notin $existingBlobs -or $BlobName.Contains('/')) { throw 'Invalid fallback.' }
     $calls.Blob++
+    if ($case -eq 'empty-plain-dated' -and $BlobName -eq 'AdvancedHunting_Current.json') {
+        [IO.File]::WriteAllText($DestinationPath, '[]')
+        return
+    }
     if ($case -eq 'dated-merge' -and $BlobName -like '*2025-12-01.json.gz') {
         Write-NdjsonRecordsFile -Path $DestinationPath -Records @(
             [pscustomobject]@{ CveId = $cached.CveId; VulnerabilityDescription = 'Outdated' }
@@ -118,6 +122,7 @@ try {
         $last = $ast.Find({ param($node) $node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -eq '$finalStatusUploaded' }, $true)
         $publish = [scriptblock]::Create($ast.Extent.Text.Substring($first.Extent.StartOffset, $last.Extent.EndOffset - $first.Extent.StartOffset))
         foreach ($case in 'current-cache','generation-cache','plain','dated','dated-gzip','dated-merge','absent','generation','empty','empty-no-cache','partial','complete','disabled','saved',
+            'empty-gzip','empty-plain-dated','empty-gzip-dated','empty-committed','unusable','negative-evidence',
             'bad-request','throttled','server','text','mde','token','header','storage','local') {
             $tempExports = Join-Path $tempRoot ([guid]::NewGuid().ToString('N'))
             [void][IO.Directory]::CreateDirectory($tempExports)
@@ -128,10 +133,13 @@ try {
             $current = Get-AdvancedHuntingCurrentPath -BasePath $tempExports
             $exportSnapshot = @{ Manifest = if ($case -eq 'generation') { @{ Files = @() } } }
             $existingBlobs = @('../AdvancedHunting_Current.json')
-            if ($case -in 'current-cache','generation-cache','empty','saved') {
-                Write-NdjsonRecordsFile -Path $current -Records @($cached)
+            if ($case -in 'current-cache','generation-cache','empty','saved','empty-gzip','empty-committed','empty-gzip-dated','unusable','negative-evidence') {
+                if ($case -in 'empty-gzip','empty-committed','empty-gzip-dated') { Write-GzipTextFile -Path $current -Content '[]' }
+                elseif ($case -eq 'unusable') { Write-GzipTextFile -Path $current -Content '[{"DeviceId":"device","LoggedOnUsers":"[]"},{"CveId":"CVE-2026-0001"}]' }
+                elseif ($case -eq 'negative-evidence') { Write-GzipTextFile -Path $current -Content '{"CveId":"CVE-2026-0001","IsExploitAvailable":false}' }
+                else { Write-NdjsonRecordsFile -Path $current -Records @($cached) }
                 $prior = (Get-FileHash $current).Hash
-                if ($case -eq 'generation-cache') {
+                if ($case -in 'generation-cache','empty-committed') {
                     $generation = 'a' * 32
                     $member = [pscustomobject]@{
                         Name = $Script:AdvancedHuntingCurrentFileName
@@ -146,6 +154,8 @@ try {
                 if ($UseExistingExportsOnly) { [IO.File]::WriteAllText((Get-MachineCurrentPath $tempExports), '') }
             }
             if ($case -in 'plain','storage','generation') { $existingBlobs += 'AdvancedHunting_Current.json' }
+            if ($case -in 'empty-plain-dated','empty-committed') { $existingBlobs += 'AdvancedHunting_Current.json' }
+            if ($case -in 'empty-plain-dated','empty-gzip-dated','empty-committed') { $existingBlobs += 'AdvancedHunting_1_2026-01-01.json.gz' }
             if ($case -eq 'dated') { $existingBlobs += 'AdvancedHunting_1_2026-01-01.json' }
             if ($case -eq 'dated-gzip') { $existingBlobs += 'AdvancedHunting_2_2026-01-01.json.gz' }
             if ($case -eq 'dated-merge') { $existingBlobs += 'AdvancedHunting_2_2025-12-01.json.gz','AdvancedHunting_1_2026-01-01.json' }
@@ -171,7 +181,7 @@ try {
             }
             if ($failure) { throw $failure }
             $expected = switch ($case) {
-                { $_ -in 'absent','generation' } { 'degraded-unavailable' }
+                { $_ -in 'absent','generation','empty-gzip','empty-committed','unusable' } { 'degraded-unavailable' }
                 { $_ -in 'saved','empty' } { 'retained' }
                 'empty-no-cache' { 'unavailable' }
                 'partial' { 'partial' }
@@ -181,7 +191,7 @@ try {
             }
             if ($dataQualityMeta.advancedHuntingRefresh -ne $expected) { throw "Incorrect health for $case." }
             if ($case -in 'disabled','saved' -and $calls.Query) { throw 'Unexpected Graph request.' }
-            if ($case -in 'current-cache','generation-cache','empty','saved' -and ($calls.Blob -or (Get-FileHash $current).Hash -cne $prior)) { throw 'Cache changed or re-downloaded.' }
+            if ($case -in 'current-cache','generation-cache','empty','saved','negative-evidence' -and ($calls.Blob -or (Get-FileHash $current).Hash -cne $prior)) { throw 'Cache changed or re-downloaded.' }
             if ($expected -like 'degraded-*') {
                 if ($dataQualityMeta.collection -ne 'fresh-mde' -or $dataQualityMeta.advancedHuntingHttpStatus -ne $httpCode -or
                     $calls.Query -ne $denyAt -or $output -notmatch 'ThreatHunting.Read.All' -or $output -match 'returned no results|synthetic response') {
@@ -197,6 +207,9 @@ try {
                     throw "Stage E lost degraded health for $case."
                 }
                 if ($expected -eq 'degraded-retained') {
+                    if (($case -eq 'empty-plain-dated' -and $calls.Blob -ne 2) -or ($case -eq 'empty-gzip-dated' -and $calls.Blob -ne 1)) {
+                        throw 'Empty pre-generation current did not fall through to dated cache.'
+                    }
                     $bundle = Read-AdvancedHuntingBundle -Path $tempExports
                     if (-not $bundle.AdvancedHuntingData.ContainsKey($cached.CveId) -or
                         $Script:AdvancedHuntingCurrentFileName -notin (Get-ExportTransferArtifactNames $tempExports)) { throw 'Cache was lost.' }
@@ -206,11 +219,14 @@ try {
                         throw 'Dated cache merge, download count or cleanup failed.'
                     }
                 }
+                elseif ($case -in 'empty-gzip','empty-committed','unusable') {
+                    if ($calls.Blob -or (Get-FileHash $current).Hash -cne $prior) { throw 'Changed empty cache or crossed generation boundary.' }
+                }
                 elseif ($calls.Blob -or (Test-Path $current)) { throw 'Invented cache or crossed generation boundary.' }
             }
             elseif ($output -match 'ThreatHunting.Read.All') { throw 'False authorization warning.' }
         }
-        Write-Output "$publisher passed 23 hunting cases."
+        Write-Output "$publisher passed 29 hunting cases."
     }
 }
 finally { if (Test-Path $tempRoot) { Remove-Item $tempRoot -Recurse -Force } }
