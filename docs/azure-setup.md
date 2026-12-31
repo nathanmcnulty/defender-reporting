@@ -102,6 +102,10 @@ The scripts add `APPLICATIONINSIGHTS_CONNECTION_STRING` and verify it without pr
 
 Register `Microsoft.Insights` and `Microsoft.OperationalInsights` in advance. The deploying identity needs read access to the component and workspace, write access for resources it creates, and permission to list and write Function settings. A resource group Contributor can ordinarily perform these operations. Limit access to logs, which can include operational details. Ingestion and extended retention can add charges to compute costs. Review [Azure Monitor pricing](https://azure.microsoft.com/pricing/details/monitor/) and set a budget before enabling collection. See [Microsoft's Function monitoring configuration](https://learn.microsoft.com/en-us/azure/azure-functions/functions-infrastructure-as-code#create-application-insights) and [rollback steps](azure-update.md#monitoring-rollback).
 
+The shipped Function `host.json` excludes `Request` and `Exception` from [Application Insights host sampling](https://learn.microsoft.com/en-us/azure/azure-functions/functions-host-json#applicationinsightssamplingsettings). This keeps daily invocation and exception records eligible for delivery even during bursts of logging. Traces remain subject to sampling. Keeping more records can increase ingestion and retention costs, particularly during repeated failures.
+
+If traces arrive without an invocation record, allow for ingestion delay and check the query time range, host logging overrides and telemetry destination. Missing requests alone do not establish that sampling caused the gap. Check the matching pipeline status and publication receipt to verify whether the dashboard was published.
+
 ## Verify the first usable report
 
 For Automation, Setup verifies the completed validation job against the published

@@ -652,6 +652,7 @@ try {
     $secondJson = '{"bindings":[{"name":"OldTimer","type":"timerTrigger","direction":"in","schedule":"%REPORT_TIMER%"}]}'
     $mock.OldZips['app-package'] = Save-MockActiveZip $firstJson first.zip
     $mock.OldZips['second-app-package'] = Save-MockActiveZip $secondJson second.zip
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot '../azure/function-app/host.json') -Destination (Join-Path $fixture 'azure/function-app')
     Set-Content (Join-Path $fixture 'azure/function-app/ExportAndGenerate/run.ps1') '# New synthetic code'
     Set-Content (Join-Path $fixture 'azure/function-app/ExportAndGenerate/function.json') '{"bindings":[{"name":"Timer","type":"timerTrigger","direction":"in","schedule":"0 0 2 * * *","useMonitor":true}],"releaseProperty":"keep"}'
     Set-Content (Join-Path $fixture 'azure/Invoke-DashboardPipeline.ps1') '# Synthetic runbook'
@@ -794,6 +795,17 @@ if ($PSCmdlet.ShouldProcess($StorageAccountName, 'Mock upload')) {
     foreach ($container in 'app-package','second-app-package') {
         $zip = [IO.Compression.ZipFile]::OpenRead($mock.DeployedZips[$container])
         try {
+            # Inspect the actual deployment ZIP after the updater customized its timer.
+            $hostEntries = @($zip.Entries | Where-Object FullName -CEQ 'host.json')
+            if ($hostEntries.Count -ne 1) { throw 'Expected one host.json at the Function ZIP root.' }
+            $reader = [IO.StreamReader]::new($hostEntries[0].Open())
+            try { $hostConfig = $reader.ReadToEnd() | ConvertFrom-Json -AsHashtable }
+            finally { $reader.Dispose() }
+            $sampling = $hostConfig.logging.applicationInsights.samplingSettings
+            if ($sampling.isEnabled -isnot [bool] -or -not $sampling.isEnabled -or
+                $sampling.excludedTypes -cne 'Request;Exception' -or $sampling.Contains('includedTypes')) {
+                throw 'Packaged host must exclude requests and exceptions from sampling and keep traces eligible.'
+            }
             $reader = [IO.StreamReader]::new($zip.GetEntry('ExportAndGenerate/function.json').Open())
             try { $definition = $reader.ReadToEnd() | ConvertFrom-Json -AsHashtable }
             finally { $reader.Dispose() }
@@ -812,7 +824,7 @@ if ($PSCmdlet.ShouldProcess($StorageAccountName, 'Mock upload')) {
             throw 'The second candidate lost the existing app-setting reference or timer defaults.'
         }
     }
-    Write-Output 'Azure updater discovery, WhatIf, per-app timer preservation, legacy plan and pre-write checks passed.'
+    Write-Output 'Azure updater discovery, WhatIf, per-app timer preservation, packaged host sampling, legacy plan and pre-write checks passed.'
 }
 finally {
     if (Test-Path -LiteralPath $backup) { Remove-Item -LiteralPath $backup -Recurse -Force }
