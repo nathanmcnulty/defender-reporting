@@ -33,11 +33,12 @@ $functionAppArtifactState = Initialize-AzureFunctionAppArtifactState -BuildConte
 Write-Output 'Building Azure template publisher artifact...'
 & (Join-Path $buildRoot 'azure\Build-TemplatePublisher.ps1')
 
+$guides = 'azure-update.md', 'azure-setup.md', 'export-generation-publication.md'
 $requiredLeafPaths = @(
     Join-Path $repoRoot 'Setup-AzureResources.ps1'
     Join-Path $repoRoot 'Update-AzureResources.ps1'
     Join-Path $repoRoot 'Move-AzureReportingToFlex.ps1'
-    Join-Path $repoRoot 'docs/azure-update.md'
+    foreach ($guide in $guides) { Join-Path $repoRoot "docs/$guide" }
     Join-Path $repoRoot 'azure\Invoke-DashboardPipeline.ps1'
     $templatePublisherPath
     Join-Path $repoRoot 'azure\function-app\ExportAndGenerate\run.ps1'
@@ -86,7 +87,7 @@ try {
     }
     $stagedDocs = Join-Path $stagingRoot 'docs'
     New-Item -ItemType Directory -Path $stagedDocs | Out-Null
-    foreach ($guide in 'azure-update.md', 'azure-setup.md') {
+    foreach ($guide in $guides) {
         Copy-Item -LiteralPath (Join-Path $repoRoot "docs/$guide") -Destination $stagedDocs
     }
     Copy-Item -Path (Join-Path $repoRoot 'templates') -Destination $stagingRoot -Recurse -Force

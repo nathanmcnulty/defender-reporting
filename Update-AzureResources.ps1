@@ -156,7 +156,7 @@ else {
     Write-Host "Copy exports and dashboards from each reporting store to the local rollback folder."
     Write-Host 'Use -BackupDirectory to choose a private drive with enough space.'
 }
-Write-Host 'Before confirming, resolve any required Graph grants and make sure all reporting publishers will stay idle until the update finishes.'
+Write-Host 'Before confirming, make sure all reporting publishers will stay idle until the update finishes.'
 $updateAction = "Back up and update Defender Reporting to $localVersion"
 if ($includeRuntimeUpgrades -and ($selected | Where-Object RuntimeUpgradeAvailable)) {
     $updateAction += ', including the planned PowerShell 7.6 upgrades'

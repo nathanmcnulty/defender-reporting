@@ -99,6 +99,11 @@ jobs:
           .\build\Build-AzureReleasePackage.ps1 -OutputPath $packagePath
           Expand-Archive -LiteralPath $packagePath -DestinationPath $extractPath -Force
 
+          foreach ($guide in 'azure-setup.md', 'azure-update.md', 'export-generation-publication.md') {
+            if ((Get-FileHash (Join-Path $extractPath "docs/$guide") -ErrorAction Stop).Hash -ne (Get-FileHash "docs/$guide").Hash) {
+              throw "Incorrect packaged guide $guide"
+            }
+          }
           if (Test-Path -LiteralPath (Join-Path $extractPath 'build')) {
             throw 'Azure release package unexpectedly contains a build directory.'
           }
