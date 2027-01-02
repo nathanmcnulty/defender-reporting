@@ -299,6 +299,34 @@ function Initialize-AzureFunctionAppArtifactState {
     }
 }
 
+function Select-RunbookContent {
+    param([string]$Content, [string[]]$Exclude)
+    if (-not $Exclude) { return $Content }
+
+    $parseErrors = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseInput($Content, [ref]$null, [ref]$parseErrors)
+    if ($parseErrors.Count) { throw "Cannot select runbook helpers: $($parseErrors[0].Message)" }
+
+    $definitions = @{}
+    foreach ($statement in $ast.EndBlock.Statements) {
+        if ($statement -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $statement.Name -in $Exclude) {
+            $definitions.Add($statement.Name, $statement.Extent)
+        }
+    }
+    if ($definitions.Count -ne $Exclude.Count) { throw 'Runbook helper exclusions no longer match the top-level definitions.' }
+
+    # Work backwards so the original parser offsets remain valid.
+    $result = [System.Text.StringBuilder]::new($Content)
+    foreach ($span in ($definitions.Values | Sort-Object StartOffset -Descending)) {
+        [void]$result.Remove($span.StartOffset, $span.EndOffset - $span.StartOffset)
+    }
+    $remaining = $result.ToString()
+    # Include literal names in strings (e.g. callbacks) as well as direct calls.
+    $pattern = ($Exclude | ForEach-Object { [regex]::Escape($_) }) -join '|'
+    if ($remaining -match "\b($pattern)\b") { throw "Runbook still references excluded helper $($Matches[0])." }
+    return $remaining
+}
+
 function ConvertTo-CompactPowerShellIndentation {
     <#
     .SYNOPSIS
@@ -306,13 +334,14 @@ function ConvertTo-CompactPowerShellIndentation {
     .DESCRIPTION
         Azure Automation rejects runbook content larger than 1 MiB. Lines inside multi-line string tokens
         (here-strings, embedded C#/HTML/JavaScript) are left byte-for-byte unchanged, so only insignificant
-        PowerShell indentation is rewritten.
+        PowerShell indentation is rewritten by default. TrimRunbook also removes ordinary comments and blank lines.
     #>
     [CmdletBinding()]
     [OutputType([string])]
     param(
         [Parameter(Mandatory = $true)]
-        [string]$Content
+        [string]$Content,
+        [switch]$TrimRunbook
     )
 
     $tokens = $null
@@ -322,27 +351,68 @@ function ConvertTo-CompactPowerShellIndentation {
         throw "Cannot compact indentation of content with parse errors: $(@($parseErrors)[0].Message)"
     }
 
+    $lineEnding = if ($Content.Contains("`r`n")) { "`r`n" } else { "`n" }
+    $lines = $Content -split "`r?`n"
+    $inHeader = $true
     $preservedLines = [System.Collections.Generic.HashSet[int]]::new()
     foreach ($token in $tokens) {
-        if ($token -is [System.Management.Automation.Language.StringToken] -and $token.Extent.EndLineNumber -gt $token.Extent.StartLineNumber) {
+        $span = $token.Extent
+        if ($TrimRunbook -and $token.Kind -eq 'LineContinuation') {
+            [void]$preservedLines.Add($span.EndLineNumber)
+        }
+        if ($token.Kind -notin 'Comment', 'NewLine') { $inHeader = $false }
+        if ($TrimRunbook -and $token.Kind -eq 'Comment' -and
+            -not ($inHeader -and $token.Text.StartsWith('<#')) -and
+            $token.Text -notmatch '^#(Requires\b| ArtifactFingerprint:)') {
+            $first = $span.StartLineNumber - 1
+            $last = $span.EndLineNumber - 1
+            # Leave inline block comments alone. They can separate adjacent tokens.
+            if ($token.Text.StartsWith('#') -or
+                ($lines[$first].Substring(0, $span.StartColumnNumber - 1).Trim() -eq '' -and
+                 $lines[$last].Substring($span.EndColumnNumber - 1).Trim() -eq '')) {
+                $lines[$first] = $lines[$first].Substring(0, $span.StartColumnNumber - 1).TrimEnd()
+                for ($i = $first + 1; $i -le $last; $i++) { $lines[$i] = '' }
+                continue
+            }
+        }
+        if ($token.Kind -ne 'NewLine' -and $span.EndLineNumber -gt $span.StartLineNumber) {
             for ($lineNumber = $token.Extent.StartLineNumber + 1; $lineNumber -le $token.Extent.EndLineNumber; $lineNumber++) {
                 [void]$preservedLines.Add($lineNumber)
             }
         }
     }
 
-    $lineEnding = if ($Content.Contains("`r`n")) { "`r`n" } else { "`n" }
-    $lines = $Content -split "`r?`n"
+    $outputLines = [System.Collections.Generic.List[string]]::new()
     for ($index = 0; $index -lt $lines.Length; $index++) {
-        if ($preservedLines.Contains($index + 1)) { continue }
+        if ($preservedLines.Contains($index + 1)) { $outputLines.Add($lines[$index]); continue }
         $line = $lines[$index]
+        if ($TrimRunbook -and [string]::IsNullOrWhiteSpace($line) -and $index -lt $lines.Length - 1) {
+            continue
+        }
         $indentLength = $line.Length - $line.TrimStart(' ').Length
         if ($indentLength -ge 4) {
-            $lines[$index] = ("`t" * [math]::Floor($indentLength / 4)) + (' ' * ($indentLength % 4)) + $line.Substring($indentLength)
+            $line = ("`t" * [math]::Floor($indentLength / 4)) + (' ' * ($indentLength % 4)) + $line.Substring($indentLength)
+        }
+        $outputLines.Add($line)
+    }
+    $result = $outputLines -join $lineEnding
+    if ($TrimRunbook) {
+        # A lost newline after a continuation or a changed literal must fail the build.
+        $after = $null
+        [void][System.Management.Automation.Language.Parser]::ParseInput($result, [ref]$after, [ref]$parseErrors)
+        if ($parseErrors.Count) { throw "Invalid compacted runbook: $($parseErrors[0].Message)" }
+        $significant = { $_.Kind -notin 'NewLine', 'Comment' }
+        $beforeCode = $tokens.Where($significant)
+        $afterCode = $after.Where($significant)
+        if ($beforeCode.Count -ne $afterCode.Count) { throw 'Runbook compaction changed the token count.' }
+        for ($i = 0; $i -lt $beforeCode.Count; $i++) {
+            if ($beforeCode[$i].Kind -ne $afterCode[$i].Kind -or
+                -not $beforeCode[$i].Text.Equals($afterCode[$i].Text, [StringComparison]::Ordinal)) {
+                throw "Runbook compaction changed code at line $($beforeCode[$i].Extent.StartLineNumber)."
+            }
         }
     }
-
-    return ($lines -join $lineEnding)
+    return $result
 }
 
 function Write-Utf8BomFile {
