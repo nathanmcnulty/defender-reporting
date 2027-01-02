@@ -894,10 +894,10 @@ function Write-UpdateGraphPermissionGuidance {
             $message = "$($item.Name) Graph ThreatHunting.Read.All: $state"
             if ($state -eq 'Verified') { Write-Host $message }
             else { Write-Warning "$message. Have an administrator check the assignment if hunting is enabled." }
-            $principalGuid.ToString()
+            if ($state -eq 'Missing') { $principalGuid.ToString() }
         }
         else {
-            Write-Warning "$($item.Name) Graph ThreatHunting.Read.All: Unverifiable. Could not identify the Advanced Hunting identity for $($item.Name). Ask your Entra administrator to verify its managed identity and Graph permission before updating."
+            Write-Warning "$($item.Name) Graph ThreatHunting.Read.All: Unverifiable. Could not identify the Advanced Hunting identity for $($item.Name). Ask your Entra administrator to verify its managed identity and Graph permission if hunting is enabled."
         }
     })
     if (-not $principalIds.Count) { return }
@@ -905,10 +905,9 @@ function Write-UpdateGraphPermissionGuidance {
 
     Write-Host @'
 Microsoft Graph permission for Advanced Hunting
-If these publishers collect Advanced Hunting data, have a Privileged Role Administrator
-copy and run the block below in PowerShell before confirming the upgrade. The block checks
-the role and grants it only where missing. If a publisher intentionally skips hunting,
-leave its managed identity out of the list. The updater displays this block on every preview.
+Only identities with missing assignments appear below. Remove any that skip hunting.
+A Privileged Role Administrator can run this optional block to recheck and grant
+ThreatHunting.Read.All where needed. The update can proceed without this grant.
 
 ----- Copy from here -----
 '@

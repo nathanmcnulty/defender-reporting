@@ -392,6 +392,7 @@ try {
         [regex]::Matches($skipped, 'Entra directory reader with Microsoft Graph Application\.Read\.All').Count -ne 1 -or
         -not $skipped.Contains('report-auto Graph ThreatHunting.Read.All: Unverifiable') -or
         -not $skipped.Contains('report-app Graph ThreatHunting.Read.All: Unverifiable')) { throw 'Graph denial or monitoring opt-out failed.' }
+    if ($skipped.Contains('Connect-MgGraph')) { throw 'An unverifiable preview offered grants.' }
     $mock.DenyGraph = $false
     if ($fixturePlanText.Contains($fixtureFunctionPrincipal) -or $fixturePlanText.Contains($mock.PrivateSetting) -or $fixturePlanText.Contains($mock.ResolvedSecondSchedule) -or (Test-Path -LiteralPath $backup)) { throw 'WhatIf wrote files or logged secret settings.' }
 
@@ -432,8 +433,13 @@ try {
             throw 'Unexpected Graph call.'
         }
         $graphCode = ($fixturePlanText -split '----- Copy from here -----', 2)[1] -split '----- End of block -----', 2
+        if ($graphCode[0].Contains($fixtureAutomationPrincipal)) { throw 'Grant block included a verified identity.' }
         & ([scriptblock]::Create($graphCode[0])) 6>$null
-        if ($granted.Count -ne 1 -or $granted[0] -ne $fixtureUserPrincipal) { throw 'Copyable Graph grant did not skip the existing role.' }
+        if ($granted.Count -ne 1 -or $granted[0] -ne $fixtureUserPrincipal) { throw 'Incorrect grant target.' }
+        # Simulate consent arriving between preview and administrator execution.
+        $recheck = $graphCode[0].Replace($fixtureUserPrincipal, $fixtureAutomationPrincipal)
+        & ([scriptblock]::Create($recheck)) 6>$null
+        if ($granted.Count -ne 1) { throw 'Grant block ignored an existing role on a later page.' }
     }
 
     & {
@@ -499,6 +505,15 @@ try {
         $tokenProbe.DenyArm = $false
         . (Join-Path $PSScriptRoot '../azure/PublisherOperations.ps1')
         $updateAzContext = $azContext
+        & {
+            function Get-UpdateHuntingRole { @{} }
+            function Get-UpdateHuntingGrant { 'Verified' }
+            $identity = [pscustomobject]@{ Name = 'verified'; PrincipalId = $fixtureAutomationPrincipal }
+            $verified = (Write-UpdateGraphPermissionGuidance -Publisher $identity -TenantId $fixtureTenant *>&1) -join "`n"
+            if (-not $verified.Contains('ThreatHunting.Read.All: Verified') -or $verified.Contains('Connect-MgGraph')) {
+                throw 'Verified preview should report status without a grant block.'
+            }
+        }
         if (-not $updateAzContext.Account) { throw 'Native transport fixture lacks an Azure account.' }
         function Invoke-TransportMockWebRequest {
             param($Uri, $Headers, $MaximumRedirection, $Method, $Authentication, $Token, $ConnectionTimeoutSeconds,

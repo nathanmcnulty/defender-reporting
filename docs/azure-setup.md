@@ -104,6 +104,30 @@ Register `Microsoft.Insights` and `Microsoft.OperationalInsights` in advance. Th
 
 The shipped Function `host.json` excludes `Request` and `Exception` from [Application Insights host sampling](https://learn.microsoft.com/en-us/azure/azure-functions/functions-host-json#applicationinsightssamplingsettings). This keeps daily invocation and exception records eligible for delivery even during bursts of logging. Traces remain subject to sampling. Keeping more records can increase ingestion and retention costs, particularly during repeated failures.
 
+### Find a Function invocation
+
+In the Azure portal, open the Function App, select **ExportAndGenerate** under **Functions**, then open **Monitor**. Select the **Date (UTC)** link for a run to inspect its logs. Allow up to five minutes for telemetry to arrive. See [Microsoft’s invocation examples](https://learn.microsoft.com/en-us/azure/azure-functions/analyze-telemetry-data).
+
+Open **Logs** on the linked **Application Insights** resource and set the time range to seven days. Run this query to find successful and failed invocations. Check the app name in `cloud_RoleName` if several apps share the resource.
+
+```kusto
+requests
+| where timestamp >= ago(7d) and name contains "ExportAndGenerate"
+| project timestamp, cloud_RoleName, name, success, duration, operation_Id
+| order by timestamp desc
+```
+
+Replace the placeholder with one result’s `operation_Id` to see warnings and exceptions from that run. Look for `ThreatHunting.Read.All` even when the request succeeded.
+
+```kusto
+union traces, exceptions
+| where timestamp >= ago(7d) and operation_Id == "PASTE_OPERATION_ID"
+| project timestamp, severityLevel, detail = coalesce(message, outerMessage, innermostMessage)
+| order by timestamp asc
+```
+
+Without Application Insights, check the [pipeline status and publication receipt](#troubleshoot-degraded-advanced-hunting) in Storage. They can confirm publication even if invocation history is unavailable. A failure before the first status write may leave no record there.
+
 If traces arrive without an invocation record, allow for ingestion delay and check the query time range, host logging overrides and telemetry destination. Missing requests alone do not establish that sampling caused the gap. Check the matching pipeline status and publication receipt to verify whether the dashboard was published.
 
 ## Verify the first usable report
@@ -317,6 +341,8 @@ previous report before removing a group.
 Grant `Vulnerability.Read.All` and `Machine.Read.All` application permissions on **WindowsDefenderATP**. Advanced Hunting also requires `ThreatHunting.Read.All` application permission on **Microsoft Graph**. Grant it to the identity that actually collects data, such as the Automation or Function managed identity or the GitHub Actions service principal. A Privileged Role Administrator can grant the Graph application role. Older `AdvancedQuery.Read.All` grants do not authorize Graph hunting. [Microsoft migration guidance](https://learn.microsoft.com/en-us/graph/api/resources/security-api-overview?view=graph-rest-1.0#migrate-from-the-older-apis)
 
 ### Troubleshoot degraded Advanced Hunting
+
+For example, `Healthy=False`, `LatestOutcome=DashboardPublished`, `AdvancedHuntingRefresh=degraded-retained` and `AdvancedHuntingHttpStatus=403` mean the pipeline published a dashboard with cached enrichment. Check the latest vulnerability observation date separately. Review the Graph assignment and verify the next fresh run. For missing or inconsistent export files, follow [export generation recovery](export-generation-publication.md).
 
 A fresh Automation or Function run can succeed with a warning when a Graph hunting query returns HTTP 401 or 403. The coverage line shows Graph access denied. Check `advancedHuntingRefresh` and `advancedHuntingHttpStatus` in `dashboards/_diagnostics/ExportAndGenerate.status.json` and in the matching run's `sourceHealth` in `dashboards/_publication/dashboard.receipts.json`.
 

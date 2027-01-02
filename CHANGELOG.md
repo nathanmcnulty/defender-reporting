@@ -4,11 +4,24 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+## 2027-01-02
+
+- **Monitoring costs** — Flex setup and updates can create Application Insights and Log Analytics by default. Ingestion and retention may incur charges. Preview with `-WhatIf` and use `-SkipFunctionMonitoring` to leave monitoring unchanged.
+- Fresh Azure runs reconcile intermediate vulnerability snapshots, preserve known observations across narrower downloads and stop ambiguous same-day corrections before changing the current export generation.
+- The updater prints optional Graph grant commands only for confirmed missing assignments. The Azure ZIP includes export recovery guidance, invocation queries and examples of degraded refresh health.
+
 - Fresh Azure publishers now warn and publish fresh Defender findings with cached or unavailable enrichment on Graph hunting HTTP 401 or 403. Dashboard coverage, diagnostics and publication receipts identify degraded runs.
-- Flex setup and updates offer workspace-based Application Insights by default with a preview, guarded rollback and `-SkipFunctionMonitoring`. Updates also check the Graph hunting application role without granting it.
+- Function host sampling excludes requests and exceptions. The updater checks Graph hunting assignments without granting roles and supports guarded monitoring rollback.
+
+## 2026-12-21
+
+- Resolve legacy `kudu-state.json` to host-scoped `kudu-state-<sha256(defaultHostName)>.json` Flex Consumption deployment state transitions during in-place upgrades while continuing to reject shared deployment containers.
+
+## 2026-12-17
 
 - Run the in-place Azure updater with Azure PowerShell, get tenant-specific Advanced Hunting grant commands, and back up reporting blobs before deployment.
-- Resolve legacy `kudu-state.json` to host-scoped `kudu-state-<sha256(defaultHostName)>.json` Flex Consumption deployment state transitions during in-place upgrades while continuing to reject shared deployment containers.
+
+## Earlier changes since 2026-07-13
 
 ### Compiled normalization by default
 
