@@ -365,7 +365,7 @@ function Test-RunbookIndentationCompaction {
 
     foreach ($newline in "`n", "`r`n") {
         $sample = @(
-            '<#', '.SYNOPSIS', 'Help', '#>', '#Requires -Version 7.6', '', '# remove'
+            '#Requires -Version 7.6', '<#', '.SYNOPSIS', 'Help', '#>', '', '# remove'
             'Write-Output `', '    "quoted # value" # remove'
             '<# strip', 'block #>', '$literal = @"', '', '    # literal', '"@'
             'Write-Output <# separator #> 1', '# ArtifactFingerprint: example'

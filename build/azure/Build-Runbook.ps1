@@ -42,7 +42,7 @@ $omit = @(
     'Get-NvdTargetCveIdSet', 'Get-NvdEnglishDescription', 'Get-NvdWeaknessList',
     'Get-NvdObjectPropertyValue', 'Get-NvdPreferredMetric', 'Convert-NvdVulnerabilityToRecord',
     'Read-NvdCacheDocument', 'Write-NvdCacheDocument', 'Invoke-NvdTargetedBackfill',
-    'Get-NvdMissingTargetCveIdList', 'Invoke-NvdCatalogBootstrap', 'Invoke-NvdDeltaSync'
+    'Get-NvdMissingTargetCveIdList', 'Invoke-NvdCatalogBootstrap', 'Invoke-NvdDeltaSync',
     # Offline inspection. Keep the publication metadata reader and row counter.
     'Write-DecodedBase64TextToStream', 'Write-EmbeddedDashboardPayloadGzipFile',
     'Get-DashboardHtmlPrefixContent', 'Resolve-DashboardEmbeddedPayloadSource',

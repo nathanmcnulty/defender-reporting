@@ -301,6 +301,7 @@ function Initialize-AzureFunctionAppArtifactState {
 
 function Select-RunbookContent {
     param([string]$Content, [string[]]$Exclude)
+    if (-not $Exclude) { return $Content }
 
     $parseErrors = $null
     $ast = [System.Management.Automation.Language.Parser]::ParseInput($Content, [ref]$null, [ref]$parseErrors)
@@ -352,13 +353,16 @@ function ConvertTo-CompactPowerShellIndentation {
 
     $lineEnding = if ($Content.Contains("`r`n")) { "`r`n" } else { "`n" }
     $lines = $Content -split "`r?`n"
+    $inHeader = $true
     $preservedLines = [System.Collections.Generic.HashSet[int]]::new()
     foreach ($token in $tokens) {
         $span = $token.Extent
         if ($TrimRunbook -and $token.Kind -eq 'LineContinuation') {
             [void]$preservedLines.Add($span.EndLineNumber)
         }
-        if ($TrimRunbook -and $token.Kind -eq 'Comment' -and $span.StartOffset -gt 0 -and
+        if ($token.Kind -notin 'Comment', 'NewLine') { $inHeader = $false }
+        if ($TrimRunbook -and $token.Kind -eq 'Comment' -and
+            -not ($inHeader -and $token.Text.StartsWith('<#')) -and
             $token.Text -notmatch '^#(Requires\b| ArtifactFingerprint:)') {
             $first = $span.StartLineNumber - 1
             $last = $span.EndLineNumber - 1

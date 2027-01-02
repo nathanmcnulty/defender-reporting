@@ -184,7 +184,8 @@ function Test-SequentialExportRefresh {
     foreach ($publisher in $automation,$flex) {
         $source = Get-Content (Join-Path $repoRoot $publisher) -Raw
         $restore = $source.IndexOf('$exportSnapshot = Get-ExportPublicationSnapshot')
-        $templates = $source.IndexOf('# Download templates', $restore)
+        $templates = $source.IndexOf('$templateBlobs = @(Get-BlobList', $restore)
+        if ($templates -lt 0) { throw "Template download boundary missing from $publisher." }
         $collect = $source.IndexOf('$vulnerabilitySnapshotDate = $null', $templates)
         $finish = $source.IndexOf('$Script:PipelineHuntingHealth.advancedHuntingRefresh =', $collect)
         $meta = $source.IndexOf('$dataQualityMeta = @{', $finish)
