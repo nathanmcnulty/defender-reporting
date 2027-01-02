@@ -35,7 +35,22 @@ if (-not $assemblyInput.RunbookSource.Contains($assemblyInput.NormalizedMarker))
 }
 
 $assembled = $assemblyInput.RunbookSource.Replace($assemblyInput.NormalizedMarker, $assemblyInput.NormalizedSharedHelpers + $assemblyInput.LineEnding + $assemblyInput.LineEnding)
-$assembled = ConvertTo-CompactPowerShellIndentation -Content $assembled
+# Only Automation has the 1 MiB cap. Keep the canonical bundle and Function intact.
+$omit = @(
+    # NVD collection. The pipeline still reads and joins existing NVD data.
+    'Resolve-NvdApiKey', 'Get-NvdApiHeader', 'Format-NvdApiDate', 'Invoke-NvdApiRequest',
+    'Get-NvdTargetCveIdSet', 'Get-NvdEnglishDescription', 'Get-NvdWeaknessList',
+    'Get-NvdObjectPropertyValue', 'Get-NvdPreferredMetric', 'Convert-NvdVulnerabilityToRecord',
+    'Read-NvdCacheDocument', 'Write-NvdCacheDocument', 'Invoke-NvdTargetedBackfill',
+    'Get-NvdMissingTargetCveIdList', 'Invoke-NvdCatalogBootstrap', 'Invoke-NvdDeltaSync'
+    # Offline inspection. Keep the publication metadata reader and row counter.
+    'Write-DecodedBase64TextToStream', 'Write-EmbeddedDashboardPayloadGzipFile',
+    'Get-DashboardHtmlPrefixContent', 'Resolve-DashboardEmbeddedPayloadSource',
+    'Get-DashboardEmbeddedPayloadTempPath', 'Get-DashboardEmbeddedPayloadInspection',
+    'Get-EmbeddedDashboardPayloadVulnCount', 'Get-DashboardPayloadGzipSha256'
+)
+$assembled = Select-RunbookContent -Content $assembled -Exclude $omit
+$assembled = ConvertTo-CompactPowerShellIndentation -Content $assembled -TrimRunbook
 
 # Azure Automation rejects runbook content above 1 MiB (measured as UTF-8 without the BOM).
 $azureAutomationRunbookContentLimitBytes = 1048576

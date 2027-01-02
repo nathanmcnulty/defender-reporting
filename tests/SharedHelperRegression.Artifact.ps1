@@ -363,8 +363,34 @@ function Test-RunbookIndentationCompaction {
     $compacted = ConvertTo-CompactPowerShellIndentation -Content $source
     Assert-True ($compacted -ceq $expected) 'Expected only PowerShell code indentation to be rewritten, leaving multi-line string content unchanged.'
 
+    foreach ($newline in "`n", "`r`n") {
+        $sample = @(
+            '<#', '.SYNOPSIS', 'Help', '#>', '#Requires -Version 7.6', '', '# remove'
+            'Write-Output `', '    "quoted # value" # remove'
+            '<# strip', 'block #>', '$literal = @"', '', '    # literal', '"@'
+            'Write-Output <# separator #> 1', '# ArtifactFingerprint: example'
+        )
+        $trimmed = ConvertTo-CompactPowerShellIndentation -Content ($sample -join $newline) -TrimRunbook
+        $wanted = @($sample[0..4]) + @($sample[7], '    "quoted # value"') + $sample[11..16]
+        Assert-True ($trimmed -ceq ($wanted -join $newline)) 'Runbook trimming changed help, directives, continuations or literal data.'
+    }
+    foreach ($caller in 'Get-Excluded', "& 'Get-Excluded'") {
+        $rejected = $false
+        try { Select-RunbookContent -Content "function Get-Excluded {}`n$caller" -Exclude 'Get-Excluded' | Out-Null }
+        catch { $rejected = $_.Exception.Message -like '*still references excluded helper*' }
+        Assert-True $rejected "Runbook accepted a caller of a removed function: $caller"
+    }
+
     $runbookPath = Join-Path $repoRoot 'azure\Invoke-DashboardPipeline.ps1'
-    $runbookBytes = [System.Text.UTF8Encoding]::new($false).GetByteCount([System.IO.File]::ReadAllText($runbookPath))
+    $runbook = [System.IO.File]::ReadAllText($runbookPath)
+    foreach ($helper in 'Read-NvdCveData', 'Get-DashboardHtmlScriptContent', 'Get-CompressedPayloadVulnCount') {
+        Assert-True ($runbook.Contains("function $helper {")) "Missing runbook helper $helper"
+    }
+    foreach ($helper in 'Invoke-NvdDeltaSync', 'Get-DashboardEmbeddedPayloadInspection') {
+        Assert-True (-not $runbook.Contains($helper)) "Unexpected runbook helper $helper"
+        Assert-True ([bool](Get-Command $helper -CommandType Function -ErrorAction SilentlyContinue)) "Canonical bundle lost $helper"
+    }
+    $runbookBytes = [System.Text.UTF8Encoding]::new($false).GetByteCount($runbook)
     Assert-True ($runbookBytes -le 1048576) "Expected the generated runbook ($runbookBytes bytes) to fit the 1 MiB Azure Automation runbook content limit."
 }
 
